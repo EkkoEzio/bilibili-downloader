@@ -19,7 +19,7 @@ import os
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve().parent          # packaging/ 的上一级 = 项目根
 BUNDLE_NAME = "BiliDownloader"
@@ -48,7 +48,17 @@ APP_VERSION = _read_version()
 datas = [
     (str(ROOT / "templates"), "templates"),
     (str(ROOT / "static"), "static"),
+    # 版本号进包:打包态运行时读不到仓库根的 VERSION,诊断信息里要显示版本。
+    (str(ROOT / "VERSION"), "."),
 ]
+
+# pync 附带的 terminal-notifier.app(mac 的「下载完成通知」靠它,且它支持
+# 点击后在 Finder 中显示——osascript 的 display notification 做不到)。
+# collect_data_files 收非文本数据文件;copy_metadata 不能省:没有 dist-info,
+# importlib.metadata.distribution("pync") 会抛 PackageNotFoundError,
+# downloader._terminal_notifier_path 就找不到它、通知静默失效。
+datas += collect_data_files("pync")
+datas += copy_metadata("pync")
 
 # 内置 ffmpeg/ffprobe(可选):packaging/bin/ 下放静态构建版,
 # 家人机器不用自己装 ffmpeg。放了就一起进包。

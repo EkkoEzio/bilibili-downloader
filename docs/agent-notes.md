@@ -209,6 +209,16 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S5 运维
 
+### b站下载:PyInstaller 冻结态下入口脚本只以 __main__ 身份存在(2026-11-30 TECH-12)
+
+- 规则:打包形态下 PyInstaller 把入口脚本以 `__main__` 身份执行,**不会**把它注册成 `desktop` 模块——`sys.modules["desktop"]` 不存在,`sys.modules["__main__"].APP_VERSION` 才可读。任何「从 app.py 反查桌面壳模块属性」的写法都要连 `__main__` 一起查,否则**打包版静默失效**(源码形态下一切正常,最难发现的一类 bug)。
+- 验证方式:用最小 PyInstaller 工程实测冻结态的 `sys.modules` 内容,而不是推理。本包正是这样查出 `__main__` 才是正确路径。
+- 同坑:`app.py` **不得出现 `subprocess` 字样**(契约测试 `tests/test_filename_alignment.py::test_routes_have_no_hardcoded_platform_command` 锁死)——路由层不碰系统命令,统一走 `files` 的跨平台封装。要查 ffmpeg 之类的事,放在桌面壳。
+- 打包通知:pync 的 `terminal-notifier.app` 要用 `collect_data_files("pync")` + `copy_metadata("pync")` 一起收——**copy_metadata 不能省**,没有 dist-info 时 `importlib.metadata.distribution("pync")` 抛 PackageNotFoundError,通知会静默失效。选它而不是 osascript,是因为 terminal-notifier 支持「点击通知在 Finder 中显示」。
+- 适用:所有用 PyInstaller 打包且需要从应用内部读自身元数据的项目。
+
+## S5 运维
+
 ### b站下载:状态文件坏掉/超限时用户「历史凭空消失」且没有任何提示(2026-11-30 TECH-08)
 
 - 规则:三件事曾经互相叠加——(a) `tasks.json` 语法或语义损坏时,`_load_persisted` 备份成 `.corrupt-*` 后**以空表启动**,界面零提示,用户的下载历史看起来凭空消失;(b) 超出容量上限时抛 `TaskStoreLoadError`,但 `app.py` 与 `desktop.py` 都不捕获,打包版直接崩在启动;(c) 旧 schema 迁移会写回文件,但「记录被改写过」只存在于日志。

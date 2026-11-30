@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import sys
 import threading
@@ -1649,14 +1650,31 @@ def task_resolve_conflict(task_id):
 @app.route("/api/app/info")
 @api_errors
 def app_info():
-    """运行时形态:是不是打包版。
+    """运行时形态与版本信息(诊断用)。
 
     打包版才提供「退出应用」入口——源码运行(启动.command)的退出方式是
     在启动终端按 Ctrl-C,不由接口代劳。
+
+    这里顺带返回「这个环境能不能干活」的几项事实:
+      - ``app_version``:应用版本(桌面壳算出来的为准,见 ``_app_version``);
+      - ``yt_dlp_version``:解析/下载引擎的版本;
+      - ``ffmpeg``:``{ok, version}``——缺 ffmpeg 时几乎所有视频档位都会在
+        合并音视频那一步失败(安装包形态的高频故障),界面据此给出提示;
+      - ``python_version``:解释器版本;
+      - ``packaged``:是不是打包版。
+
+    不含任何凭据与本机路径(路径类信息一律不出现在接口响应里)。
     """
     import runtime_paths
 
-    return jsonify({"ok": True, "packaged": runtime_paths.is_frozen()})
+    return jsonify({
+        "ok": True,
+        "packaged": runtime_paths.is_frozen(),
+        "app_version": _app_version(),
+        "yt_dlp_version": _yt_dlp_version(),
+        "ffmpeg": _ffmpeg_info(),
+        "python_version": platform.python_version(),
+    })
 
 
 @app.route("/api/health")
@@ -1686,13 +1704,31 @@ def health():
         "packaged": runtime_paths.is_frozen(),
         "notices": notices,
         "notice_count": len(notices),
-        # ffmpeg 检测属 TECH-12:这里先留字段,未实现前为 null。
-        "ffmpeg": None,
+        "ffmpeg": _ffmpeg_info(),
     })
 
 
 def _app_version() -> str:
-    """应用版本号;读不到 VERSION 文件时返回空串(不猜、不硬编码)。"""
+    """应用版本号;读不到时返回空串(不猜、不硬编码)。
+
+    优先用桌面壳算出来的版本(``desktop.APP_VERSION``):
+    打包形态下 VERSION 随 spec 的 datas 进 bundle,落点由 PyInstaller 决定,
+    让 app.py 自己找文件不可靠;而 desktop.py 是打包入口,由它统一读一次
+    最稳。源码形态下桌面壳不在 sys.modules 里(``python app.py`` 直接起服务),
+    于是退回直接读 VERSION 文件。
+
+    两个候选模块名:
+      - ``desktop``:源码形态下有人 import 过桌面壳时命中;
+      - ``__main__``:打包形态下的入口脚本——PyInstaller 把入口脚本以
+        ``__main__`` 的身份执行,它**不会**以 ``desktop`` 注册进 sys.modules,
+        所以必须顺带看 ``__main__``。
+    """
+    for module_name in ("desktop", "__main__"):
+        module = sys.modules.get(module_name)
+        version = getattr(module, "APP_VERSION", "") if module else ""
+        if version:
+            return str(version)
+
     import runtime_paths
 
     try:
@@ -1702,6 +1738,66 @@ def _app_version() -> str:
     except OSError:
         pass
     return ""
+
+
+def _yt_dlp_version() -> str:
+    """yt-dlp 的版本号;读不到返回空串(不猜)。"""
+    try:
+        from yt_dlp.version import __version__
+
+        return str(__version__)
+    except Exception as exc:  # noqa: BLE001 - 版本信息不该让接口 500
+        log.debug("读 yt-dlp 版本失败:%s", exc)
+        return ""
+
+
+def _ffmpeg_detector():
+    """找到 ffmpeg 检测函数(桌面壳提供),找不到返回 None。
+
+    检测逻辑放在 ``desktop.py``:那里已经管着 bundle 内置可执行目录
+    (``prepare_environment`` 把 ``bundle_root()/bin`` 补进 PATH),
+    「这个环境有没有 ffmpeg」是同一个问题的两面。
+
+    本模块**不直接起子进程**——路由层不碰系统命令是既有约定
+    (见 tests/test_filename_alignment.py 的契约断言)。
+
+    查找顺序:
+      - ``__main__``:打包形态下入口脚本以 ``__main__`` 的身份执行,
+        ``desktop`` 不会被注册进 sys.modules,只能从这儿取;
+      - ``import desktop``:源码形态(以及测试)走这条。
+    """
+    detector = getattr(sys.modules.get("__main__"), "detect_ffmpeg", None)
+    if detector is not None:
+        return detector
+    try:
+        import desktop
+
+        return getattr(desktop, "detect_ffmpeg", None)
+    except Exception as exc:  # noqa: BLE001 - 探测能力缺失不该让接口 500
+        log.debug("拿不到 ffmpeg 检测函数:%s", exc)
+        return None
+
+
+def _ffmpeg_info(refresh: bool = False) -> dict:
+    """ffmpeg 的可用性与版本:``{ok, version}``。
+
+    缺 ffmpeg 是安装包形态的高频故障(音视频合并失败),所以这里给结构化
+    结果而不是布尔,让界面能说出「有但版本多少」。
+
+    响应里**不含可执行文件路径**:那是本机信息,不该从接口出去。
+    """
+    detector = _ffmpeg_detector()
+    if detector is None:
+        return {"ok": False, "version": ""}
+    try:
+        result = detector(refresh=refresh)
+    except Exception as exc:  # noqa: BLE001 - 探测失败不该让接口 500
+        log.warning("检测 ffmpeg 失败:%s", exc)
+        return {"ok": False, "version": ""}
+    if not isinstance(result, dict):
+        return {"ok": False, "version": ""}
+    return {"ok": bool(result.get("ok")),
+            "version": str(result.get("version") or "")}
 
 
 @app.route("/api/app/quit", methods=["POST"])

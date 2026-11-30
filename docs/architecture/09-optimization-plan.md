@@ -364,14 +364,14 @@ TECH-08 与 TECH-11 都改 `pages/downloads.js`，TECH-01 与 TECH-08 都改 `ap
 | D2 | 引入 ruff 作为开发依赖 | `requirements-dev.txt`，版本固定 | CI 可直接用，避免规则随版本漂移 |
 | D3 | 首轮全平台测试若有失败 | 全部修到绿 | 只有「该平台不存在这个能力」的用例可 `skipif`，逐条写明原因 |
 | D4 | `test_app.py` 是否拆分 | 不拆 | 若改为两个以上 agent 并行改前端，先拆 |
-| D5 | 打包版通知实现 | 收 pync vendor | osascript 会丢掉点击动作 |
+| D5 | 打包版通知实现 | 收 pync vendor（已落 spec：`collect_data_files("pync")` + `copy_metadata("pync")`） | osascript 会丢掉「点击通知在 Finder 中显示」的动作 |
 | D6 | 发版是否自动生成 Release 正文 | 自动 | 正文取 CHANGELOG 版本段，标题取第一个加粗短语 |
 
 ## 8. 状态表
 
 | 包 | 优先级 | 规模 | 状态 | 依赖 |
 |---|---|---|---|---|
-| TECH-01 | P0 | M | 待开始 | TECH-12（`/api/app/info`） |
+| TECH-01 | P0 | M | 待开始（`/api/app/info` 已就绪） | TECH-12（已完成） |
 | TECH-02 | P1 | M–L | 已完成（2026-11-30；首轮全矩阵结果待推送后回填） | TECH-03 |
 | TECH-03 | P1 | S | 已完成（2026-11-30） | — |
 | TECH-04 | P1 | M | 已完成（2026-11-30；Windows 上游豁免待 CI 首轮确认） | TECH-02 |
@@ -382,7 +382,7 @@ TECH-08 与 TECH-11 都改 `pages/downloads.js`，TECH-01 与 TECH-08 都改 `ap
 | TECH-09 | P1 | M | 已完成（2026-11-30） | TECH-07 |
 | TECH-10 | P1 | M | 已完成（2026-11-30；浏览器实测待补） | — |
 | TECH-11 | P1 | S | 已完成（2026-11-30；浏览器实测待补） | — |
-| TECH-12 | P1 | M | 待开始 | TECH-04 |
+| TECH-12 | P1 | M | 已完成（2026-11-30；Windows 分支未实测） | TECH-04 |
 | TECH-13 | P2 | S | 待开始 | 无技术依赖；建议排在 TECH-02 之后 |
 | TECH-14 | P2 | S | 待开始 | — |
 | TECH-15 | P2 | S | 待开始 | TECH-06 |

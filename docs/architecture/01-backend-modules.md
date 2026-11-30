@@ -450,3 +450,7 @@ queued ──► downloading ──► merging ──► done
 - **INV-DESK-01**：关窗口 = 隐藏到 Dock，后台继续下载；退出走 `/api/app/quit` → `quit.request` → 守护线程优雅停服。
 - **INV-DESK-02**：已有实例时打开客户端窗口连接，不另起服务。
 - **INV-DESK-03**：端口被占自动向后找空闲端口；单实例锁仍是最终约束。
+- **INV-DESK-04**：桌面壳一律用 `bd.desktop` logger，**禁止 `print`**（GUI 形态没有终端，print 的内容用户看不到）；所有 `except` 必须留痕——预期内的记 `debug`，不该发生的记 `warning`/`exception`。
+- **INV-DESK-05**：`--selftest` 探测三项（模板 `/`、静态资源 `/static/css/main.css`、运行时信息 `/api/app/info`），**都不依赖登录态**（它跑在打包产物里）；退出码 `0` 通过 / `3` 服务没起来 / `4` 导入 app 失败 / `5` 服务起来了但探测项没过。
+- **INV-DESK-06**：装 `sys.excepthook` 与 `threading.excepthook`（幂等，不吞掉原钩子，KeyboardInterrupt 不弹提示），主线程与后台线程的未捕获异常都要写日志并提示用户。
+- **INV-DESK-07**：`app.py` **不得出现 `subprocess`**（路由层不碰系统命令，统一走 `files` 的跨平台封装——`tests/test_filename_alignment.py` 锁死这条）；ffmpeg 检测放在桌面壳，`app.py` 通过 `_ffmpeg_detector()` 取结果，结果**不含可执行文件路径**。
