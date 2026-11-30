@@ -1,9 +1,8 @@
 import json
 import pytest
-import yt_dlp
 import bilibili_auth
 import bilibili_api
-from bilibili_auth import parse_poll_response, POLL_CODES, save_session, load_session, clear_session
+from bilibili_auth import parse_poll_response, POLL_CODES, clear_session
 
 
 def test_poll_codes_constants():
@@ -580,7 +579,6 @@ class _JarWithJct:
 
 
 def _stub_relation(monkeypatch, payload, captured=None):
-    import requests as _requests
     monkeypatch.setattr(bilibili_api, "_auth_session",
                         lambda context=None: (None, _JarWithJct()))
     monkeypatch.setattr(bilibili_api, "_ensure_context_current", lambda ctx: None)

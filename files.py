@@ -7,8 +7,7 @@ from glob import escape as glob_escape
 from pathlib import Path
 
 import config
-import taskstore
-from extras import sanitize_filename, build_filename
+from extras import build_filename
 from taskstore import (_tasks, _tasks_lock, _persist, _final_paths,
                        _final_paths_lock, stem_belongs,
                        resolve_download_path, UnsafeDownloadPathError,

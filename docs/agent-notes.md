@@ -147,6 +147,13 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S4 测试纪律
 
+### b站下载:「未使用的导入」可能是测试挂载点——删导入前先 grep tests(2026-11-30 TECH-03)
+
+- **规则**:`downloader.py` 等模块里看似未使用的导入,可能是 tests 用字符串路径挂桩的挂载点——`monkeypatch.setattr("app.downloader.resolve_playlist", ...)` 要求该名字在模块命名空间里真实存在;`test_storage.py` 还会用 `getattr(downloader, "_load_persisted")` 取源码做检查。删掉这类导入,测试会静默变红或检查失效,而 ruff 的 F401 只会报告它「未使用」。
+- **现状**:已按 ruff 基线清零(TECH-03),挂载点统一用 `# noqa: F401` + 中文注释标注(如 `from parsing import resolve_playlist  # noqa: F401 tests/test_app.py:1778 批量下载挂桩`、`_load_persisted,  # noqa: F401 test_storage.py 源码检查挂载点`)。
+- **怎么判断**:删任何 F401 前,先 `grep -rn "模块名.函数名" tests/`,字符串路径(`"app.downloader.xxx"`)和 `getattr` 都要查;命中的就是挂载点,加 noqa 注释,不删。
+- **适用**:任何「静态检查报未使用」但删除会打红测试的场景;新增同类挂载点时,导入处随手加 noqa 注释登记契约。
+
 ### b站下载 前端改动的两个必查项（2026-11-11 修复轮实测）
 
 - 该项目 tests/test_app.py 用「整个前端拼接包」的子串断言锁定大量实现细节（updateLibCount 必须 DOM 口径且不得引用 state.checked、hasVisibleChecks 必须含 DOM 查询串、.uc-auto.on 必须保留 accent-soft、fav-tag/uc-badge 追更中 类名、minmax 轨道公式等）。改前端前先 grep test_app.py 的相关断言，修复要与测试同步改（本次只动过 1 处 mgr 死类标记），改完跑 pytest 全量。

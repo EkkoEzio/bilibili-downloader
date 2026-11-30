@@ -7,7 +7,6 @@ import os
 import threading
 import time
 import uuid
-from pathlib import Path
 
 import storage
 from bilibili_auth import (AuthContextChangedError, commit_if_current,

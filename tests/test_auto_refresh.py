@@ -371,7 +371,7 @@ def test_fetch_new_stops_when_page_covered(monkeypatch):
 
 
 def test_fetch_new_rate_limited(monkeypatch):
-    calls = _patch_fetch_calls(monkeypatch, {})
+    _patch_fetch_calls(monkeypatch, {})
     new, newest = auto_refresh.fetch_new(1, {"bvid": "x", "ts": 1, "fetched_at": time.time()})
     assert new == [] and newest is None
 

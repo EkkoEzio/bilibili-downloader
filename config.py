@@ -186,9 +186,12 @@ def set_config(patch: dict) -> dict:
 
 def get_ratelimit_bytes():
     """yt-dlp 的 ratelimit(字节/秒),None 表示不限速。"""
-    if RATELIMIT_MBPS <= 0:
+    # RATELIMIT_MBPS 不是漏写:模块在导入/更新期用 globals()[key.upper()] 按
+    # _FIELDS 字段表动态注入配置项(见上方 _load 循环与 set_config),静态
+    # 工具看不见这个接口。唯一入口仍是 _FIELDS 表(INV-CFG-01/02)。
+    if RATELIMIT_MBPS <= 0:  # noqa: F821 动态注入的全局,静态工具不可见
         return None
-    return RATELIMIT_MBPS * 1024 * 1024
+    return RATELIMIT_MBPS * 1024 * 1024  # noqa: F821 同上
 
 
 _DEFAULT_PORT = 5050

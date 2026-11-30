@@ -187,7 +187,6 @@ def test_up_list_add_baseline_falls_back_to_now(client, monkeypatch, tmp_path):
 def test_up_list_check_runs_refresh_in_background(client, monkeypatch):
     """手动检查与后台自动下载同一逻辑(auto_refresh.refresh_once),异步执行。"""
     import app as app_module
-    import auto_refresh
     done = threading.Event()
     calls = []
 
@@ -3176,7 +3175,6 @@ def test_collection_subs_rerender_covers_fav_page():
 
 def test_collection_add_skips_rebaseline_when_already_subscribed():
     """已订阅时重复调用不再拉一次全集内容(省请求,也避免拉取失败误报 502)。"""
-    import app as app_module
     src = (_js_dir().parent.parent / "app.py").read_text(encoding="utf-8")
     start = src.find("def collection_add():")
     body = src[start:src.find("@app.route(\"/api/collection/remove\"")]
@@ -3904,7 +3902,6 @@ def test_online_resolve_cache_isolated_by_auth_context(monkeypatch):
     直接拿到 A 的档位与 token;旧 token 最长可续 105 分钟(2026-11-23 审查)。
     """
     import online
-    import bilibili_auth
 
     ctx_a = {"authenticated": True, "source": "qr",
              "fingerprint": "a" * 64, "incarnation": "9" * 32, "generation": 1}

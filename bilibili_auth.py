@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Optional
 
 import requests
-import yt_dlp
 
 import browser_cookies
 import storage

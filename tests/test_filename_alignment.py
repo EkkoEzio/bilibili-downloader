@@ -1074,7 +1074,7 @@ def test_delete_file_part_cleanup_skips_surviving_same_stem(monkeypatch, tmp_pat
     """同标题的存活**下载中**任务仍在下载时,其 .part 是进行中状态,不得被清掉。"""
     monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
     (tmp_path / "同名视频.mp4.part").write_bytes(b"downloading")
-    victim = _mk_task("pt3", status="cancelled", title="同名视频")
+    _mk_task("pt3", status="cancelled", title="同名视频")
     survivor = _mk_task("pt4", status="downloading", title="同名视频")
     survivor["task_id"] = "pt4"
     try:

@@ -18,7 +18,7 @@ def test_write_is_atomic_and_locked(tmp_path):
     """写必须 tmp + os.replace 原子替换;同路径并发写后仍是合法 JSON。"""
     assert "os.replace" in inspect.getsource(storage.write_json), "必须原子 rename"
     f = tmp_path / "c.json"
-    threads = [threading.Thread(target=lambda: storage.write_json(f, {"n": i, "pad": "x" * 200}))
+    threads = [threading.Thread(target=lambda i=i: storage.write_json(f, {"n": i, "pad": "x" * 200}))
                for i in range(16)]
     [t.start() for t in threads]
     [t.join() for t in threads]

@@ -25,11 +25,19 @@ from quality import best_video_audio_choice, resolve_quality_label
 from request_governor import UpstreamRateLimitError, governor
 
 from taskstore import (_tasks, _tasks_lock, _persist, _final_paths,
-                       _final_paths_lock, _load_persisted, _task_files,
+                       _final_paths_lock,
+                       # _load_persisted 是测试契约:test_storage.py 用
+                       # getattr(downloader, "_load_persisted") 检查其源码。
+                       _load_persisted,  # noqa: F401 test_storage.py 源码检查挂载点
+                       _task_files,
                        _task_files_state,
                        ACTIVE, TERMINAL, TaskStoreWriteError,
-                       get_task, list_tasks, find_active_by_url, is_downloaded,
-                       find_task_files, delete_tasks as _store_delete_tasks,
+                       get_task, list_tasks, find_active_by_url,
+                       # 以下 2 个是测试 monkeypatch 挂载点(字符串路径
+                       # setattr / 属性访问都落在 downloader 命名空间):
+                       is_downloaded,  # noqa: F401 tests/test_auto_refresh.py 打桩点
+                       find_task_files,  # noqa: F401 tests/test_app.py reveal 路由挂桩
+                       delete_tasks as _store_delete_tasks,
                        delete_tasks_detailed as _store_delete_tasks_detailed,
                        delete_invalid_tasks as _store_delete_invalid_tasks,
                        create_tasks_if_absent, request_task_cancellation,
@@ -40,10 +48,16 @@ from taskstore import (_tasks, _tasks_lock, _persist, _final_paths,
                        mark_persistence_success, mark_persistence_failure,
                        new_artifact_set_id, MEDIA_EXTS,
                        TASK_SCHEMA_VERSION, MANIFEST_VERSION)
-from parsing import parse_video, parse_part, resolve_playlist, _ydl_opts
+from parsing import parse_video, parse_part, _ydl_opts
+from parsing import resolve_playlist  # noqa: F401 tests/test_app.py:1778 批量下载挂桩
 from files import (build_filename, tmpl_literal,
                    align_task_file as _align_task_file,
-                   resolve_rename_conflict, reveal_path, open_dir)
+                   # resolve_rename_conflict 是 app.py 经 downloader 命名空间
+                   # 调用的再导出(app.py「删除/改名冲突处理」路由),删导入会
+                   # 静默 AttributeError:
+                   resolve_rename_conflict,  # noqa: F401 app.py:1597 经此调用
+                   reveal_path,  # noqa: F401 tests/test_app.py:486、test_filename_alignment.py:480 挂桩
+                   open_dir)  # noqa: F401 tests/test_app.py:499 挂桩
 
 log = logging.getLogger("bd.downloader")
 

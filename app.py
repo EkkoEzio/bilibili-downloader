@@ -198,8 +198,10 @@ def _number(value, field: str, *, default=None, minimum=None, maximum=None):
         try:
             result = int(token) if re.fullmatch(r"[+-]?\d+", token) else float(token)
         except (TypeError, ValueError, OverflowError):
+            # 校验型转换:解析失败即无效输入,无需保留原始异常链
             raise ApiError(
-                400, "invalid_field", f"{field} 必须是有限数值", field=field)
+                400, "invalid_field", f"{field} 必须是有限数值",
+                field=field) from None
     else:
         raise ApiError(400, "invalid_field", f"{field} 必须是有限数值", field=field)
     if isinstance(result, float) and not math.isfinite(result):
@@ -699,26 +701,29 @@ def client_log():
         track = _string(event.get("track"), "track", max_length=8) or "video"
         quality = _string(event.get("quality"), "quality", max_length=32)
 
-        def _num(field_name):
-            value = event.get(field_name)
+        def _num(field_name, ev):
+            value = ev.get(field_name)
             if value is None:
                 return None
             try:
                 return round(float(value), 2)
             except (TypeError, ValueError):
+                # 校验型转换:失败即无效输入,原始异常无诊断价值
                 raise ApiError(400, "invalid_field",
-                               f"{field_name} 必须是数字", field=field_name)
+                               f"{field_name} 必须是数字",
+                               field=field_name) from None
 
-        t = _num("t")
-        ahead = _num("ahead")
-        drift = _num("drift")
+        t = _num("t", event)
+        ahead = _num("ahead", event)
+        drift = _num("drift", event)
         stall_ms = event.get("stallMs")
         if stall_ms is not None:
             try:
                 stall_ms = int(stall_ms)
             except (TypeError, ValueError):
+                # 校验型转换:失败即无效输入,原始异常无诊断价值
                 raise ApiError(400, "invalid_field", "stallMs 必须是整数",
-                               field="stallMs")
+                               field="stallMs") from None
         _diag_log.info(
             "播放诊断 kind=%s mode=%s track=%s t=%ss ahead=%ss drift=%ss "
             "quality=%s stallMs=%s",
@@ -1018,11 +1023,11 @@ def collection_add():
         raise
     except auth.AuthContextChangedError:
         raise
-    except Exception:
+    except Exception as exc:
         # 拉不到基线时明确失败:没有基线的订阅会把整个合集一次性下完
         log.exception("合集订阅建立基线失败 kind=%s id=%s", kind, cid)
         raise ApiError(502, "baseline_failed",
-                       "无法读取该合集/收藏夹内容，未建立订阅（避免把历史内容全部下载）")
+                       "无法读取该合集/收藏夹内容，未建立订阅（避免把历史内容全部下载）") from exc
     baseline = [it.get("bvid") for it in items if it.get("bvid")]
     if not baseline:
         # 空基线 = 该订阅此后永远把「当前条目」重建为基线、一条不下:
@@ -1036,7 +1041,7 @@ def collection_add():
                                        seen_bvids=baseline, quality=quality)
     except up_list.UpListCapacityError as exc:
         # 容量错误已由全局 handler 转成明确提示;这里补上"未建立订阅"的语境
-        raise ApiError(400, "collection_too_large", str(exc))
+        raise ApiError(400, "collection_too_large", str(exc)) from exc
     entry.pop("seen_bvids", None)
     return jsonify({"ok": True, "collection": entry,
                     "baseline_count": len(baseline)})
@@ -1634,7 +1639,7 @@ def app_quit():
     try:
         request_file.write_text(str(os.getpid()), encoding="utf-8")
     except OSError as exc:
-        raise ApiError(500, "quit_failed", f"无法写入退出请求:{exc}")
+        raise ApiError(500, "quit_failed", f"无法写入退出请求:{exc}") from exc
     return jsonify({"ok": True})
 
 

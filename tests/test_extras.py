@@ -1,6 +1,4 @@
 """extras.py:弹幕 protobuf 解析 / XML 落盘 / bvid 提取。"""
-import pytest
-
 import extras
 
 

@@ -788,7 +788,6 @@ def search_videos(keyword: str, page: int = 1, *, context=None) -> list[dict]:
         bvid = raw.get("bvid") or ""
         if not bvid:
             continue
-        stat = raw.get("video_review") or raw.get("play") or 0
         items.append({
             "bvid": bvid,
             "title": _strip_em(raw.get("title")),

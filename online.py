@@ -556,9 +556,9 @@ def _match_track(payload: Optional[dict], track: dict) -> Optional[str]:
     if track.get("kind") == "audio":
         return payload.get("audio") or None
     label = track.get("label")
-    for quality in payload.get("qualities") or []:
-        if quality.get("label") == label and quality.get("token"):
-            return quality["token"]
+    for quality_item in payload.get("qualities") or []:
+        if quality_item.get("label") == label and quality_item.get("token"):
+            return quality_item["token"]
     return None
 
 

@@ -1,0 +1,21 @@
+# Ruff 静态检查最小规则集(TECH-03)。
+# 不用 ruff 默认集:0.17 的默认集在本仓库报 288 条,多为风格噪音;
+# 这里只保留「真 bug」类规则,基线已清零(2026-11-30)。
+# 运行:ruff check . 或 uvx ruff check --isolated . (版本见 requirements-dev.txt)
+[tool.ruff.lint]
+select = [
+    "E9",   # 语法错误 / 运行期必炸(如 NameError 风险)
+    "F63",  # 无效的集合/元组比较
+    "F7",   # 语法层错误(如裸分号)
+    "F82",  # 未定义名字(曾在线上造成 /api/fav-seasons 8 次 500)
+    "F401", # 未用导入(测试 monkeypatch 挂载点用 noqa 白名单管理)
+    "F841", # 赋值后未用的局部变量
+    "E711", # 与 None 用 ==/!= 比较
+    "E712", # 与 True/False 用 ==/!= 比较
+    "E722", # 裸 except
+    "B006", # 可变默认参数
+    "B011", # assert False
+    "B017", # pytest.raises(Exception) 过宽
+    "B023", # 循环变量被闭包捕获(晚绑定陷阱)
+    "B904", # except 内 raise 不带 from(异常链断裂)
+]
