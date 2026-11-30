@@ -385,7 +385,7 @@ TECH-08 与 TECH-11 都改 `pages/downloads.js`，TECH-01 与 TECH-08 都改 `ap
 | TECH-12 | P1 | M | 已完成（2026-11-30；Windows 分支未实测） | TECH-04 |
 | TECH-13 | P2 | S | 已完成（2026-12-01；真发版流程未实跑，需维护者执行一次） | 无 |
 | TECH-14 | P2 | S | 待开始 | — |
-| TECH-15 | P2 | S | 待开始 | TECH-06 |
+| TECH-15 | P2 | S | 已完成（2026-12-01；真实切账号流程未在浏览器端到端跑） | TECH-06 |
 | TECH-16 | P2 | M | 按需 | — |
 | TECH-17 | P1 | S | 待开始 | 建议排在 TECH-12 之后（同在 `/api/app/*` 下） |
 

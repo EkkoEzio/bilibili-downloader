@@ -22,6 +22,7 @@ import yt_dlp
 
 import extras
 import config
+import bilibili_auth
 from quality import best_video_audio_choice, resolve_quality_label
 from request_governor import UpstreamRateLimitError, governor
 
@@ -764,7 +765,8 @@ def _prepare_download_attempt(task_id: str, url: str,
 
     - ``"go"``：可以发起本次下载，``opts`` 是本次要用的参数；
     - ``"cancelled"``：任务已被用户取消，调用方应落 cancelled 终态并返回；
-    - ``"gone"``：任务记录已被删除，调用方直接返回。
+    - ``"gone"``：任务记录已被删除，调用方直接返回；
+    - ``"auth_changed"``：认证上下文已变，调用方应落 failed 终态并返回。
 
     本函数只做「发起下载之前」的事：清掉上一次尝试捕获的路径、重置进度
     记账、经过媒体启动闸门、复查取消标志。yt-dlp 执行本身在调用方。
@@ -778,6 +780,12 @@ def _prepare_download_attempt(task_id: str, url: str,
         reset_hook = getattr(hook, "reset", None)
         if callable(reset_hook):
             reset_hook()
+    with _tasks_lock:
+        bound_task = dict(_tasks.get(task_id) or {})
+    # 认证上下文在「排队 + 闸门等待」期间可能又变了:重试循环里的每一次
+    # 尝试都要重新核对,否则第一轮用过时凭据、后面几轮用新凭据。
+    if not _auth_context_still_valid(bound_task):
+        return "auth_changed", None
     opts = _ydl_opts(base_opts)
     governor.wait("media", endpoint=url)
     # governor 等待可能很久(媒体间隔/冷却);期间用户可能已取消。
@@ -902,6 +910,31 @@ def _notify_download_done(task_id: str, done_title: str, actual_filename: str,
     log.info("任务完成 %s 《%s》", task_id, done_title)
 
 
+AUTH_CONTEXT_CHANGED_MESSAGE = "登录状态已变化，请重新下载"
+
+
+def _auth_context_still_valid(task: dict) -> bool:
+    """任务绑定的认证上下文是否仍然有效。
+
+    任务记录里存的是**创建时**的身份标记键（只存键，不存凭据）。执行时
+    比对当前上下文：
+
+    - 任务**没有**这个字段（旧任务 / 手工构造的任务）→ 视为有效。
+      「上下文未知」不能当成「上下文已变」：那会让所有历史任务在下一次
+      升级后集体失败（旧任务必须继续能下载）。
+    - 任务有键但当前上下文取不到 → 视为有效（读状态失败不等于账号变了；
+      宁可放行也不要因为一次状态读取抖动就判死）。
+    - 两边都有键且不一致 → 账号已切换，任务失效。
+    """
+    bound = str((task or {}).get("auth_context_key") or "")
+    if not bound:
+        return True
+    current = _current_auth_context_key()
+    if not current:
+        return True
+    return bound == current
+
+
 def _run_download(task_id: str, url: str, label: str, formats: list[dict], page: int) -> None:
     # 队列中等待时任务可能已被取消或删除；先检查，避免仍发解析请求。
     with _tasks_lock:
@@ -912,6 +945,15 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
         return
     if cancelled:
         _finalize_cancelled(task_id)
+        return
+
+    # 认证上下文校验(INV-AUTH-02):排队期间切了账号就不能再拿新账号的
+    # 凭据去跑这条旧任务。校验放在解析之前——解析本身就要用凭据发请求。
+    with _tasks_lock:
+        bound_task = dict(_tasks.get(task_id) or initial)
+    if not _auth_context_still_valid(bound_task):
+        log.error("认证上下文已变化,任务终止 task_id=%s", task_id)
+        _mark_download_failed(task_id, AUTH_CONTEXT_CHANGED_MESSAGE)
         return
 
     # formats 为空时(批量任务未预解析),自己解析补上
@@ -1018,6 +1060,12 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
         if state == "cancelled":
             _finalize_cancelled(task_id)
             return
+        if state == "auth_changed":
+            # 认证上下文变了:确定性失败,不重试(重试只会用新账号的凭据
+            # 把旧任务重下一次,正是 INV-AUTH-02 要防的事)。
+            log.error("认证上下文已变化,任务终止 task_id=%s", task_id)
+            _mark_download_failed(task_id, AUTH_CONTEXT_CHANGED_MESSAGE)
+            return
 
         # 只有 yt-dlp 执行段参与重试。成功后的收尾(改名对齐、弹幕、manifest
         # 刷新、终态提交)在重试 try 之外:收尾异常不是「下载失败」,重试只会
@@ -1080,10 +1128,32 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
     _mark_download_failed(task_id, str(last_err) if last_err is not None else "未知错误")
 
 
+def _current_auth_context_key() -> str:
+    """当前认证上下文的**账号绑定键**（不含凭据）。
+
+    任务记录用它绑定「创建时的账号」。只存来源、账号指纹哈希与生命期，
+    **不含代际**；绝不存 SESSDATA / bili_jct / Cookie 内容
+    （INV-AUTH-04）；键可以安全落进 tasks.json。
+
+    用「账号绑定键」而不是「含代际的身份键」：代际在**同一账号重新登录**
+    时也会推进,拿它绑定任务会让排队中的任务因为「代际变了」集体失败——
+    而账号根本没变。用 (source, fingerprint, incarnation) 才是「账号归属」
+    的正确口径(见 bilibili_auth.context_account_key 的说明)。
+
+    取不到上下文（读状态失败）时返回空串——空串表示「上下文未知」，
+    执行时不据此判失败（见 _auth_context_still_valid）。
+    """
+    try:
+        context = bilibili_auth.get_auth_context()
+    except Exception:
+        return ""
+    return bilibili_auth.context_account_key(context)
+
+
 def _new_task(url: str, label: str, page: int, *, title: str,
               thumbnail: str = "", uploader: str = "", uploader_mid=0,
               duration=0, bvid: str = "", source: str = "",
-              auto_attempt=0) -> dict:
+              auto_attempt=0, auth_context_key: str = "") -> dict:
     """构造尚未可见的 queued 任务；可见性由 create_tasks_if_absent 提交。"""
     task = {
         "task_id": uuid.uuid4().hex,
@@ -1108,6 +1178,10 @@ def _new_task(url: str, label: str, page: int, *, title: str,
         task["source"] = str(source)
         if source == "auto_refresh":
             task["auto_attempt"] = max(0, _to_mid(auto_attempt))
+    # 绑定创建时的认证上下文(只存键,不存凭据):排队期间切了账号就不能
+    # 再用新账号的凭据去执行这条旧任务(INV-AUTH-02)。
+    if auth_context_key:
+        task["auth_context_key"] = str(auth_context_key)
     return task
 
 
@@ -1141,6 +1215,7 @@ def start_download(url: str, label: str, page: int = 1, uploader_mid: int = 0) -
         uploader=summary.get("uploader", ""),
         uploader_mid=uploader_mid or summary.get("uploader_mid"),
         duration=summary.get("duration"),
+        auth_context_key=_current_auth_context_key(),
     )
     with _runtime_jobs_lock:
         created, duplicates = create_tasks_if_absent([task])
@@ -1165,6 +1240,8 @@ def start_batch(items: list[dict], label: str, max_concurrent: int = None) -> li
     ``config.MAX_CONCURRENT`` 的全局 gate 控制，避免不同批次各自放大并发。
     """
     candidates: list[dict] = []
+    # 整批绑定同一个创建时的认证上下文(只存键,不存凭据)。
+    auth_key = _current_auth_context_key()
     for item in items:
         url = str(item.get("url") or "")
         if not url:
@@ -1183,6 +1260,7 @@ def start_batch(items: list[dict], label: str, max_concurrent: int = None) -> li
             bvid=item.get("bvid", ""),
             source=item.get("source", ""),
             auto_attempt=item.get("auto_attempt", 0),
+            auth_context_key=auth_key,
         ))
 
     with _runtime_jobs_lock:

@@ -215,6 +215,8 @@ startTaskUpdates()
 
 认证变化事件带 `auth_incarnation + auth_generation`；任一变化 → 清账号绑定视图与选择集 → 按新上下文重载。
 
+**账号绑定视图的慢响应必须核对代际才落地**（关注态等）：请求发起时记下 `incarnation:generation`，响应回来时不一致就整批丢弃——不入缓存、不改 DOM。只清缓存不够：在途请求返回后仍会把旧账号的关注态写回去。`login.js` 的 `_authVersion` 是模块私有的，跨模块读不到；`auth:changed` 事件的 `detail` 已带这两个字段，各自订阅一份即可，不必新增全局可变状态。
+
 ## 11. 样式体系
 
 `static/css/main.css` 单文件，视觉系统 v4「Vercel · Geist」：

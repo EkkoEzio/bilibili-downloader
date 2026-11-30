@@ -359,6 +359,58 @@ def _get_auth_context_locked() -> dict:
     return context
 
 
+def context_identity_key(context) -> str:
+    """认证上下文的**身份标记键**：来源 + 账号指纹 + 生命期 + 代际。
+
+    与 bilibili_api._context_key 的区别（两个同名概念，别混）：
+
+    - ``bilibili_api._context_key`` 是**缓存命名空间**：只认「已确认账号身份」
+      的完整 incarnation context，未确认身份时返回 None，调用方据此**拒绝
+      缓存**（那是缓存隔离的语义）。
+    - 本函数是**身份标记**：任何上下文都要有键。匿名态也要能区分「登出后的
+      第 2 代」与「第 5 代」——两者落进同一个不带身份的槽位，就是旧账号的
+      结果被交给新账号（INV-AUTH-02）。
+
+    键里只有哈希与计数，绝不包含 SESSDATA / bili_jct / Cookie 内容
+    （INV-AUTH-04）；可以安全写进任务记录落盘。
+    """
+    if not isinstance(context, dict):
+        return ""
+    source = str(context.get("source") or "none")
+    fingerprint = str(context.get("fingerprint") or "").lower()
+    incarnation = str(context.get("incarnation") or "").lower()
+    try:
+        generation = int(context.get("generation"))
+    except (TypeError, ValueError):
+        generation = -1
+    return f"{source}|{fingerprint}|{incarnation}|{generation}"
+
+
+def context_account_key(context) -> str:
+    """认证上下文的**账号绑定键**：来源 + 账号指纹 + 生命期（**不含代际**）。
+
+    与 ``context_identity_key`` 的差别只有一条：**不含 generation**。
+
+    为什么任务绑定要用这个：generation 在「同一账号重新登录」时也会推进
+    （INV-AUTH-03：来源/账号变化沿用当前 incarnation、推进 generation；
+    指纹升级同样推进）。拿含代际的键绑定下载任务，用户重新扫一次码，
+    排队中的任务就会因为「代际变了」集体失败——但账号根本没变，下载用新
+    拿到的同一账号凭据完全正常。代际对**缓存命名空间**有意义（要精确
+    区分每一代），对**账号归属**没有增量信息：账号身份由
+    (source, fingerprint) 决定，incarnation 只额外覆盖「认证状态丢失 →
+    换新生命期」这种「已经认不出是哪个账号」的情形。
+
+    键里只有哈希与计数，绝不包含 SESSDATA / bili_jct / Cookie 内容
+    （INV-AUTH-04）；可以安全写进任务记录落盘。
+    """
+    if not isinstance(context, dict):
+        return ""
+    source = str(context.get("source") or "none")
+    fingerprint = str(context.get("fingerprint") or "").lower()
+    incarnation = str(context.get("incarnation") or "").lower()
+    return f"{source}|{fingerprint}|{incarnation}"
+
+
 def get_auth_context() -> dict:
     """返回不含 Cookie 的可序列化认证快照。"""
     with _session_lock:

@@ -167,6 +167,8 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 - **INV-AUTH-04**：对外只暴露 `auth_source / account_fingerprint / auth_incarnation / auth_generation / authenticated`；绝不返回 SESSDATA / bili_jct / Cookie 内容。
 - **INV-AUTH-05**：切来源或退出可以清请求间隔，但不能清账号级风控冷却。
 - **INV-AUTH-06**：任何交给 yt-dlp 的 cookiefile 必须是一次性 0600 副本；QR 导出文件与用户导入的 cookies.txt 原件只读（yt-dlp 的 close() 会非原子回写 cookiefile）。副本创建失败 → 匿名降级（返回 `{}`）；副本 unlink 失败 → 静默留到下次回收。
+- **INV-AUTH-07**：下载任务必须绑定**创建时的账号绑定键**（`source|fingerprint|incarnation`，**不含代际**）。执行时比对当前上下文，不一致 → 任务 `failed`（文案「登录状态已变化，请重新下载」）。**代际不能进这个键**：generation 在同账号重新登录、指纹升级时也会推进，用它绑定会让用户重新扫一次码就导致排队任务集体失败，而账号根本没变。**旧任务（无该字段）继续可下载**——「上下文未知」不等于「上下文已变」。
+- 三种键的口径别混：**缓存命名空间**（`bilibili_api._context_key`，只认已确认身份，认不出就拒绝缓存）、**身份标记键**（`context_identity_key`，含代际，任何上下文都要有，匿名态也要能区分不同代）、**账号绑定键**（`context_account_key`，不含代际，用于任务归属）。
 
 **失败姿态**：扫码过期 → 前端提示重生成；凭据落盘失败 → 500 `credential_persist_failed`；上下文竞态 → 409；副本创建失败 → 匿名降级（与 stale 上下文同一语义）。
 

@@ -105,12 +105,29 @@ def _cleanup(now: float) -> None:
 
 
 def _context_key_of(context) -> str:
-    """认证上下文的可比较键;无账号时给 "anon"。"""
+    """认证上下文的可比较键;无上下文给 "anon"。
+
+    两种口径(别混)：
+
+    - **已确认账号身份**：用完整 incarnation 键(bilibili_api._context_key 的
+      口径)——缓存命名空间。
+    - **未确认身份**(未登录 / 只有来源级指纹)：用**身份标记键**
+      (bilibili_auth.context_identity_key)，它同样带 incarnation 与
+      generation。旧实现这里一律给 "anon"，于是「第 2 代匿名」与「第 5 代
+      匿名」共用一个不带身份标记的槽位——旧账号的结果就落进了那个槽
+      (INV-AUTH-02)。
+
+    没有任何上下文的(None)才给 "anon"：那表示「这次解析压根没绑定身份」。
+    """
+    if not isinstance(context, dict):
+        return "anon"
     try:
         key = bilibili_api._context_key(context)
     except Exception:
         key = None
-    return repr(key) if key is not None else "anon"
+    if key is not None:
+        return repr(key)
+    return bilibili_auth.context_identity_key(context) or "anon"
 
 
 # token 化流代理只回源 B 站自家 CDN(2026-11-23 审查,遗留项 21)。
@@ -282,9 +299,15 @@ def _resolve_via_api(url: str) -> Optional[dict]:
 
     全程使用同一认证快照:两个接口各取一次快照会在切换期间混合身份,
     结果也可能属于已过期的旧账号(2026-11-23 审查)。
+
+    取快照期间账号切换 → AuthContextChangedError **不吞**:吞掉等于把
+    这次解析降级成「无身份的匿名结果」,旧账号的档位与 token 会落进不带
+    身份标记的缓存槽(INV-AUTH-02,2026-12-01 TECH-15)。
     """
     try:
         context, _cookiejar = bilibili_auth.get_auth_snapshot()
+    except bilibili_auth.AuthContextChangedError:
+        raise
     except Exception:
         context = None
     try:
@@ -382,6 +405,10 @@ def _resolve_via_api_with_context(url: str, context) -> Optional[dict]:
         }
     except StreamHostNotAllowedError:
         raise
+    except bilibili_auth.AuthContextChangedError:
+        # 账号在解析期间变了:这不是「直连路径不适用」,不能回落 yt-dlp
+        # (回落会用新账号的凭据再解析一次,更糟)。抛出去让路由回 409。
+        raise
     except Exception:
         log.warning("在线播放直连解析异常,回落 yt-dlp", exc_info=True)
         return None
@@ -393,17 +420,26 @@ def resolve(url: str) -> dict:
     先走直连 API 快速路径(约 0.5s),失败回落 yt-dlp(2.5s+,行为不变)。
     缓存不绑定认证时,A 账号解析后切到 B,B 在 TTL 内会直接拿到 A 的档位与
     token(2026-11-23 审查)。
+
+    认证上下文在取快照期间变化时**不吞** AuthContextChangedError:
+    吞掉就等于把这次解析按「无身份的匿名结果」处理,旧账号的档位与
+    token 会落进一个不带身份标记的缓存槽(INV-AUTH-02)。这里让它抛出去,
+    路由翻成 409 auth_context_changed,前端提示重试。
     """
     try:
         context, _cookiejar = bilibili_auth.get_auth_snapshot()
     except bilibili_auth.AuthContextChangedError:
-        context = None
+        raise
     ctx_key = _context_key_of(context)
     now = time.time()
-    with _lock:
-        cached = _parse_cache.get((ctx_key, url))
-        if cached and cached["expires"] > now:
-            return cached["payload"]
+    # "anon" 是不带身份标记的键:那种槽位无法区分账号,旧账号的结果会被
+    # 下一个会话取用(INV-AUTH-02)。不读也不写它(2026-12-01 TECH-15)。
+    cacheable = ctx_key != "anon"
+    if cacheable:
+        with _lock:
+            cached = _parse_cache.get((ctx_key, url))
+            if cached and cached["expires"] > now:
+                return cached["payload"]
 
     try:
         payload = _resolve_via_api(url)
@@ -414,9 +450,15 @@ def resolve(url: str) -> dict:
     if payload is None:
         payload = _resolve_via_ytdlp(url, context=context)
 
-    with _lock:
-        _cleanup(now)
-        _parse_cache[(ctx_key, url)] = {"payload": payload, "expires": now + PARSE_TTL_SECONDS}
+    if cacheable:
+        with _lock:
+            _cleanup(now)
+            _parse_cache[(ctx_key, url)] = {
+                "payload": payload, "expires": now + PARSE_TTL_SECONDS}
+    else:
+        # 仍然做一次清理:过期 token 与重签记录要照常回收(与缓存写入无关)。
+        with _lock:
+            _cleanup(now)
     return payload
 
 
@@ -426,11 +468,15 @@ def _resolve_uncached(url: str) -> Optional[dict]:
     缓存里那份的直链已经作废才需要重签;不写回的话,前端断流自恢复再打解析
     接口,10 分钟内拿到的仍是同一批作废 token(2026-11-23 用户报障)。任何失败
     都返回 None——重签是尽力而为的自愈,认输后照旧回 502 走前端恢复。
+
+    认证上下文变化时**不吞** AuthContextChangedError(2026-12-01 TECH-15):
+    吞掉会按「无身份」处理,重签结果落进不带身份标记的缓存槽,旧账号的直链
+    就被下一个会话取用(INV-AUTH-02)。
     """
     try:
         context, _cookiejar = bilibili_auth.get_auth_snapshot()
     except bilibili_auth.AuthContextChangedError:
-        context = None
+        raise
     try:
         payload = _resolve_via_api(url)
         if payload is None:
@@ -438,13 +484,19 @@ def _resolve_uncached(url: str) -> Optional[dict]:
     except StreamHostNotAllowedError:
         log.warning("在线播放重新签发直链失败:上游直链主机族不在回源白名单内")
         return None
+    except bilibili_auth.AuthContextChangedError:
+        raise
     except Exception as exc:
         log.warning("在线播放重新签发直链失败: %s", type(exc).__name__)
         return None
     now = time.time()
     with _lock:
-        _parse_cache[(_context_key_of(context), url)] = {
-            "payload": payload, "expires": now + PARSE_TTL_SECONDS}
+        ctx_key = _context_key_of(context)
+        # 没有任何身份标记的键("anon")不写缓存:那正是旧账号结果与新账号
+        # 结果共用的槽位(2026-12-01 TECH-15)。
+        if ctx_key != "anon":
+            _parse_cache[(ctx_key, url)] = {
+                "payload": payload, "expires": now + PARSE_TTL_SECONDS}
     return payload
 
 
