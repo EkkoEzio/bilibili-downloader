@@ -18,7 +18,6 @@ tests/js_runner/drawer_a11y_test.mjs 驱动(零 npm 依赖,Node 18+ 原生 ESM
 注意:tests/test_app.py 是单写者文件(其它工作包也在改),所以本包另起
 test_a11y.py,不去碰 test_app.py。
 """
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -77,12 +76,10 @@ def _strip_css_comments(css: str) -> str:
 # ---------- 1. 抽屉 inert(行为级) ----------
 
 @pytest.fixture(scope="module")
-def driver_run():
+def driver_run(node_driver_factory):
     """跑一次 Node 行为驱动,结果在模块内共享。"""
     assert DRIVER.is_file(), "抽屉行为驱动脚本要存在"
-    return subprocess.run(
-        ["node", str(DRIVER)], capture_output=True, text=True, timeout=120,
-    )
+    return node_driver_factory(DRIVER, timeout=120)
 
 
 def test_drawer_inert_behavior(driver_run):

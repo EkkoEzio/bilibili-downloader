@@ -20,7 +20,7 @@ fi
 
 if [[ ! -x .venv/bin/python ]]; then
   if ! command -v python3 >/dev/null 2>&1; then
-    echo "错误：未找到 Python 3，请先安装 Python 3.10 或更高版本。"
+    echo "错误：未找到 Python 3，请先安装 Python 3.11 或更高版本（3.11 是最低支持版本）。"
     exit 1
   fi
   echo "首次运行：正在创建虚拟环境……"

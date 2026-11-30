@@ -21,7 +21,7 @@ BD_PORT=5051 ./启动.command
 
 ## 环境要求
 
-- Python 3.10+
+- Python 3.11+（3.11 是最低支持版本，CI 在 3.11 / 3.13 上验证；依赖 yt-dlp 要求 Python ≥ 3.11）
 - ffmpeg（音视频合并需要）
 - macOS 已测试；核心代码兼容 Linux/Windows，双击启动器和通知能力按平台有所不同
 

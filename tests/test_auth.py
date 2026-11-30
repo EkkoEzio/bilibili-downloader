@@ -1,4 +1,5 @@
 import json
+import os
 import pytest
 import bilibili_auth
 import bilibili_api
@@ -167,8 +168,10 @@ def test_ytdlp_cookie_arg_exports_per_context_file(tmp_path, monkeypatch):
             "qr-cookies-<inc>-<gen>.txt 不再被产生"
         assert export.exists()
         assert "SDATA" in export.read_text(encoding="utf-8")
-        assert _stat.S_IMODE(export.stat().st_mode) == 0o600, \
-            "导出文件是凭据,必须 0600(遗留项 23)"
+        if os.name == "posix":
+            assert _stat.S_IMODE(export.stat().st_mode) == 0o600, \
+                "导出文件是凭据,必须 0600(遗留项 23)"
+        # Windows 没有 POSIX 权限位,chmod 也不执行——该平台不存在这个能力。
     finally:
         _reset_auth_caches()
 
@@ -263,7 +266,10 @@ def test_cookie_file_source_returns_readonly_copy(tmp_path, monkeypatch):
         assert copy.name.startswith(bilibili_auth._COOKIE_COPY_PREFIX)
         text = copy.read_text(encoding="utf-8")
         assert "SESSDATA" in text and "imported_sdata" in text
-        assert _stat.S_IMODE(copy.stat().st_mode) == 0o600, "副本是凭据,必须 0600"
+        if os.name == "posix":
+            assert _stat.S_IMODE(copy.stat().st_mode) == 0o600, \
+                "副本是凭据,必须 0600"
+        # Windows 没有 POSIX 权限位——该平台不存在这个能力。
         assert "imported_sdata" in original.read_text(encoding="utf-8"), \
             "原文件内容不得被改动"
     finally:

@@ -1,1 +1,10 @@
+# 开发与 CI 依赖。只进开发环境与 CI,**不进运行时、不进安装包**
+# (打包脚本只拷 requirements.txt 与 requirements-build.txt)。
+#
+# ruff:静态检查。版本固定,避免规则集随版本漂移
+# (规则集在 pyproject.toml 的 [tool.ruff.lint],与本文件无关)。
 ruff==0.17.6
+# pytest:测试运行器。CI 与本地跑全量测试都要它
+# (.venv/bin/python -m pytest tests/ -q)。
+# 最低支持版本是 Python 3.11,pytest 9 要求 >=3.10,两者兼容。
+pytest==9.1.1

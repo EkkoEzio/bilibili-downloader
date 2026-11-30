@@ -44,6 +44,67 @@ config.TASKS_FILE = _TEST_SANDBOX / "tasks.json"
 instance_lock._lock_path = lambda: _TEST_SANDBOX / "app.lock"
 
 
+# ---------------------------------------------------------------------------
+# Node 行为驱动的公共入口(2026-11-30 TECH-02)
+# ---------------------------------------------------------------------------
+# 前端行为断言靠 Node 最小 DOM 桩(零 npm 依赖,Node 18+ 原生 ESM)执行。
+# 三个地方都要跑它:test_app.py 的试点、test_player.py、test_a11y.py。
+#
+# 为什么要统一入口:
+# 1) 缺 node 时**本地开发**应跳过而不是报错(FileNotFoundError 会让整个
+#    文件红);但 CI 上 node 是 setup-node 钉死的,缺了要**失败**——那是
+#    环境坏了,静默跳过等于把行为断言悄悄废掉。CI_NODE_REQUIRED=1 时
+#    缺 node 直接失败。
+# 2) Windows 上 subprocess 的默认编码是 cp1252,node 驱动的失败分支输出
+#    含中文,解码会抛 UnicodeDecodeError 把「断言失败」变成「解码崩溃」。
+#    显式用 utf-8 + errors="replace"。
+import os
+import shutil
+import subprocess
+
+HAS_NODE = shutil.which("node") is not None
+NODE_REQUIRED = os.environ.get("CI_NODE_REQUIRED", "") == "1"
+
+
+def _run_node_driver(driver_path: str, *, timeout: int = 120):
+    """跑一个 Node 行为驱动脚本,返回 CompletedProcess(缺 node 时 None)。"""
+    if not HAS_NODE:
+        if NODE_REQUIRED:
+            raise RuntimeError(
+                "CI 上找不到 node——前端行为断言无法运行。"
+                "ci.yml 里有 setup-node 步骤,缺它说明环境有问题,必须暴露。")
+        return None
+    return subprocess.run(
+        ["node", str(driver_path)], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+
+
+@pytest.fixture(scope="session")
+def node_driver_factory():
+    """跑 Node 行为驱动的工厂:node_driver_factory(脚本路径) -> CompletedProcess。
+
+    缺 node 时:CI(``CI_NODE_REQUIRED=1``)让用例失败——CI 上 node 是
+    setup-node 钉死的,缺它说明环境坏了,静默跳过等于把行为断言悄悄废掉;
+    本地开发则 skip(该机器没装 Node 不是代码问题)。
+    输出按 utf-8 解码:Windows 默认 cp1252 解不了中文失败信息。
+
+    做成 session 级:module 级 fixture 也能安全依赖它。
+    """
+    def _run(driver_path, *, timeout: int = 120):
+        proc = _run_node_driver(driver_path, timeout=timeout)
+        if proc is None:
+            pytest.skip("需要 Node 18+(驱动前端行为断言)")
+        return proc
+    return _run
+
+
+@pytest.fixture
+def node_driver(node_driver_factory):
+    """单次跑 Node 行为驱动的便捷入口。"""
+    return node_driver_factory
+
+
 @pytest.fixture(autouse=True)
 def _isolate_pagecache(tmp_path, monkeypatch):
     import pagecache

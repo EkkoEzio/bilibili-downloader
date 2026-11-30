@@ -5136,7 +5136,7 @@ def test_search_results_belong_to_current_page():
         "goPage 必须无条件走 exitSearch(在途请求也要中止),不能只在搜索态才走"
 
 
-def test_pilot_deferred_session_behavior():
+def test_pilot_deferred_session_behavior(node_driver):
     """试点单测:Node 最小 DOM 桩真实执行 player/search 模块(遗留项 27)。
 
     绑定遗留项 24(player 会话代号)与 25(搜索响应页面归属)的行为:
@@ -5147,11 +5147,12 @@ def test_pilot_deferred_session_behavior():
     会把搜索态重新打开。
     """
     import os as _os
-    import subprocess as _sp
     base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
     driver = _os.path.join(base, "tests", "js_runner", "pilot_session_test.mjs")
     assert _os.path.isfile(driver), "试点驱动要存在"
-    proc = _sp.run(["node", driver], capture_output=True, text=True, timeout=60)
+    # 统一入口:缺 node 时本地跳过、CI 上失败;输出按 utf-8 解码(Windows
+    # 默认 cp1252 解码不了中文失败信息)(2026-11-30 TECH-02)。
+    proc = node_driver(driver, timeout=60)
     assert proc.returncode == 0, \
         f"试点行为断言失败(exit={proc.returncode}):\n{proc.stdout[-2000:]}\n{proc.stderr[-800:]}"
     assert "RESULT: ALL PASS" in proc.stdout, "试点驱动必须显式报告全通过"

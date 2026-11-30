@@ -17,7 +17,6 @@
 驱动写在这里,不去碰 test_app.py。
 """
 import os
-import subprocess
 
 import pytest
 
@@ -27,13 +26,10 @@ DRIVER = os.path.join(BASE, "tests", "js_runner", "player_robustness_test.mjs")
 
 
 @pytest.fixture(scope="module")
-def driver_run():
+def driver_run(node_driver_factory):
     """跑一次 Node 行为驱动,结果在模块内共享(别每个用例重跑一遍)。"""
     assert os.path.isfile(DRIVER), "行为驱动脚本要存在"
-    proc = subprocess.run(
-        ["node", DRIVER], capture_output=True, text=True, timeout=120,
-    )
-    return proc
+    return node_driver_factory(DRIVER, timeout=120)
 
 
 def _player_js() -> str:

@@ -59,6 +59,12 @@ jobs:
       # 对账 VERSION——tag 打错就会以错误版本号出包并发布。第一道闸:
       # tag 触发时对 GITHUB_REF_NAME,手动触发时对 version 输入(原先从未
       # 被读取);不一致直接 fail-fast,不烧三个平台的构建时长。
+      # 手动触发缺 version 时**明确失败**,不从 VERSION 兜底。
+      # 理由:VERSION 是「仓库当前版本」,而手动触发往往是为了重打某个
+      # 历史版本或试跑一条分支。若静默取 VERSION,操作者以为自己发的是
+      # 2.12.0、实际出的是 2.13.0 的包,而且 tag_name 会被补成 v2.13.0
+      # 直接发到 Releases——错版本一旦发布出去就撤不回来了。
+      # 要求填写 = 把这个决定权留在人手里,失败发生在出包之前。
       - name: 校验 tag 与 VERSION 一致
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
@@ -71,8 +77,8 @@ jobs:
             ACTUAL="${{ github.event.inputs.version }}"
           fi
           if [[ -z "${ACTUAL}" ]]; then
-            echo "手动触发未给 version 输入,以 VERSION 为准,跳过对账"
-            exit 0
+            echo "::error::手动触发必须填写 version 输入(不带 v,如 ${VER});不接受留空后从 VERSION 兜底——那会让操作者以为发的是别的版本、实际出的是 v${VER} 的包并直接发布。"
+            exit 1
           fi
           # 两边都去掉可能存在的前导 v 再比:手动触发的 version 输入按
           # 文档写的是不带 v 的 2.11.0,tag 触发带 v,原来直接比字符串会让
@@ -94,7 +100,24 @@ jobs:
           echo "版本: $(cat VERSION)"
           python -c "import platform,sys;print('解释器:',platform.machine(),sys.version.split()[0])"
           python -m pip install -q --upgrade pip
-          python -m pip install -q -r requirements.txt -r requirements-build.txt
+          python -m pip install -q -r requirements.txt -r requirements-build.txt -r requirements-dev.txt
+
+      # 出包前先跑一次全量测试(三个平台各约 20-35 秒)。
+      # 为什么放在这里:这是**最后一道**闸,此时版本已对账、工作区就是
+      # 即将出包的那份源码。此前 release.yml 的步骤是「版本对账 → 装依赖
+      # → 构建 → 自检 → 上传 → 发布」,一次都没跑过测试——测试从未在
+      # 3.13、Windows、Intel Mac 上跑过。日常 CI(ci.yml)负责拦截日常
+      # 改动,这一道负责保证「发出去的这一版测试是绿的」。
+      # 用例发现 Node:pytest 用 node 子进程驱动 tests/js_runner/*.mjs。
+      - name: 跑全量测试
+        shell: bash
+        env:
+          # 与 ci.yml 同一口径:CI 上 node 缺失必须失败(出包前这一道闸
+          # 更不能把前端行为断言悄悄跳掉)。
+          CI_NODE_REQUIRED: "1"
+          PYTHONUTF8: "1"
+        run: |
+          python -m pytest tests/ -q
 
       # Windows 要出单文件安装程序,需要 Inno Setup(编译 .iss)
       - name: 安装 Inno Setup(仅 Windows)
@@ -150,6 +173,28 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      # tag 名从 VERSION 文件取,而不是从触发源拼。
+      #
+      # 为什么不用 `format('v{0}', inputs.version)`:手动触发没填 version 时,
+      # 它会得到字符串 "v"——一个真实存在过的坏 tag 名(空版本号)。
+      # 上游「校验 tag 与 VERSION 一致」已经让「没填 version」这条路
+      # fail-fast 走不到这里,但 tag 名仍取自同一个单一事实源(VERSION),
+      # 才不会出现「对账用 A、发布用 B」的裂缝。tag 触发时 VERSION 与
+      # tag 已在上一步对过账,两者必然一致。
+      - name: 计算发布 tag
+        id: ver
+        shell: bash
+        run: |
+          VER="$(cat VERSION | tr -d '[:space:]')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION 文件里没有合法版本号: '${VER}'"
+            exit 1
+          fi
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "发布 tag: v${VER}"
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -162,9 +207,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           # 手动触发(workflow_dispatch)时 ref 是分支、没有 tag,不给
-          # tag_name 会发布失败;按 version 输入补出 vX.Y.Z。tag 触发时
-          # 直接用 ref 里的 tag 名。
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+          # tag_name 会发布失败;tag 触发时直接用同一个 vX.Y.Z。
+          tag_name: ${{ steps.ver.outputs.tag }}
           files: |
             artifacts/*.dmg
             artifacts/*.exe

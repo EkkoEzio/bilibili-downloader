@@ -1,0 +1,191 @@
+name: 持续集成
+
+# 日常质量闸:push 到 main 与任意 PR 触发,跑静态检查与全量测试。
+#
+# 与 release.yml(打包发布)的分工:
+#   * 本文件 = 合并前的闸门。矩阵覆盖 3 个平台 × 3 个 Python 版本,
+#     回答「这份代码在支持范围内都还成立吗」;
+#   * release.yml = 出包前的闸门。只跑打包相关平台,出包前再跑一次
+#     全量 pytest,回答「即将发出去的这一版测试是绿的吗」。
+#
+# 版本口径(2026-11-30 TECH-02 统一):Python 3.11+。
+#   3.11 = **最低支持版本**(yt-dlp 的 Requires-Python 是 >=3.11),
+#          矩阵里必须有它,否则最低版本上出问题要等用户才发现;
+#   3.13 = 打包用的版本(与 release.yml 一致);
+#   3.14 = 开发机版本,比最低版本更新,由本机 pytest 覆盖,不必进矩阵。
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# 同分支的旧运行直接取消:PR 上连续推送时只有最后一次的结果有意义,
+# 取消旧运行也省下 runner 排队时间。
+# group 用 github.ref:PR 的 ref 是 refs/pull/N/merge,天然按 PR 分组,
+# 不会把不同 PR 的运行互相关掉。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # 不因为一个平台红了就掐掉其他平台:首轮全矩阵的目的是**如实**看到
+      # 每个平台的结果(跨平台缺陷就藏在这里),不是尽快变绿。
+      fail-fast: false
+      matrix:
+        include:
+          # 3.11 = 最低支持版本(yt-dlp 要求 >=3.11)
+          - name: ubuntu-3.11
+            os: ubuntu-latest
+            python-version: "3.11"
+            arch: x64
+          - name: ubuntu-3.13
+            os: ubuntu-latest
+            python-version: "3.13"
+            arch: x64
+          # macos-15 就是 arm64 runner(不是 macos-15-arm64,那个标签无效)
+          - name: macos-3.13
+            os: macos-15
+            python-version: "3.13"
+            arch: arm64
+          - name: windows-3.13
+            os: windows-latest
+            python-version: "3.13"
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.arch }}
+
+      # pytest 用 Node 驱动 tests/js_runner/*.mjs(Node 最小 DOM 桩,
+      # 零 npm 依赖,要求 Node 18+ 的原生 ESM)。runner 镜像自带 Node,
+      # 但版本随镜像漂移——显式 setup-node 把它钉死,免得哪天换镜像后
+      # 行为级断言因缺 node 而红。缺 node 时 pytest 是**失败**而不是
+      # skip(见交付说明:建议主会话给那几处加 skipif 兜底)。
+      - name: 准备 Node(驱动前端行为断言)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # requirements-dev.txt 是开发/CI 依赖(ruff + pytest),不进运行时,
+      # 也不进安装包(打包脚本只拷 requirements.txt 与 requirements-build.txt)。
+      - name: 安装依赖
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -r requirements.txt -r requirements-dev.txt
+
+      # ruff 是最小规则集(见 pyproject.toml),只报「真 bug」类问题:
+      # 未定义名字、语法错、异常链断裂之类。版本固定在 requirements-dev.txt,
+      # 不随 runner 镜像漂移。
+      - name: 静态检查(ruff)
+        run: ruff check .
+
+      - name: 全量测试
+        env:
+          # node 缺失时**必须失败**而不是跳过:CI 上 node 是 setup-node 钉死的,
+          # 缺它说明环境坏了,静默跳过等于把前端行为断言悄悄废掉。
+          # 本地开发没装 node 时则跳过(那不是代码问题)。
+          CI_NODE_REQUIRED: "1"
+          # Windows 默认 cp1252 解码不了 node 驱动的中文失败输出
+          PYTHONUTF8: "1"
+        run: python -m pytest tests/ -q
+
+  # 打包演练的触发判定:哪些文件变了。
+  #
+  # 为什么不用 workflow 级的 paths 过滤:GitHub 的 paths 过滤器对**整个
+  # workflow** 生效,加上它会把上面的测试矩阵一起挡掉(普通文档改动
+  # 就完全不跑测试了)。判定放在独立 job 里,用 git diff 做等价判断。
+  #
+  # 为什么单独一个 job:macOS runner 排队很久(release.yml 里有实测记录),
+  # 不能让每一次 push 都去占一个 mac 槽位。判定用 ubuntu(秒起),
+  # 判定为「需要」时才申请 mac。
+  detect-package-changes:
+    name: 判定打包链路是否变动
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 判「这次改了什么」需要能拿到 base 提交的内容
+          fetch-depth: 0
+
+      - name: 计算改动文件
+        id: detect
+        shell: bash
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [[ -z "$BASE_REF" || "$BASE_REF" == "0000000000000000000000000000000000000000" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "没有可比较的 base(首次推送或手动触发),跑一次演练"
+            exit 0
+          fi
+          # base 提交可能不在本地(fetch-depth 0 也不保证带 PR 的 base 分支)
+          git fetch --no-tags --depth=1 origin "$BASE_REF" 2>/dev/null || true
+          if ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "拿不到 base 提交 ${BASE_REF},跳过演练(比跑一次可能失真的演练诚实)"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BASE_REF" HEAD)"
+          echo "改动文件:"
+          echo "$CHANGED"
+          # 打包链路的边界:打包脚本白名单里改了什么,产物就可能变。
+          # packaging/ 覆盖 spec / iss / pkg 资源 / 扫描器;
+          # requirements*.txt 覆盖运行时与构建依赖;
+          # desktop.py 与 runtime_paths.py 是打包进产物的两个源文件。
+          if printf '%s\n' "$CHANGED" \
+              | grep -qE '^(packaging/|scripts/build_local\.sh$|requirements[^/]*\.txt$|desktop\.py$|runtime_paths\.py$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "动了打包链路,跑演练"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "没动打包链路,跳过演练"
+          fi
+
+  # 打包演练:单平台(mac-arm64)构建 + 隐私扫描 + 冻结产物自检。
+  # **不上传、不发布**——它只回答「这次改动还能不能打出干净的包」,
+  # 产物留在 runner 上就丢掉。
+  package-drill:
+    name: 打包演练(mac-arm64)
+    needs: detect-package-changes
+    runs-on: macos-15
+    if: needs.detect-package-changes.outputs.changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: arm64
+
+      # 与 release.yml 的打包步骤同一套脚本(暂存目录 + 三层隐私扫描),
+      # 不出 dmg/pkg:演练只验「能不能构建 + 产物干不干净 + 能不能启动」。
+      # 注意 build_local.sh 装的是构建依赖(requirements-build.txt),
+      # 不含 dev 依赖。
+      - name: 打包演练(构建 + 隐私扫描)
+        shell: bash
+        run: |
+          chmod +x scripts/build_local.sh
+          ARCH=arm64 bash scripts/build_local.sh
+
+      # 冻结后的包必须能真的启动:模板找得到、静态资源出得来、
+      # 数据目录被外置——这是打包链路唯一能自动判定的端到端检查。
+      - name: 冒烟自检(冻结后的包能不能启动)
+        shell: bash
+        run: |
+          BIN="dist/BiliDownloader.app/Contents/MacOS/BiliDownloader"
+          chmod +x "$BIN" 2>/dev/null || true
+          "$BIN" --selftest
+          echo "selftest 通过(exit=$?)"

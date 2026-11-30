@@ -161,6 +161,14 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S3 发版与打包
 
+### b站下载:发版链路上补三道闸(2026-11-30 TECH-02)
+
+- **出包前跑全量 pytest**:此前 release.yml 的步骤是「版本对账 → 装依赖 → 构建 → 自检 → 上传 → 发布」,一次都没跑过测试——测试从未在 3.13 / Windows / Intel Mac 上跑过。现在出包前跑一次(各平台约 20–35 秒)。日常改动由 `ci.yml` 拦截,这一道保证「发出去的这一版测试是绿的」。
+- **手动触发缺 version 明确失败**:原先从 VERSION 兜底。VERSION 是「仓库当前版本」,而手动触发往往是为了重打某个历史版本或试跑一条分支——静默兜底会让操作者以为发 2.12.0、实际出 v2.13.0 的包**并直接发布到 Releases**,错版本撤不回来。发布 tag 也改为从 VERSION 文件取,消除「对账用 A、发布用 B」的裂缝。
+- **CI 上缺 node 必须失败**:pytest 用 node 驱动前端行为断言。CI 里 node 是 setup-node 钉死的,缺它说明环境坏了;静默 skip 等于把行为断言悄悄废掉。`tests/conftest.py` 的 `node_driver_factory` 按 `CI_NODE_REQUIRED=1` 区分「本地 skip / CI 失败」,并强制 utf-8 解码(Windows 默认 cp1252 解不了中文失败输出)。
+- **版本口径**:Python 3.11+（yt-dlp 的 Requires-Python 是 >=3.11）,CI 在 3.11/3.13 验证。此前文档写 3.10+、CI 用 3.13、本机 3.14,三个口径互不一致。
+- 适用:任何「发布链路靠人工清单兜底」的流程——清单会被跳过,闸门不会。
+
 ### b站下载发版流程(2026-11-17 v2.6.0 实跑)
 
 - 用户说「打个包发一版」= 全套:①CHANGELOG 定版(## [vX.Y.Z] - 日期,补漏条目)→ ②README 首页版本行(> **vX.Y.Z**:一句话亮点)→ ③CHANGELOG 底部链接引用 [vX.Y.Z]: releases/tag/…(test_docs.py 契约,漏了必红)→ ④全量 pytest → ⑤git add -A && commit "release: vX.Y.Z"(带中文要点 body)→ ⑥git tag → ⑦git push origin main vX.Y.Z → ⑧nohup ./启动.command > log 2>&1 & disown 重启并 curl 探针验证。
