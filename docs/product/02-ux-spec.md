@@ -204,6 +204,10 @@ update_when: 增删页面/组件、改交互规则、改视觉令牌
 - skip link → `#main-content`；语义 `nav/main`；当前页 `aria-current`。
 - 图标按钮必须有 `aria-label`/`title`；纯装饰 SVG `aria-hidden`。
 - 抽屉/播放器/确认框：dialog 语义、焦点圈定、Esc 关闭、焦点归还。
+- **关闭态浮层必须 `inert`**：抽屉壳自身与背景是两处，都要 inert——只动背景，关闭态抽屉内的二十来个控件照样能被 Tab 到；仅靠 `transform` / `opacity` 移出视野不算。
+- **靠 `opacity:0` 隐藏的工具条必须配 `visibility:hidden`**，否则内部按钮仍在 Tab 序列里。
+- **`outline:none` 的控件必须按 `:focus-visible` 补回焦点环**。
+- **每秒更新的数值（速度 / ETA / 进度百分比）不得放进 live region**；live region 只播报状态变化。
 - 进度条、选择框、状态提示有对应 ARIA；live region 播报保存/错误。
 - 焦点可见（`:focus-visible`）；对比度达 WCAG（测试有正则校验 accent 变量）。
 

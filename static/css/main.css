@@ -208,6 +208,11 @@ button.danger-solid:hover{filter:brightness(1.08)}
   height:var(--ctl-h);padding:0 12px;border:1px solid var(--line);border-radius:6px;
   background:var(--card);color:var(--text-main);font-size:12.5px;outline:none;transition:border-color .12s}
 .search-input{width:230px}
+/* 焦点环(2026-11-30 TECH-11):基础规则里的 outline:none 与顶部的全局
+   :focus-visible 同为 (0,1,0),位置更靠后 → 键盘用户看不到焦点环。
+   这里按「可见焦点」补回一条,颜色沿用全局那条的令牌(--accent-bright),
+   不新造颜色;鼠标点击(:focus)时仍不留环,行为不变。 */
+.search-input:focus-visible,select:focus-visible{outline:2px solid var(--accent-bright);outline-offset:2px}
 /* 搜索栏:图标 + 清除按钮 */
 .search-wrap{position:relative;display:inline-flex;align-items:center}
 .search-icon{position:absolute;left:10px;width:13px;height:13px;color:var(--text-mute);pointer-events:none;flex-shrink:0}
@@ -400,6 +405,10 @@ select{padding-right:26px;border-radius:6px;appearance:none;
 .dp-bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:7px}
 .dp-bar i{display:block;height:100%;background:var(--accent-bright);border-radius:3px;transition:width .5s}
 .dp-meta{display:flex;align-items:center;gap:10px;margin-top:6px;font-family:var(--mono);font-size:11px;color:var(--faint);flex-wrap:wrap}
+/* 状态播报区:只包住状态标签,数值(进度/速度/ETA)留在它之外——
+   否则读屏每秒播报一次数值(2026-11-30 TECH-11)。display:contents 让这层
+   不产生布局盒子,.dp-meta 的 flex 排布与之前完全一致。 */
+.dp-status-live{display:contents}
 .dp-pct{color:var(--accent);font-weight:600}
 .dp-spd{color:var(--text-soft)}
 .dp-eta{color:var(--text-mute)}
@@ -585,9 +594,18 @@ body.dark .sk .sk-block::after{background:linear-gradient(90deg,transparent,rgba
 @keyframes sk-shimmer{to{transform:translateX(100%)}}
 
 /* ---------- 底部批量操作条 ---------- */
+/* 隐藏态用 visibility:hidden 兜底(2026-11-30 TECH-11):原来只有 opacity:0,
+   里面的「全选/清空/下载选中」等按钮仍在 Tab 序列里,键盘用户能 Tab 进一条
+   看不见的操作条。visibility:hidden 让整条子树退出可聚焦序列。
+   过渡配合:visibility 是离散属性,跟着 opacity 一起过渡会在 50% 处翻转 →
+   操作条滑到一半就凭空消失。所以把 visibility 单独摘出来:隐藏方向延迟到
+   滑出结束才翻(0s linear .22s = 延迟 .22s),显示方向立即翻(0s)。
+   transition 写在「目标状态」上,所以两条都要各写一份。 */
 .action-bar{position:fixed;left:50%;bottom:22px;z-index:45;transform:translate(-50%,90px);opacity:0;
-  transition:transform .22s ease,opacity .22s ease;pointer-events:none}
-.action-bar.show{transform:translate(-50%,0);opacity:1;pointer-events:auto}
+  transition:transform .22s ease,opacity .22s ease,visibility 0s linear .22s;pointer-events:none}
+.action-bar:not(.show){visibility:hidden}
+.action-bar.show{transform:translate(-50%,0);opacity:1;visibility:visible;pointer-events:auto;
+  transition:transform .22s ease,opacity .22s ease,visibility 0s}
 .ab-inner{display:flex;align-items:center;gap:14px;height:50px;padding:0 12px 0 20px;
   background:#10141a;color:#e8eaee;border-radius:99px;box-shadow:0 14px 40px rgba(16,20,26,.35)}
 body.dark .ab-inner{background:#0c0e12;border:1px solid var(--line)}
@@ -612,10 +630,18 @@ body.dark .ab-inner{background:#0c0e12;border:1px solid var(--line)}
 .ab-actions .primary{height:32px}
 
 /* ---------- 回到顶部 ---------- */
+/* 同操作条(2026-11-30 TECH-11):隐藏态补 visibility:hidden,否则「回到顶部」
+   按钮在滚动不足时仍可 Tab 到。
+   过渡配合:visibility 离散属性,隐藏方向延迟到淡出结束(0s linear .2s),
+   显示方向立即翻(0s)。原 transition 是 all,hover 的配色过渡也在里面——
+   显式列出时必须把 color / border-color / box-shadow 一并带上,不能丢。 */
 .back-top{position:fixed;right:26px;bottom:88px;z-index:44;width:40px;height:40px;border-radius:50%;
   background:var(--card);border:1px solid var(--line);color:var(--text-soft);display:grid;place-items:center;
-  box-shadow:var(--shadow-md);opacity:0;transform:translateY(12px);pointer-events:none;transition:all .2s}
-.back-top.show{opacity:1;transform:none;pointer-events:auto}
+  box-shadow:var(--shadow-md);opacity:0;transform:translateY(12px);pointer-events:none;
+  transition:opacity .2s,transform .2s,color .2s,border-color .2s,box-shadow .2s,visibility 0s linear .2s}
+.back-top:not(.show){visibility:hidden}
+.back-top.show{opacity:1;visibility:visible;transform:none;pointer-events:auto;
+  transition:opacity .2s,transform .2s,color .2s,border-color .2s,box-shadow .2s,visibility 0s}
 .back-top:hover{color:var(--accent);border-color:var(--accent-bright)}
 .back-top svg{width:16px;height:16px}
 
@@ -640,10 +666,21 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 .drawer-mask{position:fixed;inset:0;z-index:80;background:rgba(16,20,26,.4);backdrop-filter:blur(2px);
   opacity:0;pointer-events:none;transition:opacity .2s}
 .drawer-mask.open{opacity:1;pointer-events:auto}
+/* 关闭态抽屉:translateX(100%) 只是把它移出屏幕,里面的 20 来个控件仍在 Tab
+   序列里(可聚焦元素落在 aria-hidden 容器内也是 ARIA 违规)。
+   主修法是 drawer.js 在关闭时给抽屉壳置 inert(打开时移除);
+   这里的 visibility:hidden 是给不支持 inert 的浏览器兜底,让整条子树退出
+   可聚焦序列。
+   过渡配合:visibility 是离散属性,跟着 transform 一起过渡会在 50% 处翻转
+   → 抽屉滑到一半凭空消失。所以隐藏方向延迟到滑出结束(0s linear .24s),
+   显示方向立即翻(0s)。transition 写在「目标状态」上,两条各写一份。 */
 .drawer{position:fixed;top:0;right:0;bottom:0;z-index:81;width:min(430px,94vw);background:var(--card);
-  border-left:1px solid var(--line);transform:translateX(100%);transition:transform .24s ease;
+  border-left:1px solid var(--line);transform:translateX(100%);
+  transition:transform .24s ease,visibility 0s linear .24s;
   display:flex;flex-direction:column;box-shadow:-18px 0 50px rgba(16,20,26,.18)}
-.drawer.open{transform:none}
+.drawer.open{transform:none;visibility:visible;
+  transition:transform .24s ease,visibility 0s}
+.drawer:not(.open){visibility:hidden}
 .drawer-panel{display:none;flex-direction:column;min-height:0;flex:1}
 .drawer-panel.active{display:flex}
 .drawer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:18px 20px 14px;
@@ -652,6 +689,9 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 .drawer-body{flex:1;overflow-y:auto;padding:16px 20px 30px}
 .drawer-body>textarea{width:100%;min-height:110px;border:1px solid var(--line);border-radius:10px;
   background:var(--bg);color:var(--text-main);padding:11px 13px;font-size:13px;outline:none;resize:vertical}
+/* 同上:outline:none 会盖掉全局 :focus-visible 的焦点环,这里按可见焦点补回
+   (2026-11-30 TECH-11)。 */
+.drawer-body>textarea:focus-visible{outline:2px solid var(--accent-bright);outline-offset:2px}
 .drawer-body>textarea:focus{border-color:var(--accent)}
 .btn-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .btn-row .primary{flex:none}
@@ -686,6 +726,10 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 /* 账号抽屉里的「退出应用」一行:只桌面版出现 */
 .app-exit-row{margin-top:4px;padding-top:12px;border-top:1px solid var(--line);
   display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+/* [hidden] 必须显式归零:display:flex 的优先级盖掉浏览器默认的 hidden 规则,
+   源码形态下这一行照常可见(点下去只会得到 not_packaged)——同 .pl-* 与
+   .search-clear 的处理(2026-11-30 TECH-11)。 */
+.app-exit-row[hidden]{display:none}
 .app-exit-row .hint{color:var(--text-mute);font-size:12px;line-height:1.5;max-width:420px}
 .acct-error{font-size:12px;color:var(--red);margin-top:4px}
 /* 登录方式 tabs */

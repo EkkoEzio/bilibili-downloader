@@ -83,6 +83,13 @@
 
 ## S2 前端定稿（卡片、封面覆盖件、分段选择器、顶栏）
 
+### b站下载:三个无障碍/CSS 通则(2026-11-30 TECH-11)
+
+- **「`display:flex` 盖掉 `hidden`」是通则**:任何 `display:flex` 的行都要显式写 `[hidden]{display:none}`。已修三处(`.pl-*`、`.search-clear`、`.app-exit-row`)——源码形态下账号抽屉里的「退出应用」行原本照常可见,点了只得到 `not_packaged`。
+- **`visibility` 是离散属性**,与 `transform`/`opacity` 一起做 ease 过渡会在 50% 处翻转,元素滑到一半凭空消失。过渡拆两份:隐藏方向 `visibility 0s linear <时长>`、显示方向 `visibility 0s`。
+- **「背景 inert」与「浮层自身 inert」是两件事**:只给背景加 inert,关闭态抽屉内的二十来个控件照样能被 Tab 到(且可聚焦元素落在 `aria-hidden` 容器内是 ARIA 违规)。抽屉要自己管 inert,且模块加载时就要给首屏置上(`readyState === 'loading'` 时推迟到 `DOMContentLoaded`)。顺序:开抽屉时**先**移除 inert **再** focus(焦点落在 inert 子树里会被退回 body,焦点圈定就断了);关抽屉时先解除背景 inert,再置抽屉 inert,最后归还焦点。
+- **live region 只播报状态**:任务卡原来整块 `.dp-meta` 带 `aria-live="polite"`,而进度/速度/ETA 每秒就地改写,读屏持续刷屏。现在 live region 收窄到 `.dp-status-live`(只含状态标签),数值在其外;两种视图(列表/网格)都要有,否则行为不一致。
+
 ### 合集/收藏自动下载分段与网格卡胶囊布局(2026-11-17)
 
 规则:追更合集/我的收藏的下载配置已从下拉迁为与 UP 卡相同的平铺分段——seasons.js collectionAutoPick(app.js 桥同名,已弃 collectionAutoChanged/_qualityOptionsHtml;点当前态不重复请求,__off→/api/collection/remove、未订阅→add(title 从卡片 data-title 带入)、已订阅→set-quality,后端 already:true 兜底);「已订阅在前」排序走 _orderDirty 缓存,只在列表加载/订阅状态迟到回调时重算,点分段/订阅永不重排(位置不跳原则扩展到这两页)。网格卡「标题+分段」同排放不下:7 颗胶囊 max-content≈357px vs 卡内容宽≈366px,flex-basis:0 的标题只分剩余被挤到 1.2px——正文 flex-wrap:wrap + 分段行 flex:0 0 100%(标题一行、分段整行在下),行式视图 nowrap+overflow-x:auto 横滚。

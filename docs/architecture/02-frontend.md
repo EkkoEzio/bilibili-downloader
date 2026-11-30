@@ -231,6 +231,12 @@ startTaskUpdates()
 
 **不要**：在组件里硬编码新的暗底色/圆角/阴影；先找现有令牌。改名/删除令牌前 grep `tests/test_app.py`（有对比度正则与选择器断言）。
 
+**可见性三件套**：要「移出视野且不可聚焦」时，`transform` 移出 + `opacity:0` 淡出 + `visibility:hidden` 退出可聚焦序列，三者齐备。
+
+**`visibility` 是离散属性**：与 `transform` / `opacity` 一起写 ease 过渡会在 50% 处翻转（元素滑到一半凭空消失）。过渡必须拆成两份——隐藏方向 `visibility 0s linear <时长>`（延迟到动画结束），显示方向 `visibility 0s`（立即生效）；`transition` 写在目标状态上。
+
+**`display:flex` 会盖掉 `hidden` 属性**：任何 `display:flex` 的行都要显式写 `[hidden]{display:none}`（已有三处先例：`.pl-*`、`.search-clear`、`.app-exit-row`）。
+
 ## 12. 测试与契约
 
 - `tests/test_app.py` 把**整个前端拼接串**做子串断言：改 CSS/模板/JS 前先 grep 断言字符串，否则改对了也会红。

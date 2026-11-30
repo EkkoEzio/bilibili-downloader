@@ -15,13 +15,17 @@ export function applyTheme(theme) {
   syncThemeBtn();
 }
 
-/* 顶栏昼夜按钮跟随当前实际状态:暗色亮太阳(点击回亮色),亮色亮月亮(点击进暗色) */
+/* 顶栏昼夜按钮跟随当前实际状态:暗色亮太阳(点击回亮色),亮色亮月亮(点击进暗色)
+   aria-label 与 title 同步(2026-11-30 TECH-11):模板里只有一句静态的
+   「切换昼夜模式」,title 却随状态变——读屏用户拿到的是与当前状态无关的旧文案。 */
 function syncThemeBtn() {
   const btn = document.getElementById('tb-theme');
   if (!btn) return;
   const dark = document.body.classList.contains('dark');
   btn.innerHTML = icon(dark ? 'sun' : 'moon');
-  btn.title = dark ? '切换为亮色' : '切换为暗色';
+  const label = dark ? '切换为亮色' : '切换为暗色';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
 }
 
 /* 点击顶栏昼夜切换:按当前呈现的明/暗直接取反(auto 也落成明确值),

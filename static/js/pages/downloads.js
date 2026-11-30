@@ -501,8 +501,10 @@ function taskCardHtml(it, isGrid, checkHtml, checkedCls) {
     ? `<span class="dp-pct">${pct}%</span><span class="dp-spd">${spd}</span>`
       + (eta ? `<span class="dp-eta">剩余 ${eta}s</span>` : '')
     : (status === 'merging' ? '<span class="dp-eta">正在合并音视频…</span>' : '');
-  const metaInner = `<span class="status-tag ${status}">${TASK_STATUS_CN[status] || status}</span>${live}`
-    + (it.label ? `<span class="q-label">[${escapeHtml(it.label)}]</span>` : '');
+  // 状态标签单独放进 live region(只播报状态变化);每秒改写的进度/速度/ETA
+  // 留在 live region 之外——否则读屏会持续播报数值(2026-11-30 TECH-11)。
+  const statusTag = `<span class="status-tag ${status}">${TASK_STATUS_CN[status] || status}</span>`;
+  const qLabel = it.label ? `<span class="q-label">[${escapeHtml(it.label)}]</span>` : '';
   const taskArg = inlineStringArg(it.task_id);
   const cancelBtn = active
     ? `<button class="danger" onclick="cancelTask(${taskArg},this)">取消</button>` : '';
@@ -567,7 +569,7 @@ function taskCardHtml(it, isGrid, checkHtml, checkedCls) {
         <div class="vi-title" title="${escapeAttr(it.title || '')}">${titleHtml}</div>
         <div class="vi-meta">${metaHtml}</div>
         ${bar}
-        <div class="dp-meta" aria-live="polite">${metaInner}${cancelBtn}${retryBtn}</div>
+        <div class="dp-meta"><span class="dp-status-live" role="status" aria-live="polite">${statusTag}</span>${live}${qLabel}${cancelBtn}${retryBtn}</div>
         ${err}${warn}
       </div>
     </div>`;
@@ -578,7 +580,7 @@ function taskCardHtml(it, isGrid, checkHtml, checkedCls) {
     <div class="vi-title" title="${escapeAttr(it.title || '')}">${titleHtml}</div>
     <div class="vi-meta">${metaHtml}</div>
     ${bar}
-    <div class="dp-meta">${metaInner}${cancelBtn}${retryBtn}</div>
+    <div class="dp-meta"><span class="dp-status-live" role="status" aria-live="polite">${statusTag}</span>${live}${qLabel}${cancelBtn}${retryBtn}</div>
     ${err}${warn}
   </div>`;
 }
