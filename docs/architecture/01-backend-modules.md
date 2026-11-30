@@ -251,6 +251,9 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 - **INV-PARSE-01**：`MAX_PLAYLIST_ITEMS = 100`；可以多取 1 项用于判断「实际超过」，但第 101 项不得提交给用户或任务队列。
 - **INV-PARSE-02**：每次解析/下载 attempt 前等待 governor 的 `media` 间隔与冷却；但 yt-dlp 内部 HTTP 不逐请求经过 governor。
 - **INV-PARSE-03**：解析是进程级 CPU 大户；后台预热必须单飞 + 同 URL 去重 + 缓存。
+- **INV-PARSE-04**：yt-dlp 提取有**进程级并发上限**（`PARSE_CONCURRENCY=2`），所有入口共用；等待超过 `PARSE_QUEUE_TIMEOUT=30s` 抛 `ParseBusyError`（路由翻成 429 `parse_busy` + `Retry-After`），**不无限排队**。顺序是**先 governor 冷却、后抢闸门**——反过来会让冷却期内的请求空占闸门。
+- **INV-PARSE-05**：解析结果按「认证上下文 + 种类（video/part）+ URL」缓存 10 分钟，**只存成功结果**；`/api/parse` 与 `/api/download` 命中同一份，下载前不再重复提取。种类必须参与键，否则多 P 摘要与单 P 清晰度互相覆盖。
+- **INV-PARSE-06**：批量解析的**轻路径**（纯 BV 链接走 `view` 接口）产出的条目形状与 yt-dlp 回落路径**完全相同**，含**同样的分 P 标题口径**（「视频标题 pNN 分P名」）——口径漂移会让同一视频在两条路径下的列表标题跳变。
 
 ---
 

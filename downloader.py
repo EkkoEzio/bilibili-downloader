@@ -1117,6 +1117,10 @@ def start_download(url: str, label: str, page: int = 1, uploader_mid: int = 0) -
     快速预查避免已知重复任务仍发解析请求；最终正确性由
     create_tasks_if_absent 的持久化锁内原子去重保证。任务只有在完整候选快照
     成功写盘后才进入内存和全局下载队列，因此磁盘写失败不会产生幽灵下载。
+
+    解析走 parsing 的短期缓存(TECH-06):前端「解析 → 选清晰度 → 点下载」
+    这条路上,/api/parse 刚解析过一次,这里再解析一遍就是白烧一次
+    2.5s 的进程级 CPU。缓存未命中才真的提取。
     """
     existing = find_active_by_url(url, label, page)
     if existing:

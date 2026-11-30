@@ -451,6 +451,13 @@ def api_errors(f):
             # 视频本身不可播(已删除/地区限制)是预期态:回 404 + 可回显文案,不与
             # 未知异常一起折叠成 500 + log.exception 噪音。
             return _json_error(str(exc), 404, "video_unavailable")
+        except parsing.ParseBusyError as exc:
+            # 解析闸门排队超时(TECH-06):什么都没开始做,只是没排上队。
+            # 回 429 + 稳定 code,前端据此显示「解析请求过多,请稍后」。
+            log.warning("路由 %s 解析排队超时", f.__name__)
+            response = _json_error(str(exc), 429, "parse_busy")
+            response.headers["Retry-After"] = "5"
+            return response
         except Exception:
             log.exception("路由 %s 异常", f.__name__)
             return _json_error("服务器处理失败，请查看应用日志", 500,
@@ -641,6 +648,9 @@ def login_cookie_txt():
 def login_logout():
     if not auth.logout():
         raise ApiError(500, "credential_persist_failed", "退出失败，登录状态未完整清理")
+    # 解析缓存按「认证上下文 + URL」分命名空间,登出后旧上下文的条目
+    # 不会再被命中(键变了);这里显式清掉,不给过期结果留内存。
+    parsing.cache_clear()
     return jsonify({"ok": True})
 
 
@@ -793,12 +803,22 @@ def tasks_clean_invalid():
 @app.route("/api/batch/parse", methods=["POST"])
 @api_errors
 def batch_parse():
-    """批量解析：输入及累计输出都最多允许共享边界数量。"""
+    """批量解析：输入及累计输出都最多允许共享边界数量。
+
+    输入条数在**解析之前**就判上限:多链接模式一次粘贴 100 个 URL 时,
+    先解析再判意味着已经烧掉 100 次提取(约 4–5 分钟)才告诉用户「超了」。
+    """
     body = _json_object()
     urls_value = body.get("urls")
     single_url = _string(body.get("url"), "url", max_length=_MAX_URL_LENGTH)
     urls = None
     if urls_value is not None:
+        # 提前拒绝:条数在**解析之前**就知道,不必先烧 CPU 再报错。
+        # (先判条数再逐项校验:超量本身就是先决问题,元素非法是次要的。)
+        if isinstance(urls_value, list) and len(urls_value) > _MAX_BATCH_ITEMS:
+            raise ApiError(400, "too_many_items",
+                           f"urls 最多允许 {_MAX_BATCH_ITEMS} 项，请分批处理",
+                           field="urls")
         urls = _string_list(urls_value, "urls", max_items=_MAX_BATCH_ITEMS,
                             item_max_length=_MAX_URL_LENGTH)
 
@@ -810,6 +830,10 @@ def batch_parse():
                 result = downloader.resolve_playlist(url, context=ctx)
                 additions = result["items"]
             except UpstreamRateLimitError:
+                raise
+            except parsing.ParseBusyError:
+                # 闸门排队超时是「现在做不了」,不是「这条链接坏了」:
+                # 整批如实失败,别把它降级成一条「解析失败」条目继续跑。
                 raise
             except Exception as exc:
                 additions = [{"title": f"(解析失败: {str(exc)[:40]})",
@@ -1622,6 +1646,11 @@ def task_redownload(task_id):
     except downloader.DuplicateActiveTask as exc:
         return _json_error("该视频相同清晰度正在下载中", 409,
                            "duplicate_task", task_id=exc.task_id)
+    except parsing.ParseBusyError as exc:
+        # 解析闸门排队超时:不是「解析失败」,是「现在排不上队」。
+        # 必须排在下面的 RuntimeError 之前(ParseBusyError 是它的子类),
+        # 否则会翻成 502「重新解析失败」,用户以为是链接坏了。
+        return _json_error(str(exc), 429, "parse_busy")
     except RuntimeError as exc:
         # 重新解析失败（稿件被删、链接失效、上游风控）不是服务端故障，
         # 如实回 502 + 原因，不甩 500 + traceback。
