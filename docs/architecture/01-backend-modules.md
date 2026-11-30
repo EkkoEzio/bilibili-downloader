@@ -200,7 +200,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 | 播放解析 | `fetch_video_view(bvid)`、`fetch_playurl(bvid, cid)` |
 | UP | `fetch_up_card`、`fetch_up_videos`、`register_up` |
 
-**缓存**：关注列表 10 分钟（按 context key，写操作后主动作废）；搜索 5 分钟 / 最多 200 条；WBI 票据按 context 缓存。其余列表不在此层缓存，由路由层 `pagecache` 负责。
+**缓存**：关注列表 10 分钟（按 context key，写操作后主动作废）；搜索 5 分钟 / 最多 200 条；WBI 票据按 context 缓存（签名器 key 30 分钟，见 INV-BAPI-05）；`buvid3` 按 context 只驻内存。其余列表不在此层缓存，由路由层 `pagecache` 负责。
 
 **不变量**
 
@@ -208,6 +208,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 - **INV-BAPI-02**：内存缓存键必须包含完整认证上下文；旧代响应不得覆盖当前缓存（`_commit_data_cache` CAS）。
 - **INV-BAPI-03**：未登录抛 `NotLoggedInError`（路由转 401），不要返回空列表冒充成功。
 - **INV-BAPI-04**：`modify_relation` 把 22013/22014（已关注/重复关注）按幂等成功处理。
+- **INV-BAPI-05**：WBI 签名由 `_WbiSigner` 自实现（不再构造 yt-dlp 私有 `BiliBiliIE`）。取 key 的 nav 调用必须走 `governed_get`，key 按认证上下文缓存 30 分钟；上游报 key 失配（code -403 且 message 含 wbi/校验/verify，或 message 为空）时强刷一次重签，只重试一次。算法与 yt-dlp `_sign_wbi` 逐字节一致（`test_app.py` 有对拍）；`arc/search` 等空间接口带 `dm_img_*` 与按上下文缓存的 `buvid3`（只驻内存，`reset_data_caches` 清空）。
 
 ---
 
@@ -404,7 +405,7 @@ queued ──► downloading ──► merging ──► done
 
 **职责**：定时/手动扫描 UP 与合集订阅，把新投稿转成下载任务；维护游标、续扫、退避。
 
-**关键接口**：`try_reserve_refresh`（非阻塞原子预约）、`run_refresh_with_status`、`refresh_once`、`get_status`、`is_running`、`start_loop`、`fetch_new`。
+**关键接口**：`try_reserve_refresh`（非阻塞原子预约）、`run_refresh_with_status`、`refresh_once`、`get_status`、`notify_config_changed`、`is_running`、`start_loop`、`fetch_new`。
 
 **参数**：`UP_INTERVAL=5s`；`FULL_PS=15 / RECENT_PS=5 / RECENT_WINDOW=24h / MAX_PAGES=3`；退避 `10min → 24h`，最多 8 次。
 
@@ -415,6 +416,8 @@ queued ──► downloading ──► merging ──► done
 - **INV-AR-03**：单轮每 UP 最多 3 页；未跨过旧游标时保存续扫，不得推进 committed 游标。
 - **INV-AR-04**：首页漂移必须做接缝修复（`head_repair_until_pn`），deep 找到末页也要等 head 连续闭合才提交。
 - **INV-AR-05**：只下载账号有权观看的免费内容；限流返回空不动 `last_seen`。
+- **INV-AR-06**：撞上 `UpstreamRateLimitError`（412/429 冷却）时本轮立即短路剩余 UP 与合集，只打一条 WARNING（不按 ERROR 记堆栈）；状态记 `last_rate_limited` 与 `cooldown_until`（epoch 秒），冷却过期后 `get_status` 如实翻回 False/None。游标一概不动。
+- **INV-AR-07**：调度间隔等待用 `threading.Event.wait`，`config.set_config` 改 `auto_refresh_minutes` 后调用 `auto_refresh.notify_config_changed()` 立即唤醒；不得退回不可中断的 `time.sleep`。
 
 ---
 

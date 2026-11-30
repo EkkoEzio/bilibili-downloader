@@ -181,6 +181,15 @@ def set_config(patch: dict) -> dict:
                     "persist_error": True}
         for key, value in new_vals.items():
             globals()[key.upper()] = value
+    # 追更间隔变更后立即唤醒调度线程(TECH-05):否则最长要等满旧周期
+    # (≤6 小时)才生效。延迟导入避免 config ←→ auto_refresh 的导入环;
+    # 唤醒是尽力而为,失败不影响「配置已保存」的语义。
+    if "auto_refresh_minutes" in patch:
+        try:
+            import auto_refresh
+            auto_refresh.notify_config_changed()
+        except Exception:
+            log.warning("唤醒追更调度失败(新间隔将在下一轮生效)", exc_info=True)
     return {"ok": True, **get_config()}
 
 

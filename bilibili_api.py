@@ -4,10 +4,18 @@
 完整上下文仍有效。账号、生命期或代际切换前发出的旧请求可以完成网络 I/O，
 但不得污染当前缓存，也不会作为当前认证上下文的成功响应返回。
 """
+import base64
+import hashlib
+import json
 import logging
+import math
+import random
 import re
+import string
 import threading
 import time
+import urllib.parse
+import uuid
 from typing import Optional
 
 import requests
@@ -21,7 +29,6 @@ from bilibili_auth import (
     commit_if_current,
     get_auth_context,
     get_cookiejar,
-    get_ytdlp_cookie_arg,
     is_auth_context_current,
 )
 from request_governor import UpstreamRateLimitError, governed_get, governor
@@ -600,6 +607,183 @@ def fetch_followings_all(force: bool = False, max_pages: int = 10,
 _wbi_ie = None
 
 
+class _WbiSigner:
+    """WBI 签名器：nav 取 img_key/sub_url key → mixin key 表 → 参数重排 + md5。
+
+    自实现替代旧实现构造的 ``BiliBiliIE``（yt-dlp 私有 ``_sign_wbi``）：
+    旧实现里 key 每 30 秒过期后由 yt-dlp 内部自发一次 nav 请求，**不经
+    governor**，绕开了 INV-BAPI-01「所有直接 HTTP 必须走 governed_get」。
+    现在 key 按认证上下文缓存 30 分钟，过期或上游报 key 失配
+    （code -403 / 「wbi 校验失败」）时强制刷新一次重签。
+
+    签名与 yt-dlp ``BilibiliBaseIE._sign_wbi`` 逐字节一致（测试里有对拍）：
+    wts = 当前秒；键值过滤 ``!'()*``；按 key 排序后 urlencode；
+    w_rid = md5(query + mixin_key)。置换表来自 getMixinKey()（vendor js）。
+    """
+
+    # getMixinKey() 的固定置换表（与 yt-dlp bilibili.py 相同）
+    _MIXIN_KEY_ENC_TAB = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43,
+        5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16,
+        24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59,
+        6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    ]
+    # 上游 key 的真实轮换周期未公开；yt-dlp 对单会话取 30 秒。这里按认证
+    # 上下文缓存 30 分钟（nav 本身也是一次账号级请求），失败仍有强刷兜底。
+    KEY_TTL_SECONDS = 30 * 60
+
+    def __init__(self, cookiejar) -> None:
+        self._cookiejar = cookiejar
+        self._key: Optional[str] = None
+        self._key_ts = 0.0
+
+    # ---- key 获取与缓存 ------------------------------------------------
+
+    def _fetch_key(self) -> str:
+        """nav 拉 img_key/sub_url，按 mixin 表合成签名 key。走 governor。"""
+        resp = _get(NAV_API, kind="auth", cookies=self._cookiejar,
+                    headers=BROWSER_HEADERS, timeout=10)
+        data = _safe_json(resp)
+        wbi = ((data or {}).get("data") or {}).get("wbi_img") or {}
+        parts = []
+        for url in (wbi.get("img_url"), wbi.get("sub_url")):
+            name = str(url or "").rpartition("/")[2].partition(".")[0]
+            if name:
+                parts.append(name)
+        if len(parts) != 2:
+            raise RuntimeError("nav 未返回 WBI key,无法签名")
+        raw_key = "".join(parts)
+        key = "".join(raw_key[i] for i in self._MIXIN_KEY_ENC_TAB
+                      if i < len(raw_key))[:32]
+        if not key:
+            raise RuntimeError("WBI mixin key 合成失败")
+        self._key = key
+        self._key_ts = time.time()
+        return key
+
+    def get_key(self) -> str:
+        """按 TTL 取签名 key；过期即刻刷新（key 轮换后旧签名全部失效）。"""
+        if self._key is None or time.time() - self._key_ts > self.KEY_TTL_SECONDS:
+            return self._fetch_key()
+        return self._key
+
+    def force_refresh_key(self) -> str:
+        """上游报 key 失配时调用：忽略 TTL 强刷一次。"""
+        return self._fetch_key()
+
+    # ---- 签名 ----------------------------------------------------------
+
+    @staticmethod
+    def _sign_params(params: dict, key: str, wts: Optional[int] = None) -> dict:
+        """与 yt-dlp ``_sign_wbi`` 同算法；wts 可注入便于对拍测试。"""
+        params["wts"] = round(wts if wts is not None else time.time())
+        ordered = {
+            k: "".join(filter(lambda char: char not in "!'()*", str(v)))
+            for k, v in sorted(params.items())
+        }
+        query = urllib.parse.urlencode(ordered)
+        ordered["w_rid"] = hashlib.md5(f"{query}{key}".encode()).hexdigest()
+        return ordered
+
+    def sign(self, params: dict, *, wts: Optional[int] = None) -> dict:
+        """签名参数并附带 w_rid/wts。"""
+        return self._sign_params(params, self.get_key(), wts=wts)
+
+    def refresh_and_sign(self, params: dict) -> dict:
+        """用强刷后的 key 重签（上游报 -403 / wbi 失配的恢复路径）。"""
+        return self._sign_params(params, self.force_refresh_key())
+
+    @staticmethod
+    def is_key_mismatch(data) -> bool:
+        """识别「上游认为 w_rid 不对」的响应形态。
+
+        code -403 是 B 站对签名失配的典型答复；但 -403 也用于「访问权限
+        不足」。只有 message 带 wbi/校验/verify 特征（或 message 为空）时
+        才当作 key 失配，避免把权限错误误判成签名问题反复重签。
+        """
+        if not isinstance(data, dict):
+            return False
+        if data.get("code") not in (-403,):
+            return False
+        message = str(data.get("message") or "").strip()
+        if not message:
+            return True
+        lowered = message.lower()
+        return any(kw in lowered for kw in ("wbi", "校验", "verify"))
+
+    # ---- 追更 / 空间接口的抗风控参数 --------------------------------------
+
+    @staticmethod
+    def dm_params() -> dict:
+        """与 yt-dlp ``_dm_params`` 同取值的 dm_img_* 参数。
+
+        yt-dlp 自己调同类空间接口时会带这些浏览指纹参数，缺失本身是一种
+        特征；取值规则照抄 yt-dlp 2026.10.26（bilibili.py L197-210）：
+        - ``dm_img_list`` 固定空数组（mousemove 留空即可播放）；
+        - ``dm_img_str`` 为 16–64 个可打印字符的 base64（去尾 2 字符）；
+        - ``dm_img_inter`` 为紧凑 JSON（无空格），wh/of 用屏幕分辨率与
+          滚动偏移公式。
+        """
+        def get_wh(width: int = 1920, height: int = 1080) -> list:
+            rnd = math.floor(114 * random.random())
+            return [2 * width + 2 * height + 3 * rnd,
+                    4 * width - height + rnd, rnd]
+
+        def get_of(scroll_top: int = 10, scroll_left: int = 10) -> list:
+            rnd = math.floor(514 * random.random())
+            return [3 * scroll_top + 2 * scroll_left + rnd,
+                    4 * scroll_top - 4 * scroll_left + 2 * rnd, rnd]
+
+        dims = random.choices(
+            [(1920, 1080), (1366, 768), (1536, 864), (1280, 720),
+             (2560, 1440), (1440, 900), (1600, 900)],
+            weights=[18, 18, 17, 8, 7, 5, 5])[0]
+        return {
+            "dm_img_list": "[]",
+            "dm_img_str": base64.b64encode(
+                "".join(random.choices(string.printable,
+                                       k=random.randint(16, 64))).encode()
+            )[:-2].decode(),
+            "dm_cover_img_str": base64.b64encode(
+                "".join(random.choices(string.printable,
+                                       k=random.randint(32, 128))).encode()
+            )[:-2].decode(),
+            "dm_img_inter": json.dumps(
+                {"ds": [], "wh": get_wh(*dims),
+                 "of": get_of(random.randint(0, 100), 0)},
+                separators=(",", ":")),
+        }
+
+
+# buvid3 按「上下文缓存」只驻内存（不落盘）：缺它时 arc/search 更容易被风控。
+# 格式仿 yt-dlp（``uuid4()+infoc``），由 Cookie 特征决定，不随请求重掷。
+_buvid_cache: dict = {"key": None, "buvid3": ""}
+_buvid_lock = threading.Lock()
+
+
+def _buvid3_for(context) -> str:
+    """取当前认证上下文的 buvid3；没有就生成并按上下文缓存（只内存）。
+
+    未确认账号（``_context_key`` 为 None，含测试桩路径）时不写缓存，
+    每次生成一个新的 —— 与「按上下文缓存」语义一致：没有身份就没有命名空间。
+    """
+    key = _context_key(context)
+    if key is None:
+        return f"{uuid.uuid4()}infoc"
+    with _buvid_lock:
+        if _buvid_cache.get("key") == key and _buvid_cache.get("buvid3"):
+            return str(_buvid_cache["buvid3"])
+        value = f"{uuid.uuid4()}infoc"
+        _buvid_cache.update(key=key, buvid3=value)
+        return value
+
+
+def reset_buvid_cache() -> None:
+    """登录世代切换时清 buvid3 缓存（只内存，不影响凭据）。"""
+    with _buvid_lock:
+        _buvid_cache.update(key=None, buvid3="")
+
+
 _RELATION_MODIFY_ENDPOINT = "https://api.bilibili.com/x/relation/modify"
 _RELATION_ACTS = {"follow": 1, "unfollow": 2}
 
@@ -658,7 +842,13 @@ def modify_relation(mid: int, action: str, *, context=None) -> None:
 
 
 def _get_wbi_ie(context=None):
-    """返回绑定完整认证上下文的 WBI 签名器，锁外构造、锁内短提交。"""
+    """返回绑定完整认证上下文的 WBI 签名器，锁外构造、锁内短提交。
+
+    签名器是自实现的 ``_WbiSigner``（不再构造 yt-dlp ``BiliBiliIE``）；
+    nav 取 key 在首次签名时才发生，且经 governor。缓存语义不变：
+    按认证上下文隔离，``commit_if_current`` 保证慢构造期间账号切换
+    不会让旧账号的签名器落进当前缓存。
+    """
     global _wbi_ie
     context, cookiejar = _auth_session(context)
     if cookiejar is None:
@@ -676,10 +866,7 @@ def _get_wbi_ie(context=None):
         return signer
 
     # 不能在 _session_lock 内调用此函数：它会读取认证 context，普通 Lock 会自锁。
-    import yt_dlp
-    from yt_dlp.extractor.bilibili import BiliBiliIE
-    candidate = BiliBiliIE(yt_dlp.YoutubeDL(
-        {"quiet": True, **get_ytdlp_cookie_arg(context)}))
+    candidate = _WbiSigner(cookiejar)
     if cache_key is None:
         _ensure_context_current(context)
         return candidate
@@ -749,12 +936,13 @@ def _search_raw(search_type: str, keyword: str, page: int = 1, *, context=None):
     else:
         snapshot, cookiejar = _auth_session()
     ie = _get_wbi_ie(snapshot)
-    signed = ie._sign_wbi({
+    base_params = {
         "search_type": search_type,
         "keyword": keyword,
         "page": str(page),
         "page_size": "20",
-    }, "search")
+    }
+    signed = ie.sign(base_params)
     resp = _get(_SEARCH_ENDPOINT, kind="sensitive", params=signed,
                 cookies=cookiejar,
                 headers={**BROWSER_HEADERS,
@@ -763,6 +951,17 @@ def _search_raw(search_type: str, keyword: str, page: int = 1, *, context=None):
     data = _safe_json(resp)
     if not isinstance(data, dict):
         raise RuntimeError("搜索接口返回非 JSON 数据")
+    if _WbiSigner.is_key_mismatch(data):
+        # 签名 key 轮换/失配:强刷一次重签,只重试一次,失败如实报错。
+        resp = _get(_SEARCH_ENDPOINT, kind="sensitive",
+                    params=ie.refresh_and_sign(base_params),
+                    cookies=cookiejar,
+                    headers={**BROWSER_HEADERS,
+                             "Referer": "https://search.bilibili.com/"},
+                    timeout=15)
+        data = _safe_json(resp)
+        if not isinstance(data, dict):
+            raise RuntimeError("搜索接口返回非 JSON 数据")
     if data.get("code") != 0:
         raise RuntimeError(data.get("message") or "搜索失败")
     # 慢请求期间账号已切换:结果属于旧账号,不写缓存也不交给调用方,
@@ -841,12 +1040,22 @@ def fetch_up_card(mid: int) -> Optional[dict]:
 
 def fetch_up_videos(mid: int, ps: int = 10, pn: int = 1,
                     *, context=None) -> list[dict]:
-    """WBI 签名调 arc/search，返回某 UP 最近投稿。"""
+    """WBI 签名调 arc/search，返回某 UP 最近投稿。
+
+    抗风控(TECH-05,基线:12 天 3 次 412 全部来自本接口):
+    - 带上 yt-dlp 同款 dm_img_* 浏览指纹参数(缺失本身是请求特征);
+    - 缺 buvid3 时按认证上下文生成一个(只驻内存),随请求带上;
+    - 上游报签名失配时强刷 key 重签一次。
+    效果需至少两周日志观测后评估,不放松 governor 的 sensitive 间隔。
+    """
     try:
         context, cookiejar = _auth_session(context)
         ie = _get_wbi_ie(context)
-        signed = ie._sign_wbi({"mid": str(mid), "ps": str(ps), "pn": str(pn),
-                               "order": "pubdate"}, str(mid))
+        base_params = {"mid": str(mid), "ps": str(ps), "pn": str(pn),
+                       "order": "pubdate"}
+        params = {**base_params, **_WbiSigner.dm_params(),
+                  "buvid3": _buvid3_for(context)}
+        signed = ie.sign(params)
         endpoint = "https://api.bilibili.com/x/space/wbi/arc/search"
         resp = _get(endpoint, kind="sensitive", params=signed,
                     cookies=cookiejar,
@@ -856,6 +1065,16 @@ def fetch_up_videos(mid: int, ps: int = 10, pn: int = 1,
         data = _safe_json(resp)
         if not data:
             raise RuntimeError("UP 投稿接口返回非 JSON 数据")
+        if _WbiSigner.is_key_mismatch(data):
+            resp = _get(endpoint, kind="sensitive",
+                        params=ie.refresh_and_sign(params),
+                        cookies=cookiejar,
+                        headers={**BROWSER_HEADERS,
+                                 "Referer": f"https://space.bilibili.com/{mid}"},
+                        timeout=12)
+            data = _safe_json(resp)
+            if not data:
+                raise RuntimeError("UP 投稿接口返回非 JSON 数据")
         if data.get("code") != 0:
             raise RuntimeError(data.get("message") or "获取 UP 投稿失败")
         _ensure_context_current(context)
@@ -957,19 +1176,27 @@ def fetch_home_feed(fresh_idx: int = 1, ps: int = 12, *, context=None) -> list[d
     try:
         context, cookiejar = _auth_session(context)
         ie = _get_wbi_ie(context)
-        signed = ie._sign_wbi({
+        base_params = {
             "fresh_type": "4", "version": "1", "ps": str(ps),
             "fresh_idx": str(fresh_idx), "fresh_idx_1h": str(fresh_idx),
             "brush": str(fresh_idx), "fetch_row": str(
                 1 + (fresh_idx - 1) * ps),
             "web_location": "143065",
-        }, "home_feed")
+        }
+        signed = ie.sign(base_params)
         endpoint = "https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd"
         resp = _get(endpoint, kind="sensitive", params=signed,
                     cookies=cookiejar, headers=BROWSER_HEADERS, timeout=12)
         data = _safe_json(resp)
         if not data:
             raise RuntimeError("首页推荐接口返回非 JSON 数据")
+        if _WbiSigner.is_key_mismatch(data):
+            resp = _get(endpoint, kind="sensitive",
+                        params=ie.refresh_and_sign(base_params),
+                        cookies=cookiejar, headers=BROWSER_HEADERS, timeout=12)
+            data = _safe_json(resp)
+            if not data:
+                raise RuntimeError("首页推荐接口返回非 JSON 数据")
         if data.get("code") != 0:
             raise RuntimeError(data.get("message") or "获取首页推荐失败")
         _ensure_context_current(context)
@@ -1006,6 +1233,7 @@ def reset_data_caches() -> None:
         _follow_cache.update(items=None, ts=0.0, context=None)
     with _session_lock:
         _wbi_ie = None
+    reset_buvid_cache()
     governor.reset_spacing()
 
 

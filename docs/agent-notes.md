@@ -6,6 +6,14 @@
 
 ## S1 架构与链路（解析、播放 token、直连 API）
 
+### b站下载:预期内的风控不是异常——轮次级短路 + WBI 自实现(2026-11-30 TECH-05)
+
+- **规则**:`UpstreamRateLimitError`(412/429 冷却)是**预期内的状态**,不是「未知异常」。旧实现逐 UP `log.exception`,冷却期里一轮刷几十条 ERROR+堆栈,真异常被淹没;且冷却中仍逐 UP 等满 5 秒间隔去撞本地 governor 的快速失败。现在 `refresh_once` 捕获一次就短路剩余 UP 与合集,只打一条 WARNING(带剩余秒数),状态记 `last_rate_limited`/`cooldown_until` 供 UI 提示;游标一概不动(与 INV-AR-05 同口径)。
+- **WBI 签名自实现**:旧实现构造 yt-dlp 的 `BiliBiliIE` 并用私有 `_sign_wbi`——key 每 30 秒过期后由 yt-dlp 内部自发 nav,**不经 governor**(绕开 INV-BAPI-01)。现在 `bilibili_api._WbiSigner` 自己取 key(nav 走 `governed_get`,30 分钟缓存)、按 mixin 置换表合成、参数过滤 `!'()*` + 排序 + urlencode + md5;上游报 key 失配(code -403 且 message 含 wbi/校验/verify,或 message 为空)时强刷一次重签。**算法对拍测试**在 test_app.py(`test_wbi_signer_matches_yt_dlp_algorithm`),改签名逻辑先跑它。
+- **抗风控参数**:`arc/search` 带 `dm_img_list/dm_img_str/dm_cover_img_str/dm_img_inter`(与 yt-dlp 同取值规则)与按认证上下文缓存的 `buvid3`(只驻内存,`reset_data_caches` 清空)。**效果需两周日志观测**(基线:12 天 3 次 412 全部来自本接口),别在一次运行后就下结论。
+- **可中断调度**:`start_loop` 用 `threading.Event.wait(interval)` 取代 `time.sleep`;`config.set_config` 改 `auto_refresh_minutes` 后调 `notify_config_changed()` 立即唤醒。测试桩随之从 `time.sleep` 换成 `_wakeup_event.wait`(见 test_auto_refresh 的 `_run_poll_loop`)——再改回去时记得同步。
+- **适用**:任何「上游限流/冷却」类状态;任何依赖第三方私有 API 的签名/加密实现(对拍测试是唯一可靠防漂移手段)。
+
 ### b站下载:在线播放回源白名单漏 B 站新 PCDN 域族→整次解析 500(2026-11-28 实测定案)
 
 - 规则:在线播放有**两道主机白名单,必须分开**——输入闸门(`input_url_allowed`,只接受 B 站视频页地址,用户能喂进来的)与回源闸门(`stream_url_allowed`,只接受 B 站自家 CDN 主机族,上游能下发的直链)。过去两者共用一份清单:回源清单会随 B 站换 CDN 供应商增补,共用就等于每补一个 CDN 域就开放一个可被 yt-dlp generic 提取器解析的站点——SSRF 面跟着白名单一起变大。

@@ -93,3 +93,19 @@ def test_empty_dir_rejected(fresh_config):
     """空串目录会静默解析成当前目录(Path("")),下载会全部落进应用源码树。"""
     r = fresh_config.set_config({"download_dir": "   "})
     assert not r["ok"]
+
+
+def test_set_config_auto_refresh_minutes_wakes_scheduler(fresh_config, monkeypatch):
+    """改追更间隔立即唤醒调度线程(TECH-05):否则最长要等满旧周期才生效。"""
+    import auto_refresh
+
+    monkeypatch.setattr(fresh_config, "AUTO_REFRESH_MINUTES", 30)
+    calls = []
+    monkeypatch.setattr(auto_refresh, "notify_config_changed",
+                        lambda: calls.append(1))
+
+    assert fresh_config.set_config({"theme": "dark"})["ok"]
+    assert calls == [], "其它配置变更不打扰调度线程"
+
+    assert fresh_config.set_config({"auto_refresh_minutes": 45})["ok"]
+    assert calls == [1], "间隔变更必须唤醒调度线程"

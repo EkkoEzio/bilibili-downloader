@@ -2162,8 +2162,18 @@ class _FakeResp:
 
 
 class _FakeWbiIE:
-    def _sign_wbi(self, params, video_id):
+    """WBI 签名器桩:接口与自实现的 _WbiSigner 对齐(TECH-05 起)。
+
+    旧实现调 yt-dlp 的私有 ``_sign_wbi``;现在 bilibili_api 用自有
+    ``_WbiSigner``,接口是 ``sign(params)`` / ``refresh_and_sign(params)``。
+    桩保持返回值可预测(w_rid/wts 固定),断言只看参数是否送达。
+    """
+
+    def sign(self, params, *, wts=None):
         return {**params, "w_rid": "fake", "wts": 1}
+
+    def refresh_and_sign(self, params):
+        return {**params, "w_rid": "fake-refreshed", "wts": 1}
 
 
 def _rcmd_item(bvid="BV1xx411c7mD", goto="av", ad=False, stock=0):
@@ -5665,3 +5675,115 @@ def test_client_log_endpoint_validation():
     r = client.post("/api/client-log", json={"events": ["waiting"]})
     assert r.status_code == 400, "事件必须是对象"
 
+
+
+# ---------- TECH-05:WBI 签名自实现(替代 yt-dlp 私有 _sign_wbi) ----------
+
+def test_wbi_signer_matches_yt_dlp_algorithm(monkeypatch):
+    """自实现签名与 yt-dlp BiliBiliIE._sign_wbi 逐字节一致(对拍)。
+
+    旧实现依赖 yt-dlp 私有方法,key 过期后由 yt-dlp 内部自发 nav(不经
+    governor)。改为自实现后必须保证算法不漂移——这里用同一 key、同一 wts
+    对拍 md5 结果。
+    """
+    import yt_dlp
+    from yt_dlp.extractor.bilibili import BiliBiliIE
+    import bilibili_api as bapi
+
+    key = "0123456789abcdef0123456789abcdef"
+    params = {"mid": "42", "ps": "15", "pn": "1", "order": "pubdate"}
+    ie = BiliBiliIE(yt_dlp.YoutubeDL({"quiet": True}))
+    monkeypatch.setattr(ie, "_get_wbi_key", lambda video_id: key, raising=False)
+    ref = ie._sign_wbi(dict(params), "42")
+    # yt-dlp 的 _sign_wbi 会把所有参数(含 wts)统一字符串化,取回时转回 int
+    ours = bapi._WbiSigner._sign_params(dict(params), key,
+                                        wts=int(ref["wts"]))
+    assert ours == ref, "WBI 签名与 yt-dlp 参考实现不一致"
+
+
+def test_wbi_signer_filters_forbidden_chars_like_upstream(monkeypatch):
+    """键值里的 !'()* 必须被过滤(上游 getMixinKey 同款口径)。"""
+    import bilibili_api as bapi
+
+    signed = bapi._WbiSigner._sign_params(
+        {"keyword": "a!b'c(d)e*f", "page": "1"},
+        "k" * 32, wts=1700000000)
+    assert signed["keyword"] == "abcdef"
+    assert signed["wts"] == "1700000000", "与 yt-dlp 一致:返回值统一字符串化"
+    assert len(signed["w_rid"]) == 32
+
+
+def test_wbi_dm_params_shape():
+    """抗风控参数与 yt-dlp 同款取值:缺它们本身就是请求特征。"""
+    import bilibili_api as bapi
+
+    p = bapi._WbiSigner.dm_params()
+    assert p["dm_img_list"] == "[]"
+    for key in ("dm_img_str", "dm_cover_img_str", "dm_img_inter"):
+        assert p.get(key), f"{key} 不得为空"
+    inter = json.loads(p["dm_img_inter"])
+    assert inter["ds"] == [] and len(inter["wh"]) == 3 and len(inter["of"]) == 3
+    assert " " not in p["dm_img_inter"], "上游要求紧凑 JSON(无空格)"
+
+
+def test_buvid3_cached_per_auth_context():
+    """buvid3 按认证上下文缓存:同一账号稳定,换代重新生成,未登录不缓存。"""
+    import bilibili_api as bapi
+
+    ctx = {"authenticated": True, "source": "qr", "fingerprint": "a" * 64,
+           "incarnation": "9" * 32, "generation": 1}
+    bapi.reset_buvid_cache()
+    first = bapi._buvid3_for(ctx)
+    assert first == bapi._buvid3_for(ctx), "同一上下文必须复用同一 buvid3"
+    assert first.endswith("infoc"), "格式与 yt-dlp 生成口径一致"
+    second = bapi._buvid3_for(dict(ctx, generation=2))
+    assert second != first, "换代必须重新生成"
+    anon_a, anon_b = bapi._buvid3_for(None), bapi._buvid3_for(None)
+    assert anon_a != anon_b, "未确认账号没有命名空间,不缓存"
+    bapi.reset_buvid_cache()
+
+
+def test_up_videos_resigns_once_on_wbi_key_mismatch(monkeypatch):
+    """上游报 WBI key 失配:强刷 key 重签一次即恢复,不无限重试。"""
+    import bilibili_api as bapi
+
+    calls = []
+    payloads = [
+        {"code": -403, "message": "wbi 校验失败"},
+        {"code": 0, "data": {"list": {"vlist": [
+            {"bvid": "BV1", "title": "t", "author": "u", "created": 1}]}}},
+    ]
+
+    def fake_get(url, **kw):
+        calls.append(kw.get("params") or {})
+        return _FakeResp(payloads[len(calls) - 1])
+
+    monkeypatch.setattr(bapi, "_auth_session", lambda context=None: (None, object()))
+    monkeypatch.setattr(bapi, "_ensure_context_current", lambda ctx: None)
+    monkeypatch.setattr(bapi, "_get_wbi_ie", lambda context=None: _FakeWbiIE())
+    monkeypatch.setattr(bapi, "_get", fake_get)
+
+    items = bapi.fetch_up_videos(42)
+    assert len(calls) == 2, "失配只重签一次"
+    assert calls[1]["w_rid"] == "fake-refreshed"
+    assert items and items[0]["bvid"] == "BV1"
+
+
+def test_up_videos_does_not_resign_on_permission_error(monkeypatch):
+    """-403 但 message 是权限类:不得误判成签名失配反复重签。"""
+    import bilibili_api as bapi
+
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(1)
+        return _FakeResp({"code": -403, "message": "没有权限"})
+
+    monkeypatch.setattr(bapi, "_auth_session", lambda context=None: (None, object()))
+    monkeypatch.setattr(bapi, "_ensure_context_current", lambda ctx: None)
+    monkeypatch.setattr(bapi, "_get_wbi_ie", lambda context=None: _FakeWbiIE())
+    monkeypatch.setattr(bapi, "_get", fake_get)
+
+    with pytest.raises(RuntimeError):
+        bapi.fetch_up_videos(42)
+    assert len(calls) == 1, "权限错误不得触发重签"

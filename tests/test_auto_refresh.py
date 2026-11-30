@@ -681,19 +681,24 @@ class _StopLoop(BaseException):
 
 
 def _run_poll_loop(monkeypatch, stop_after_sleeps: int):
-    """真跑一遍 start_loop 的守护循环,在第 N 次 sleep 时掐断。
+    """真跑一遍 start_loop 的守护循环,在第 N 次等待时掐断。
 
-    返回 (thread, sleeps, refresh_calls)。绝不真的睡:sleep 被换成记录桩,
+    返回 (thread, sleeps, refresh_calls)。绝不真的睡:等待被换成记录桩,
     所以整个用例是毫秒级的,不存在「等 30 分钟」或挂死的可能。
+
+    TECH-05 起循环用 ``_wakeup_event.wait(interval)`` 取代 ``time.sleep``
+    (配置变更时立即唤醒,改间隔不必等满旧周期),桩的目标随之改成
+    Event.wait;记录的仍是「本应等待的秒数」,断言口径不变。
     """
     sleeps, refresh_calls = [], []
 
-    def fake_sleep(sec):
+    def fake_wait(sec):
         sleeps.append(sec)
         if len(sleeps) >= stop_after_sleeps:
             raise _StopLoop
+        return False
 
-    monkeypatch.setattr(auto_refresh.time, "sleep", fake_sleep)
+    monkeypatch.setattr(auto_refresh._wakeup_event, "wait", fake_wait)
     monkeypatch.setattr(auto_refresh, "refresh_once",
                         lambda: refresh_calls.append(1) or 0)
     # 哨兵逃出线程时 threading 会调 excepthook(pytest 装的那个会转成警告);
@@ -1229,3 +1234,92 @@ def test_up_retry_items_gives_up_too(monkeypatch):
             "created_at": 1, "finished_at": 1}
     out = auto_refresh._retry_items(42, now=10 ** 9, tasks_snapshot=[task])
     assert out == []
+
+
+# ---------- TECH-05:风控短路 / 状态字段 / 可中断调度 ----------
+
+def test_rate_limit_short_circuits_remaining_ups_and_collections(monkeypatch, caplog):
+    """撞上 412/429 冷却:剩余 UP 与合集全部短路,只打一条 WARNING 不打堆栈。
+
+    基线(12 天日志):追更的 412 全部来自 arc/search;旧实现冷却期内仍逐 UP
+    等满 5 秒间隔再去撞本地 governor 的快速失败,并把预期内的风控刷成
+    ERROR+堆栈。短路后一轮只留一条 WARNING,状态记 rate_limited。
+    """
+    import time as _time
+    from request_governor import UpstreamRateLimitError
+
+    ups = [{"mid": 1, "uname": "A", "quality": ""},
+           {"mid": 2, "uname": "B", "quality": ""},
+           {"mid": 3, "uname": "C", "quality": ""}]
+    colls = [{"kind": "season", "id": 9, "quality": ""}]
+    calls = []
+
+    def failing_fetch(mid, last=None):
+        calls.append(mid)
+        raise UpstreamRateLimitError("B 站返回 HTTP 412，已暂停上游请求",
+                                     status_code=412, retry_after=600)
+
+    monkeypatch.setattr(auto_refresh.up_list, "list_ups", lambda: ups)
+    monkeypatch.setattr(auto_refresh.up_list, "list_collections", lambda: colls)
+    monkeypatch.setattr(auto_refresh.up_list, "get_last_seen_all", lambda: {})
+    monkeypatch.setattr(auto_refresh, "fetch_new", failing_fetch)
+    monkeypatch.setattr(auto_refresh.downloader, "list_tasks", lambda: [])
+
+    def no_sleep(sec):
+        raise AssertionError("短路后不得再等 UP 间隔")
+
+    monkeypatch.setattr(auto_refresh.time, "sleep", no_sleep)
+
+    class _Snap:
+        cooldown_until = int(_time.time()) + 300
+
+    monkeypatch.setattr(auto_refresh.governor, "snapshot", lambda: _Snap())
+    caplog.set_level("WARNING", logger="bd.auto_refresh")
+
+    saved = dict(auto_refresh._status)
+    try:
+        assert auto_refresh.refresh_once() == 0
+        st = auto_refresh.get_status()
+        assert calls == [1], "冷却后不得继续打剩余 UP"
+        assert st["last_rate_limited"] is True
+        assert st["cooldown_until"] == _Snap.cooldown_until
+        warnings = [r for r in caplog.records
+                    if r.levelname == "WARNING" and "风控冷却" in r.getMessage()]
+        assert len(warnings) == 1, "一轮只留一条风控 WARNING"
+        errors = [r for r in caplog.records
+                  if r.levelname == "ERROR" and "异常" in r.getMessage()]
+        assert errors == [], "预期内的风控不得按 ERROR 记"
+    finally:
+        auto_refresh._status.clear()
+        auto_refresh._status.update(saved)
+
+
+def test_get_status_expires_stale_rate_limited_flag(monkeypatch):
+    """冷却截止时间过去后,状态如实翻回 False/None,UI 不会一直挂「被限流」。"""
+    import time as _time
+    saved = dict(auto_refresh._status)
+    try:
+        auto_refresh._update_status(last_rate_limited=True,
+                                    cooldown_until=int(_time.time()) - 5)
+        st = auto_refresh.get_status()
+        assert st["last_rate_limited"] is False
+        assert st["cooldown_until"] is None
+
+        future = int(_time.time()) + 120
+        auto_refresh._update_status(last_rate_limited=True, cooldown_until=future)
+        st = auto_refresh.get_status()
+        assert st["last_rate_limited"] is True
+        assert st["cooldown_until"] == future
+    finally:
+        auto_refresh._status.clear()
+        auto_refresh._status.update(saved)
+
+
+def test_notify_config_changed_wakes_scheduler_immediately(monkeypatch):
+    """改追更间隔立即唤醒调度线程:不必等满旧周期(最长 6 小时)。"""
+    auto_refresh._wakeup_event.clear()
+    assert auto_refresh._wakeup_event.wait(0.01) is False, "初始不该是已置位状态"
+    auto_refresh.notify_config_changed()
+    assert auto_refresh._wakeup_event.wait(0.01) is True, \
+        "notify_config_changed 必须置位唤醒事件"
+    auto_refresh._wakeup_event.clear()

@@ -20,6 +20,7 @@ import config
 import downloader
 import up_list
 from extras import page_from_url
+from request_governor import UpstreamRateLimitError, governor
 
 log = logging.getLogger("bd.auto_refresh")
 
@@ -116,6 +117,8 @@ _status = {
     "last_error": None,
     "last_enqueued": 0,
     "last_partial_errors": 0,
+    "last_rate_limited": False,
+    "cooldown_until": None,
     "next_run_at": None,
 }
 
@@ -496,7 +499,12 @@ def _update_status(**changes) -> None:
 
 
 def get_status() -> dict:
-    """返回不含账号或投稿内容的只读生命周期快照。"""
+    """返回不含账号或投稿内容的只读生命周期快照。
+
+    ``last_rate_limited`` / ``cooldown_until``（epoch 秒）供产品方案 PROD-01
+    的「追更被风控暂停,预计 N 分钟后恢复」提示使用；没有活跃冷却时
+    cooldown_until 为 None。
+    """
     with _status_lock:
         snapshot = dict(_status)
     with _scheduler_lock:
@@ -505,6 +513,12 @@ def get_status() -> dict:
         "running": is_running(),
         "scheduler_running": bool(scheduler and scheduler.is_alive()),
     })
+    # 冷却结束时间过去了就把字段如实翻回 False/None,避免 UI 一直挂着「被限流」。
+    cooldown_until = snapshot.get("cooldown_until")
+    if snapshot.get("last_rate_limited") and (
+            not cooldown_until or cooldown_until <= time.time()):
+        snapshot["last_rate_limited"] = False
+        snapshot["cooldown_until"] = None
     return snapshot
 
 
@@ -563,6 +577,30 @@ def run_refresh_with_status(
         reservation.release()
 
 
+def _cooldown_deadline(exc) -> Optional[int]:
+    """把一次风控异常换算成冷却截止的 epoch 秒,供状态与提示使用。
+
+    governor 的 snapshot 只在「冷却仍在生效」时给出墙钟时间(余量不足 1 秒
+    时回落 0),此时用异常自带的 retry_after 兜底,避免状态里存 None 让
+    get_status() 立刻把「被限流」翻回 False。
+    """
+    try:
+        snap_until = int(governor.snapshot().cooldown_until) or 0
+    except Exception:
+        snap_until = 0
+    if snap_until:
+        return snap_until
+    retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
+    return int(time.time() + retry_after) if retry_after > 0 else None
+
+
+def _cooldown_remaining(deadline: Optional[int]) -> int:
+    """冷却剩余秒数(至少 1,只用于日志文案的可读性)。"""
+    if not deadline:
+        return 1
+    return max(1, int(deadline - time.time()))
+
+
 def refresh_once() -> int:
     """跑一轮检查:清单里每个 UP 的新投稿(未下载过的)直接入队下载。
 
@@ -599,7 +637,15 @@ def refresh_once() -> int:
         # 快照值与「处理到它时现读」等价,不必按 UP 数重复解析整份清单。
         last_seen_map = up_list.get_last_seen_all()
         enqueued = 0
+        # 轮次级风控短路(TECH-05):撞上 412/429 冷却后,冷却期内再打每一个
+        # UP 都只是去撞本地 governor 的快速失败(逐 UP 等满 5 秒间隔再被拒),
+        # 还会把预期内的风控逐个刷成 ERROR+堆栈。捕获一次、打一条 WARNING、
+        # 剩余 UP 与合集全部短路,状态如实记 rate_limited。
+        rate_limited = False
+        cooldown_until = None
         for i, up in enumerate(ups):
+            if rate_limited:
+                break
             try:
                 mid = int(up["mid"])
                 last = last_seen_map.get(str(mid))
@@ -686,28 +732,53 @@ def refresh_once() -> int:
                         log.info("自动下载 %s:本轮达到 %d 页预算，已保存续扫点 pn=%s",
                                  up.get("uname") or mid, MAX_PAGES,
                                  newest["_scan_state"].get("next_pn"))
+            except UpstreamRateLimitError as exc:
+                rate_limited = True
+                cooldown_until = _cooldown_deadline(exc)
+                # 风控属于预期内状态,不是异常:只打一条 WARNING(含剩余冷却
+                # 秒数),不落堆栈——否则冷却期里每个 UP 一条 ERROR+堆栈,
+                # 一轮就是几十条噪音,真异常反而被淹没。
+                remaining = _cooldown_remaining(cooldown_until)
+                log.warning("自动下载:B 站风控冷却,本轮剩余 %d 个 UP 与全部合集短路"
+                            "(冷却约剩 %d 秒,恢复后下一轮自动继续)",
+                            len(ups) - i - 1 + len(collections), remaining)
+                break
             except Exception:
                 _cycle_metrics.partial_errors = int(
                     getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
                 log.exception("自动下载处理 UP %s 异常", up.get("mid"))
             # 无论本轮结果如何,UP 之间都保持间隔(防风控的关键)
-            if i < len(ups) - 1:
+            if i < len(ups) - 1 and not rate_limited:
                 time.sleep(UP_INTERVAL)
 
         # 合集 / 收藏夹订阅:首次以全部现有条目为基线,之后只下新增的
         # UP 与第一个合集之间也要保持间隔(否则最后一个 UP 后立刻打下一个请求)
-        if ups and collections:
+        if ups and collections and not rate_limited:
             time.sleep(UP_INTERVAL)
         for i, coll in enumerate(collections):
+            if rate_limited:
+                break
             try:
                 enqueued += _refresh_collection(coll, tasks_snapshot=tasks_snapshot)
+            except UpstreamRateLimitError as exc:
+                rate_limited = True
+                cooldown_until = _cooldown_deadline(exc)
+                remaining = _cooldown_remaining(cooldown_until)
+                log.warning("自动下载:B 站风控冷却,剩余合集检查短路"
+                            "(冷却约剩 %d 秒,恢复后下一轮自动继续)", remaining)
             except Exception:
                 _cycle_metrics.partial_errors = int(
                     getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
                 log.exception("自动下载处理合集 %s:%s 异常",
                               coll.get("kind"), coll.get("id"))
-            if i < len(collections) - 1:
+            if i < len(collections) - 1 and not rate_limited:
                 time.sleep(UP_INTERVAL)
+        if rate_limited:
+            # 状态供 get_status() / PROD-01 提示使用;游标一概没动,下一轮
+            # (冷却结束后)继续,不丢数据(INV-AR-05:限流返回空不动 last_seen)。
+            _update_status(last_rate_limited=True, cooldown_until=cooldown_until)
+        else:
+            _update_status(last_rate_limited=False, cooldown_until=None)
         return enqueued
     finally:
         # 直接调用 refresh_once 时自行放锁；状态包装器持有的预约要延续到
@@ -874,6 +945,22 @@ def _refresh_collection(coll: dict,
     return len(tids)
 
 
+# 调度可中断唤醒(TECH-05):旧实现 start_loop 用 time.sleep(interval),改了
+# 检查间隔最长要等 6 小时(AUTO_REFRESH_MAX=360)才生效。Event.wait 既能定时
+# 返回,也能被 set() 立即唤醒;唤醒入口是 notify_config_changed(),由 config
+# 模块在 auto_refresh_minutes 变更时调用(config 归属见交付说明)。
+_wakeup_event = threading.Event()
+
+
+def notify_config_changed() -> None:
+    """外部配置变更入口:唤醒调度线程,让新间隔立即生效。
+
+    幂等且无竞态:竞跑期间多 set 几次,调度循环只是少睡一会儿,重新读配置
+    再等下一个间隔——不会造成额外的一轮检查(醒来先看预约,忙就跳过)。
+    """
+    _wakeup_event.set()
+
+
 def start_loop() -> threading.Thread:
     """幂等启动守护轮询线程；死亡线程可在后续调用中重建。"""
     global _scheduler_thread
@@ -892,7 +979,9 @@ def start_loop() -> threading.Thread:
                 log.exception("自动下载轮询异常")
             interval = max(60, config.AUTO_REFRESH_MINUTES * 60)
             _update_status(next_run_at=int(time.time() + interval))
-            time.sleep(interval)
+            # Event.wait 取代 time.sleep:到点自然醒,配置变更时被立即唤醒。
+            _wakeup_event.wait(interval)
+            _wakeup_event.clear()
             _update_status(next_run_at=None)
 
     with _scheduler_lock:
