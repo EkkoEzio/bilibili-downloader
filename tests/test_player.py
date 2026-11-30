@@ -20,6 +20,8 @@ import os
 
 import pytest
 
+from ._frontend_helpers import js_func_body
+
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JS_DIR = os.path.join(BASE, "static", "js")
 DRIVER = os.path.join(BASE, "tests", "js_runner", "player_robustness_test.mjs")
@@ -43,30 +45,7 @@ def _js_func_body(src: str, name: str) -> str:
     整包子串断言看不出「谁在调用」——同一个字符串出现在别处不代表目标
     函数真的用它。这里按花括号配平把断言收窄到具体函数。
     """
-    i = src.find(f"function {name}(")
-    assert i >= 0, f"player.js 里找不到函数 {name}"
-    params_start = src.index("(", i)
-    paren_depth = 0
-    signature_end = -1
-    for j in range(params_start, len(src)):
-        if src[j] == "(":
-            paren_depth += 1
-        elif src[j] == ")":
-            paren_depth -= 1
-            if paren_depth == 0:
-                signature_end = j + 1
-                break
-    assert signature_end > params_start, f"函数 {name} 参数括号不配平"
-    start = src.index("{", signature_end)
-    depth = 0
-    for j in range(start, len(src)):
-        if src[j] == "{":
-            depth += 1
-        elif src[j] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:j + 1]
-    raise AssertionError(f"函数 {name} 花括号不配平")
+    return js_func_body(src, name, where="player.js")
 
 
 def _strip_js_comments(src: str) -> str:

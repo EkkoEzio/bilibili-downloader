@@ -216,6 +216,18 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S4 测试纪律
 
+### b站下载:测试曾经会读用户的浏览器 Cookie、还会推进用户的登录代际(2026-12-01 TECH-16)
+
+- **两个真实污染源**(都在 `browser_cookies` / `bilibili_auth`):
+  1. `browser_cookies._extract` 会真的让 yt-dlp 去解密**本机 Edge 的 Cookies 库**——读到的是用户的真实登录态,单次约 2 秒。测试读用户凭据本身就是问题,不只是慢。
+  2. `bilibili_auth` 的 `SESSION_COOKIE_FILE` / `COOKIE_FILE` 指向真实 `data/`,测试里解析上下文会写 `data/auth-context.json`——实测把用户的 `generation` 推进了(认证代际变了,旧的在途请求会被判失效)。
+- **桩打在哪很关键**:打在 `_extract`(**解密**那一步),不是 `extract_cookies`(后者是**被测对象**——`tests/test_browser_cookies.py` 逐条锁它的 profile 选择逻辑)。桩掉被测对象等于把被测行为换成桩行为,测试就成了自欺欺人。
+- **提速的正确姿势**:把「等待」换成 0、把「外部读取」换桩,**不删断言、不放宽阈值**。governor 的接口间隔是**防风控的等待**不是被测行为;真正断言间隔数值的用例走 auto_refresh 自己的 `UP_INTERVAL`,不受影响。
+- **Node 驱动的定时器同比缩放**:驱动等待与产品定时器同比例缩短(如 1/20),先后顺序与比例不变。被测语义是「等同一个事件到期」,不是「等够时长就假设它会发生」。
+- 全量测试:41 秒 → 6.7 秒(用例数不变,858 条)。
+- 适用:任何会读用户真实凭据、或靠真实等待的测试。
+
+
 ### b站下载:「未使用的导入」可能是测试挂载点——删导入前先 grep tests(2026-11-30 TECH-03)
 
 - **规则**:`downloader.py` 等模块里看似未使用的导入,可能是 tests 用字符串路径挂桩的挂载点——`monkeypatch.setattr("app.downloader.resolve_playlist", ...)` 要求该名字在模块命名空间里真实存在;`test_storage.py` 还会用 `getattr(downloader, "_load_persisted")` 取源码做检查。删掉这类导入,测试会静默变红或检查失效,而 ruff 的 F401 只会报告它「未使用」。

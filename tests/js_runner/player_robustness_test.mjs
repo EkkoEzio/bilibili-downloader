@@ -19,6 +19,29 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const jsRoot = path.resolve(here, '..', '..', 'static', 'js');
 
+/* ---------- 时间缩放(TECH-16:2026-12-01) ----------
+
+   player.js 的定时器常量是**产品值**:预热间隔 WARM_GAP_MS=400ms、
+   拖动空闲兜底 SCRUB_IDLE_MS=1500ms。驱动要等它们真的到期才能触发
+   对应行为,于是单个驱动要跑 5.6 秒(全量测试里最慢的一条)。
+
+   这里把 setTimeout 的时长统一缩到 1/20:
+   - **驱动自己的等待与 player.js 的定时器同比缩放**,相对先后顺序与
+     比例完全不变——「驱动等得比产品定时器久」这条前提照旧成立
+     (Node 的定时器按到期时间排序触发,先后顺序不依赖负载);
+   - Date.now **不缩放**:预热条目的 TTL(PREFETCH_TTL_MS)与恢复窗口
+     (RECOVER_WINDOW_MS)按墙钟判定,场景 5 还要把时间推进 21 分钟。
+
+   被测语义一条没少:等的是同一个事件(定时器到期),不是「等够时长就
+   假设它会发生」。 */
+const TIME_SCALE = 1 / 20;
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+globalThis.setTimeout = (fn, delay, ...args) =>
+  realSetTimeout(fn, Math.max(1, Math.round((delay || 0) * TIME_SCALE)), ...args);
+globalThis.clearTimeout = (handle) => realClearTimeout(handle);
+
 /* ---------- 最小 DOM 桩 ---------- */
 
 const noop = () => {};

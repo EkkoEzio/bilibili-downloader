@@ -127,6 +127,10 @@ tests/
 ### 6.2 规则
 
 - 测试**绝不碰真实 `data/`**；`conftest.py` 已把任务史/锁/缓存重定向到临时目录。
+- **也绝不读用户浏览器的 Cookie 库**：浏览器来源的**解密那一步**（`browser_cookies._extract`）在测试里是桩，否则测试会真的解密本机 Edge 的 Cookies（读到用户真实登录态，且单次约 2 秒）。注意桩打在 `_extract` 而不是 `extract_cookies`——后者是**被测对象**（profile 选择逻辑），桩掉它等于把被测行为换成桩行为。
+- **认证文件也要隔离**：`bilibili_auth` 的 `SESSION_COOKIE_FILE` / `COOKIE_FILE` 指向真实 `data/` 时，测试解析上下文会写 `data/auth-context.json`（实测把用户的 `generation` 推进了）。
+- **真实等待在测试里要压掉**：governor 的接口间隔（sensitive 1.5s / media 0.5s）与浏览器 Cookie 解密曾把全量测试拖到 41 秒。压法是「把间隔设 0、把外部读取换桩」，**不删断言、不放宽阈值**——间隔是防风控的等待，不是被测行为；真正断言间隔数值的用例（`test_auto_refresh.py::test_serial_interval_between_ups`）走的是 auto_refresh 自己的 `UP_INTERVAL`，不受影响。
+- Node 行为驱动的定时器**同比缩放**（驱动等待与产品定时器同比例缩短），先后顺序与比例不变；被测语义（等同一个事件到期）一条不少。
 - 需要隔离全局状态的用例用 `monkeypatch`，不要改真实文件。
 - 契约测试锁定的实现细节（选择器、类名、轨道公式）改动时必须同步改断言，不能删测试了事。
 - 新增行为至少一条测试；修复 bug 先写复现测试。

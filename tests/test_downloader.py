@@ -1502,9 +1502,6 @@ def test_delete_running_task_still_waits_for_quiesce(monkeypatch, tmp_path):
     """已开始执行的下载任务仍必须等待 worker 静默后才删除。"""
     monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
     monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
-    import threading as _threading
-    started = _threading.Event()
-    release = _threading.Event()
 
     _mk_task("r1", status="downloading")
     job = downloader._RuntimeJob(("r1", "u", "l", [], 1))
@@ -1521,8 +1518,14 @@ def test_delete_running_task_still_waits_for_quiesce(monkeypatch, tmp_path):
         import concurrent.futures as _cf
         with _cf.ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(_wait_in_other_thread)
-            assert started.wait(2) is False, "未放行前不应有 started 事件可等"
-            # 删除应阻塞在 quiesce 等待,而不是立刻返回
+            # 删除应阻塞在 quiesce 等待,而不是立刻返回。
+            #
+            # 原来这里还有一个 `started.wait(2)`:那个 Event 从头到尾**没有
+            # 人 set**(worker 侧早就改成用 job.started 这个属性了),
+            # 于是它每次都白等满 2 秒才返回 False——一条纯装饰的断言,
+            # 白占全量测试 2 秒。删掉它不改变任何被测语义:真正要证的
+            # 「运行中的任务不允许在 worker 静默前删除成功」由下面那句
+            # 断言负责,而它等的是**删除请求自己的完成**,与那个 Event 无关。
             done = _cf.wait([fut], timeout=0.4).done
             assert not done or fut.result()["count"] == 0, \
                 "运行中的任务不允许在 worker 静默前删除成功"
@@ -1532,7 +1535,6 @@ def test_delete_running_task_still_waits_for_quiesce(monkeypatch, tmp_path):
             result = fut.result(timeout=5)
         assert result["count"] == 1
     finally:
-        release.set()
         job.quiesced.set()
         with downloader._runtime_jobs_lock:
             downloader._runtime_jobs.pop("r1", None)

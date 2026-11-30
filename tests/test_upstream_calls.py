@@ -16,6 +16,8 @@ import ast
 import re
 from pathlib import Path
 
+from ._frontend_helpers import js_func_body
+
 BASE = Path(__file__).resolve().parent.parent
 DOC = BASE / "docs" / "architecture" / "10-upstream-calls.md"
 PLAYER_JS = BASE / "static" / "js" / "player.js"
@@ -72,30 +74,7 @@ def _upstream_call_sites() -> list:
 
 def _js_func_body(src: str, name: str) -> str:
     """截出 JS 源码里 `function <name>(...) { ... }` 的函数体(含花括号)。"""
-    i = src.find(f"function {name}(")
-    assert i >= 0, f"player.js 里找不到函数 {name}"
-    params_start = src.index("(", i)
-    paren_depth = 0
-    signature_end = -1
-    for j in range(params_start, len(src)):
-        if src[j] == "(":
-            paren_depth += 1
-        elif src[j] == ")":
-            paren_depth -= 1
-            if paren_depth == 0:
-                signature_end = j + 1
-                break
-    assert signature_end > params_start, f"函数 {name} 参数括号不配平"
-    start = src.index("{", signature_end)
-    depth = 0
-    for j in range(start, len(src)):
-        if src[j] == "{":
-            depth += 1
-        elif src[j] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:j + 1]
-    raise AssertionError(f"函数 {name} 花括号不配平")
+    return js_func_body(src, name, where="player.js")
 
 
 # ---------- 1. 清单文档的完整性 ----------

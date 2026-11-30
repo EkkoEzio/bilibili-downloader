@@ -23,6 +23,22 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const jsRoot = path.resolve(here, '..', '..', 'static', 'js');
 
+/* ---------- 时间缩放(TECH-16:2026-12-01) ----------
+
+   follow.js 的批次合并定时器是 60ms(`setTimeout(flush, 60)`),驱动要等
+   它到期才能看到请求发出。与 player 驱动同理,把 setTimeout 的时长统一
+   缩到 1/20:驱动自己的等待与产品定时器**同比缩放**,先后顺序与比例不变。
+
+   被测语义一条没少:等的是同一个事件(定时器到期),不是「等够时长就
+   假设它会发生」。 */
+const TIME_SCALE = 1 / 20;
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+globalThis.setTimeout = (fn, delay, ...args) =>
+  realSetTimeout(fn, Math.max(1, Math.round((delay || 0) * TIME_SCALE)), ...args);
+globalThis.clearTimeout = (handle) => realClearTimeout(handle);
+
 /* ---------- 最小 DOM 桩 ---------- */
 
 const noop = () => {};
@@ -276,14 +292,18 @@ async function caseDiscardedBatchRequeued() {
     if (!firstCall) return record('discarded_batch_requeued', false, '没有发起关注状态请求');
 
     fireAuthChanged(doc, 'e'.repeat(32), 2);
+    // 取样点必须在**丢弃发生之前**:follow.js 的重新排队由 60ms 合并定时器
+    // 发出(驱动里已按时间缩放),它可能在驱动的等待期间就发出去——取样点
+    // 放在丢弃之后就永远数不到那次新增请求了。
+    // 这里数的是「丢弃之后有没有再发一次请求」,与取样点的位置无关。
+    const callsBeforeDiscard = calls.length;
     firstCall.resolveWithJson({ ok: true, logged_in: true, statuses: { 3001: true } });
     await flushMicrotasks();
 
     // 丢弃后必须再发一次请求(新账号下重新查),否则关注态永远停在未知。
-    const callsBefore = calls.length;
     await waitFor(200);
     await flushMicrotasks();
-    if (calls.length === callsBefore) {
+    if (calls.length <= callsBeforeDiscard) {
       return record('discarded_batch_requeued', false,
         '丢弃的批次没有重新排队,新账号下再也没查过关注状态');
     }

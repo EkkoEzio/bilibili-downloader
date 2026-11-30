@@ -1,0 +1,2402 @@
+"""前端契约断言(TECH-16:2026-12-01,从 tests/test_app.py 拆出)。
+
+这一份是**纯前端的契约锁**:模板结构、JS 模块、window 桥、CSS 规则、
+配色对比度、选择器与文案。断言方式与拆出前**一字未改**——仍是
+「对整个前端拼接串做子串断言」,仍按花括号配平把断言收窄到具体函数。
+用例正文连注释都没改一个字符。
+
+为什么拆:tests/test_app.py 是仓库里最热的测试文件,而「改前端前先 grep
+test_app.py」这条规矩散落在 13 个文档共 37 处。多个 agent 并行改前端时,
+所有前端契约断言挤在一个文件里必然互相冲突。拆成独立文件后,前端断言
+归前端、后端断言归后端。
+
+共享 helper 在 tests/_frontend_helpers.py(模板拼接、JS 函数体截取、
+媒体查询判定、对比度计算)——test_app.py 与本文件共用同一份实现。
+这里按**别名**导入(`tpl as _tpl`),用例正文因此不必改一个字符。
+
+模块级 import 逐个核对过:只留这段正文真正用到的。
+"""
+
+from ._frontend_helpers import (
+    css_contrast as _css_contrast,
+    in_media_block as _in_media_block,
+    js_dir as _js_dir,
+    js_func_body as _js_func_body,
+    js_listener_body as _js_listener_body,
+    module_files as _module_files,
+    strip_block_comments as _strip_block_comments,
+    tpl as _tpl,
+    window_bridge as _window_bridge,
+)
+
+
+def test_frontend_qrcode_img_passes_url():
+    """二维码 URL 正确，登录状态与认证 mutation 也必须有请求所有权守卫。"""
+    html = _tpl()
+    assert "/api/login/qrcode-image?url=${encodeURIComponent(r.url)}" in html
+
+    login_js = (_js_dir() / "login.js").read_text(encoding="utf-8")
+    refresh = _js_func_body(login_js, "refreshLogin")
+    begin = _js_func_body(login_js, "beginLoginStatusRequest")
+    current = _js_func_body(login_js, "loginStatusIsCurrent")
+
+    assert "invalidateLoginStatus()" in begin
+    assert "new AbortController()" in begin
+    assert "sequence === _statusSequence" in current
+    assert "controller === _statusController" in current
+    assert "getJSON('/api/login/status', { signal: controller.signal })" in refresh
+    owner_guard = (
+        "if (!loginStatusIsCurrent(sequence, controller)) "
+        "return STATUS_SUPERSEDED;"
+    )
+    assert owner_guard in refresh
+    assert refresh.index(owner_guard) < refresh.index("renderLoginStatus(status)")
+    assert refresh.index("renderLoginStatus(status)") < refresh.index("emitAuthChange(status)")
+    assert "isAbortError(error) || !loginStatusIsCurrent(sequence, controller)" in refresh
+    assert "if (loginStatusIsCurrent(sequence, controller)) _statusController = null" in refresh
+    assert "_loggedIn = false" not in refresh, \
+        "旧请求的 catch 不得绕过 owner guard 直接覆盖登录状态"
+
+    begin_mutation = _js_func_body(login_js, "beginAuthMutation")
+    mutation_current = _js_func_body(login_js, "authMutationIsCurrent")
+    assert "MUTATION_SUPERSEDED = Symbol('auth-mutation-superseded')" in login_js
+    assert "_mutationSequence++" in begin_mutation
+    assert "invalidateLoginStatus()" in begin_mutation
+    assert "sequence === _mutationSequence" in mutation_current
+
+    mutation_requests = {
+        "logout": "postEmpty('/api/login/logout')",
+        "pollLogin": "getJSON('/api/login/qrcode/poll?key='",
+        "useBrowser": "postEmpty('/api/login/use-browser')",
+        "uploadCookieTxt": "postText('/api/login/cookie-txt', text)",
+    }
+    mutation_bodies = {}
+    for function_name, request_marker in mutation_requests.items():
+        body = _js_func_body(login_js, function_name)
+        mutation_bodies[function_name] = body
+        claim = "const mutationSequence = beginAuthMutation();"
+        assert body.index(claim) < body.index(request_marker), \
+            f"{function_name} 必须在认证请求前取得共享 mutation owner"
+        first_owner_check = body.index("authMutationIsCurrent(mutationSequence)")
+        assert body.index(request_marker) < first_owner_check < body.index("refreshLogin()"), \
+            f"{function_name} 必须在响应后、刷新 status 前淘汰迟到 mutation"
+        assert body.count("authMutationIsCurrent(mutationSequence)") >= 3, \
+            f"{function_name} 必须在响应、刷新后和副作用前重复校验 owner"
+        assert "MUTATION_SUPERSEDED" in body, \
+            f"{function_name} 的迟到流程必须静默返回 superseded sentinel"
+        first_announce = body.index("announce(")
+        assert body.rfind(
+            "authMutationIsCurrent(mutationSequence)", 0, first_announce
+        ) != -1, f"{function_name} 在 announce 前必须再次校验 owner"
+
+    # Edge 与 cookies.txt 共用同一个单调序列；后开始者取得新 owner 后，
+    # 两种逆序完成中的旧流程都会在响应后检查处被淘汰，而不能另起 status。
+    browser = mutation_bodies["useBrowser"]
+    cookie = mutation_bodies["uploadCookieTxt"]
+    for older, newer in ((browser, cookie), (cookie, browser)):
+        assert "const mutationSequence = beginAuthMutation();" in older
+        assert "const mutationSequence = beginAuthMutation();" in newer
+        assert older.index("authMutationIsCurrent(mutationSequence)") \
+            < older.index("refreshLogin()")
+
+    logout = mutation_bodies["logout"]
+    assert logout.index("if (status === STATUS_SUPERSEDED) return") \
+        < logout.index("document.getElementById('qrcode-img').innerHTML = ''")
+    assert logout.rfind(
+        "authMutationIsCurrent(mutationSequence)",
+        0,
+        logout.index("document.getElementById('qrcode-img').innerHTML = ''"),
+    ) != -1
+    poll = mutation_bodies["pollLogin"]
+    assert poll.index("if (status === STATUS_SUPERSEDED) return") \
+        < poll.index("imgBox.innerHTML = ''")
+    assert poll.rfind(
+        "authMutationIsCurrent(mutationSequence)",
+        0,
+        poll.index("imgBox.innerHTML = ''"),
+    ) != -1
+    show_qr = _js_func_body(login_js, "showQrcode")
+    assert "_qrController = controller" in show_qr
+    assert "beginAuthMutation()" not in show_qr, \
+        "二维码生成不改变认证上下文；只有可能保存会话的 poll 才取得 mutation owner"
+    assert "invalidateLoginStatus()" not in show_qr, \
+        "二维码生成控制器与登录 status 控制器必须保持独立"
+def test_frontend_bg_refresh_applies_silently():
+    """后台拉到新数据直接上屏,不再弹「是否刷新」让用户点一次。
+
+    安全性由 replaceItems 保证:它只丢弃「新列表里已经不存在的」勾选,
+    仍在的勾选会保留,所以静默替换不会清掉用户正在选的东西。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    cl = _js_func_body(lib_js, "cachedLoad")
+    assert "showFreshHint(" not in cl, "cachedLoad 不应再弹「查看最新」询问条"
+    html = _tpl()
+    replace_body = html[html.index("export function replaceItems("):]
+    replace_body = replace_body[:replace_body.index("\n}")]
+    assert "state.checked.delete(id)" in replace_body and "nextMap.has(id)" in replace_body, \
+        "静默替换的前提:replaceItems 只丢弃新列表里已不存在的勾选"
+def test_frontend_window_bridge_targets_are_exported():
+    """桥上每个 `mod.member` 都必须真的被该模块 export。
+
+    未导出时命名空间对象上是 undefined,window.fn 也就是 undefined,
+    内联 onclick 调用直接 TypeError——而子串断言完全看不出来。"""
+    import re
+    mods = _module_files()
+    bridge = _window_bridge()
+    assert len(bridge) > 30, f"桥条目解析异常(只解析到 {len(bridge)} 条)"
+    missing = []
+    for win_name, mod, member in bridge:
+        f = mods.get(mod)
+        if not f or not f.exists():
+            continue
+        src = f.read_text(encoding="utf-8")
+        exported = (
+            re.search(rf"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+{member}\b", src)
+            or re.search(rf"export\s*\{{[^}}]*\b{member}\b[^}}]*\}}", src)
+        )
+        if not exported:
+            missing.append(f"window.{win_name} <- {mod}.{member} ({f.name} 未 export)")
+    assert not missing, "桥指向了未导出的成员(运行时是 undefined):\n" + "\n".join(missing)
+def test_frontend_inline_handlers_are_bridged():
+    """内联 on* 处理器引用的全局函数都必须挂在 window 桥上,否则 ReferenceError。"""
+    import re
+    from pathlib import Path
+    base = Path(__file__).resolve().parent.parent
+    sources = [(base / "templates" / "index.html").read_text(encoding="utf-8")]
+    sources += [_strip_block_comments(p.read_text(encoding="utf-8"))
+                for p in sorted(_js_dir().rglob("*.js"))]
+
+    called = set()
+    for src in sources:
+        for handler in re.findall(r'on(?:click|change|input)="([^"]*)"', src):
+            # 前面不是 . 或字母的标识符才是全局调用(排除 this.x() / event.y())
+            called.update(re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", handler))
+
+    bridged = {win for win, _mod, _member in _window_bridge()}
+    unbridged = sorted(called - bridged)
+    assert not unbridged, ("内联处理器引用了未挂桥的函数:"
+                           + ", ".join(f"{n}()" for n in unbridged))
+def test_frontend_history_load_more():
+    """观看历史支持「加载更早」:走服务端分页逐页追加,而不是一次拉完。"""
+    html = _tpl()
+    assert "maybeLoadMoreHistory" in html, "缺少加载更早入口"
+    assert "/api/history?page=" in html, "历史应按 page 参数分页请求"
+def test_frontend_grid_initial_scroll():
+    """网格首屏要多渲染一行 + 不足一屏自动补块,否则滚动条不出现、无限滚卡死。"""
+    html = _tpl()
+    assert "maybeFillScreen" in html, "缺少首屏补块逻辑"
+    assert "/ rowH) + 1" in html, "网格行数应 +1,保证首屏可滚动"
+def test_frontend_modal_uses_theme_vars():
+    """共享原生确认框使用主题背景，深色模式下内容保持可读。"""
+    html = _tpl()
+    assert '<dialog class="confirm-dialog" id="confirm-dialog"' in html
+    css_start = html.find(".confirm-dialog{")
+    assert css_start > 0
+    assert "var(--bg-card)" in html[css_start:css_start + 300], \
+        "确认框应使用 var(--bg-card)"
+def test_frontend_audio_and_quality_config():
+    """清晰度:批量档位是分段沙发(复用自动下载档位字典、滤掉不下载档);
+    UP 清单可配每个 UP 的默认清晰度。"""
+    html = _tpl()
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    assert 'id="ab-quality"' in html, "批量操作条应有档位沙发容器"
+    assert "AUTO_QUALITY_SEGMENTS" in lib_js and "'__off'" in lib_js, \
+        "批量沙发应复用自动下载档位字典并滤掉不下载档"
+    assert "ab-quality" in dl_js and ".lib-quality" not in dl_js, \
+        "批量下载应从沙发容器读档位,旧下拉读取口径应移除"
+    assert "upAutoPick" in html and "up-list/set-quality" in html, \
+        "UP 管理应有默认清晰度设置(平铺分段直接点选)"
+    assert "/api/up-list/set-quality" in html
+    assert "dl-badge" in html, "列表项应有已下载角标"
+def test_frontend_no_pending_confirm_flow():
+    """加入清单即自动下载:待确认横幅/角标/接口都不应再出现。"""
+    html = _tpl()
+    for gone in ("/api/pending", "/api/up-updates", "/api/up-history",
+                 "downloadPending", "dismissPending", "upToggleAuto"):
+        assert gone not in html, f"追更确认制残留:{gone}"
+def test_frontend_feed_and_subs_are_separate_pages():
+    """关注动态与关注 UP 是两个独立页面。
+
+    回归:两者曾合并在「关注动态」的三个视图里,浏览行为和订阅管理互相干扰;
+    拆开后 feed 只负责投稿流,订阅管理(加 UP/自动下载/取关回关)在 subs 页。
+    """
+    html = _tpl()
+    assert 'data-page="feed"' in html and 'data-page="subs"' in html, \
+        "应有两个独立页面容器"
+    assert 'data-src="bili"' not in html and 'data-src="ups"' not in html, \
+        "feed 页不再有来源切换 seg"
+    for label in ("关注动态", "关注 UP"):
+        assert label in html
+
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    assert "upToggleFollow" in subs_js and "relation/modify" in subs_js, \
+        "订阅页应有取关/回关能力"
+    assert "local_ups" in subs_js, "订阅页应消费 local_ups 字段"
+    assert "upAutoPick" in subs_js, "订阅页应有自动下载档位分段"
+
+    feed_js = (_js_dir() / "pages" / "feed.js").read_text(encoding="utf-8")
+    assert "follow-updates" in feed_js, "feed 页只拉投稿流"
+    assert "local_ups" not in feed_js, "feed 页不应再承载订阅管理"
+def test_frontend_topbar_pages():
+    """顶栏八个页面,顺序:首页/动态/UP/合集/收藏/待看/
+    历史/下载;右侧操作区视图/昼夜/账号头像(2026-11-21 起新建下载收进下载页
+    页头、刷新钮删除;设置齿轮与头像同调 openDrawer('account'),删齿轮留头像为唯一入口)。"""
+    html = _tpl()
+    assert 'class="topbar"' in html, "应使用顶栏导航(2026-11-10 终选 B 版)"
+    tags = [f'data-page="{p}"' for p in
+            ("home", "feed", "subs", "seasons", "fav", "later", "history", "downloads")]
+    pos = [html.find(t) for t in tags]
+    assert all(p >= 0 for p in pos), f"缺顶栏页面:{[t for t, p in zip(tags, pos) if p < 0]}"
+    assert pos == sorted(pos), "顶栏页面顺序不对"
+    for label in ("首页", "动态", "UP", "合集", "收藏", "待看", "历史", "下载"):
+        assert label in html
+    right = html[html.find('class="tb-right"'):html.find('</header>')]
+    assert "openDrawer('account')" in right, "顶栏右侧应有账号入口"
+    assert "openDrawer('newdl')" not in right, "新建下载已收进下载页页头,顶栏不再有入口"
+    assert "openDrawer('settings')" not in html, "设置已并回账号抽屉,不再单独入口"
+    assert 'title="设置"' not in html, "设置齿轮已删:与头像同调 openDrawer('account'),重复入口"
+    assert html.count('onclick="openDrawer(\'account\')"') == 1, "账号抽屉顶栏入口唯一:头像"
+def test_frontend_no_emoji_icons():
+    """图标全部用内联 SVG,不再用 emoji。"""
+    html = _tpl()
+    for e in ("🌙", "☀", "⚙", "🔍", "📋", "🟦", "📦", "💾", "📅", "📆",
+              "↻", "⚡", "📜", "🎵", "⚠", "✓", "✗", "›", "↓"):
+        assert e not in html, f"仍有 emoji 图标: {e}"
+    assert "<svg" in html, "应有内联 SVG 图标"
+def test_frontend_single_download_entry():
+    """单视频/批量合并为一个入口,自动判断。"""
+    html = _tpl()
+    assert "data-dlmode" not in html, "不应再有单/批量双 tab"
+    assert "smartParse" in html, "应有统一的解析入口(自动判断单个/批量)"
+def test_frontend_empty_parse_clears_stale_result():
+    """空输入点解析时必须清空上次的解析结果,避免残留错误提示误导用户。
+
+    2026-11-13 实测:先输入无效 BV 产生「服务器处理失败」,再清空输入点解析,
+    smartParse 的 !text 分支只 toast 不清 parse-result,用户看到空输入+残留错误,
+    会以为又失败了。修复后空输入同时清空 parse-result 和 batch-result。"""
+    newdl_js = (_js_dir() / "newdl.js").read_text(encoding="utf-8")
+    # smartParse 的空输入分支必须同时清空两个结果容器
+    assert "parse-result" in newdl_js and "batch-result" in newdl_js, \
+        "smartParse 应引用两个结果容器"
+    empty_branch = newdl_js[newdl_js.index("if (!text)"):newdl_js.index("if (!text)") + 300]
+    assert "parse-result" in empty_branch, "空输入分支应清空 parse-result"
+    assert "batch-result" in empty_branch, "空输入分支应清空 batch-result"
+def test_frontend_unified_toolbar():
+    """各列表页工具条只留搜索;视图/昼夜收进顶栏(刷新按钮已删,走 Cmd/Ctrl+R)。"""
+    html = _tpl()
+    # 2026-11-21 搜索栏收进顶栏:模板只渲染一只搜索输入框
+    assert html.count('class="search-input lib-search"') == 1, "搜索框唯一,收进顶栏"
+    assert 'id="tb-search"' in html, "顶栏应有搜索框"
+    for bid in ("tb-view", "tb-theme"):
+        assert f'id="{bid}"' in html, f"顶栏应有 {bid} 按钮"
+    assert 'id="tb-refresh"' not in html, "顶栏刷新按钮已删(与 Cmd/Ctrl+R 同函数,重复入口)"
+    assert "toggleTheme" in html, "顶栏昼夜切换应绑定 toggleTheme"
+    theme_js = (_js_dir() / "theme.js").read_text(encoding="utf-8")
+    assert "export function toggleTheme" in theme_js, "theme.js 应导出 toggleTheme"
+    assert "syncThemeBtn" in theme_js, "昼夜按钮图标应跟随当前明暗状态"
+def test_frontend_settings_autosave():
+    """设置并回账号抽屉:改动即生效、无保存按钮,每项控件 onchange 直接落库。"""
+    html = _tpl()
+    assert "saveConfigField" in html
+    assert "保存设置" not in html, "不应再有保存按钮"
+    acct = html[html.find('id="dpanel-account"'):]
+    assert 'id="config-dir-input"' in acct, "设置内容应在账号抽屉内"
+    assert "save-flash" in html, "保存成功应有轻提示"
+def test_frontend_downloads_play_button():
+    """下载记录:封面右下角播放按钮 → 定位该视频下载到的文件。"""
+    html = _tpl()
+    assert "vi-play" in html
+    assert "revealTask" in html
+    assert "/api/task/' + taskId + '/reveal" in html or "revealTask('" in html
+def test_frontend_fav_seasons_and_grid():
+    """追更合集独立一级页(seasonEnter),收藏夹/合集都有网格卡片。"""
+    html = _tpl()
+    assert 'data-page="seasons"' in html, "追更合集应为独立页面"
+    assert "seasonEnter" in html
+    assert "/api/fav-seasons" in html
+    assert "/api/season-content" in html
+    assert "fav-card" in html, "收藏夹/合集应有网格卡片"
+    assert 'id="fav-view-btn"' not in html, "视图切换已收进顶栏,收藏夹不再单独放"
+    assert "favEnterSeason" not in html, "旧的合集入口已并入 seasonEnter"
+def test_frontend_clean_invalid_option():
+    """两类清理入口常驻页头，并统一使用共享原生确认框。"""
+    html = _tpl()
+    assert "清除已结束记录" in html
+    assert "清除失败/失效记录" in html
+    assert "clearInvalidRecords" in html
+    assert "/api/tasks/clean-invalid" in html
+    assert '<dialog class="confirm-dialog" id="confirm-dialog"' in html
+    assert "confirmAction" in html
+    assert "del-modal" not in html, "旧删除选择弹窗不应恢复"
+def test_frontend_cache_first_loading():
+    """统一缓存优先:先读 /api/cache 秒显,后台拉新;有更新直接静默替换
+    (「查看最新」提示条机制已于 2026-11-11 移除、2026-11-22 清理残件)。"""
+    html = _tpl()
+    assert "cachedLoad" in html
+    assert "/api/cache/" in html
+    assert "export function showFreshHint" not in html, "提示条机制已删,不该回来"
+    assert "export function applyFresh" not in html, "applyFresh 已删,不该回来"
+    assert "onclick=\"applyFresh" not in html, "提示条按钮模板已删,不该回来"
+    # 五个数据源都走统一加载器且各自声明 cacheKey
+    for key in ("follow_updates", "followings", "fav_folders", "fav_seasons", "watchlater"):
+        assert f"cacheKey: '{key}'" in html, f"缺少数据源 {key}"
+def test_frontend_fast_sources_auto_apply():
+    """快数据源(追更合集/收藏夹/稍后再看,单接口毫秒级)拉新后无感替换渲染,
+    不弹「查看最新」提示条。2026-11-11 起该行为由 cachedLoad 统一承担
+    (有新数据直接换,守卫见 test_frontend_fast_apply_guard_lives_in_cached_load);
+    页面层的 fast: 选项已被移除,传入即死参数,这里防止它复活。"""
+    html = _tpl()
+    assert "cachedLoad({" in html, "cachedLoad 应存在"
+    assert "fast: true" not in html and "fast: forced" not in html, \
+        "cachedLoad 已无 fast 选项,页面层不应再传死参数"
+    for key in ("fav_seasons", "fav_folders", "watchlater", "follow_updates", "followings"):
+        assert f"cacheKey: '{key}'" in html, f"缺少数据源 {key}"
+def test_frontend_uplist_drawer_removed():
+    """UP 清单抽屉已删:管理功能在独立的「关注 UP」页;粘贴添加入口也已删(全站搜索+档位沙发覆盖添加)。"""
+    html = _tpl()
+    assert "dpanel-uplist" not in html, "抽屉应删除"
+    assert "管理 UP 清单" not in html
+    assert 'id="up-check-btn"' in html, "订阅页应有「立即检查」按钮"
+    assert 'id="up-add-input"' not in html, "粘贴添加入口已删:添加走全站搜索+档位沙发"
+    assert "up-add-btn" not in html
+    assert "upAutoControlHtml" in html, "UP 卡片应带清晰度/移除控件"
+def test_frontend_unified_toolbar_everywhere():
+    """搜索框唯一且收进顶栏;视图/昼夜收进顶栏且顺序固定;刷新按钮已删(2026-11-21)。"""
+    html = _tpl()
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert html.count('class="search-input lib-search"') == 1
+    assert html.index('id="tb-search"') < html.index('id="tb-view"'), \
+        "顶栏顺序应为 搜索→视图→昼夜→账号头像"
+    assert 'class="ghost icon-only view-btn"' not in html, \
+        "各页刷新/视图按钮应已撤下,统一收进顶栏"
+    # 顶栏顺序:视图切换 → 昼夜切换 → 账号头像(刷新已删走 Cmd/Ctrl+R;设置齿轮已删,头像为账号抽屉唯一入口)
+    i_v = html.index('id="tb-view"')
+    i_t = html.index('id="tb-theme"')
+    i_a = html.index('class="tb-acct"')
+    assert i_v < i_t < i_a, "顶栏顺序应为 视图→昼夜→账号头像"
+    assert 'id="tb-refresh"' not in html and 'onclick="refreshCurrentPage()"' not in html, \
+        "顶栏刷新按钮已删,刷新只走 Cmd/Ctrl+R 拦截"
+    # 总览只按名称过滤,占位符不再承诺 UP 主/标题(2026-11-11 复查;
+    # 2026-11-21 占位符映射表随搜索框收进顶栏,落在 lib.js)
+    assert "搜索收藏夹名称" in lib_js
+def test_frontend_queue_merged_into_downloads():
+    """下载队列并入下载记录页:无队列抽屉,列表含进行中任务卡,操作条按页切换动作。"""
+    html = _tpl()
+    assert "dpanel-queue" not in html, "队列抽屉应删除"
+    assert "openDrawer('queue')" not in html
+    assert "taskCardHtml" in html, "进行中/失败任务应渲染成进度卡"
+    assert "updateTaskCard" in html, "SSE 应就地更新任务卡"
+    assert 'id="dl-badge"' in html, "进行中任务数显示在侧边栏「下载」角标"
+    assert 'id="ab-del-rec"' in html and 'id="ab-del-file"' in html
+    assert "delSelected" in html and "clearAllRecords" in html
+def test_task_card_keeps_uploader_ident_and_progress_discipline():
+    """任务卡(排队/下载中/失败等)与已完成卡共用同一套「UP 主 · 时间」身份行。
+
+    2026-11-17 用户报障:进行中任务卡的 vi-meta 只有关注按钮,UP 名被丢。
+    任务卡必须复用标准卡(lib.js renderDefaultList)的 vi-ident 控件;
+    行序为 标题 → 身份行 → 进度条 → 状态行,身份行与已完成卡的 UP 行上下对齐;
+    进度条只渲染在真正有进度的状态(downloading/merging),排队/取消中/重试中
+    不再画 0% 空灰条。
+    """
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    card = _js_func_body(dl_js, "taskCardHtml")
+
+    # UP 身份行与标准卡同一套控件:vi-ident + UP 主页链接,关注按钮保留。
+    # 2026-11-22 起这行由 lib.js 的公共件 metaRowHtml 渲染——任务卡与已
+    # 完成卡此前各写一份,已经各自漂移过一次(见同文件下方回归测试)。
+    assert 'metaRowHtml(it, uploaderMid, revealButton)' in card, \
+        "任务卡要复用公共件 metaRowHtml 渲染身份行+关注+定位钮"
+    assert '<span class="vi-ident">' in lib_js, "身份行控件在公共件里"
+    assert "space.bilibili.com" in lib_js, "身份行带 UP 主页链接"
+    assert 'class="vi-follow"' in lib_js, "关注按钮保留"
+    assert '<div class="vi-meta">${metaHtml}</div>' in card
+
+    # 行序:身份行在进度条之前(网格与行式两个分支同序,取首处出现位置)。
+    assert card.index("${metaHtml}") < card.index("${bar}"), \
+        "身份行应排在进度条之前,与已完成卡的 UP 行上下对齐"
+
+    # 进度条门控:排队/取消中/重试中不再出现 0% 空条。
+    assert "status === 'downloading' || status === 'merging'" in card
+def test_frontend_switch_back_while_bg_fetch_in_flight():
+    """关注列表↔关注动态切换:缓存渲染不得被在途后台请求阻断(回归 2026-08-18)。"""
+    html = _tpl()
+    assert "_bgInFlight" in html, "同源后台请求应有在途保护,且不阻断缓存渲染"
+    assert "_biliChecking" not in html, "旧的整函数级锁会卡死切回,应移除"
+def test_frontend_default_list_uses_stable_business_id():
+    """标准列表的渲染身份必须来自业务内容，不能来自数组位置。
+
+    搜索、分页、刷新和 SSE 重排都可能改变 ``state.items`` 的位置。可见条目
+    因此必须携带 ``itemBusinessId(it)``，后续选择与批量操作只消费该稳定 ID。
+
+    Validates: Requirements 2.1, 2.2, 2.3
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    rdl = _js_func_body(lib_js, "renderDefaultList")
+    vp = _js_func_body(lib_js, "visiblePairs")
+
+    # pairs 只有一个构造入口，且保持 state.items 的展示顺序。
+    assert "visiblePairs(q)" in rdl
+    assert "state.items.forEach((it, index)" in vp
+    assert "pairs.push({ it, id: itemBusinessId(it) })" in vp, \
+        "可见条目必须携带稳定业务 ID，而不是过滤结果或数组位置"
+
+    # 任何以 idx/index 作为条目身份的旧实现都不得复活。
+    assert "pairs.push({ it, idx" not in vp
+    assert "pairs.push({ it, index" not in vp
+    assert "data-libidx" not in lib_js
+
+    # 初次渲染与无限滚推进复用同一套身份规则。
+    for fn in ("renderDefaultList", "advanceDefaultChunk"):
+        assert "visiblePairs(" in _js_func_body(lib_js, fn), \
+            f"{fn} 应复用 visiblePairs()，不得自建位置身份"
+def test_frontend_check_consumers_resolve_stable_ids():
+    """复选框只发出稳定 ID，批量操作经唯一 Map 反查当前条目。
+
+    DOM 仍限定“当前可见且已勾选”的操作范围；搜索隐藏的选择不会被提交。
+    刷新或排序只会替换 Map 中同一业务 ID 的值，不会把操作转移给其他条目。
+
+    Validates: Requirements 3.1, 3.2
+    """
+    import re
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+
+    # renderLibList 是 data-libid 的唯一发出点，并以同一 ID 恢复选择状态。
+    rll = _js_func_body(lib_js, "renderLibList")
+    assert 'data-libid="${escapeAttr(libId)}"' in rll
+    assert "toggleLibCheck(this.dataset.libid, this.checked)" in rll
+    assert "state.checked.has(libId)" in rll
+    emitters = {p.relative_to(_js_dir()).as_posix()
+                for p in sorted(_js_dir().rglob("*.js"))
+                if 'data-libid="' in p.read_text(encoding="utf-8")}
+    assert emitters == {"lib.js"}, \
+        f"data-libid 应只由 lib.js 的 renderLibList 发出，现在还有：{emitters}"
+
+    # 唯一选择解析器从可见 DOM 取 ID，再经 itemById 反查；绝不索引数组。
+    selected = _js_func_body(lib_js, "selectedVisibleItems")
+    assert "input[data-libid]:checked" in selected
+    assert "state.itemById.get(String(input.dataset.libid || ''))" in selected
+    assert ".filter(Boolean)" in selected
+    assert "state.items[" not in selected
+
+    # 删除和批量下载共享上述解析器，且删除完成后才清空选择集。
+    ds = _js_func_body(dl_js, "delSelected")
+    assert "selectedVisibleItems()" in ds
+    assert ".map(item => item.task_id)" in ds
+    assert "/api/task/delete" in ds
+    assert re.findall(r"state\.checked\.(\w+)", ds) == ["clear"]
+
+    ld = _js_func_body(dl_js, "libDownload")
+    assert "selectedVisibleItems()" in ld
+    assert "state.checked" not in ld, \
+        "批量下载只能处理可见 DOM 解析出的条目，不能遍历含隐藏选择的 Set"
+def test_frontend_check_toggles_stay_dom_scoped():
+    """单选、全选、封面点选和计数都使用稳定 ID，并只作用于可见 DOM。
+
+    Validates: Requirements 3.3, 3.4
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+
+    # 单条切换只接受当前 Map 中存在的 ID，陈旧 DOM ID 会被取消。
+    tlc = _js_func_body(lib_js, "toggleLibCheck")
+    assert "state.itemById.has(id)" in tlc
+    assert "state.checked.add(id)" in tlc and "state.checked.delete(id)" in tlc
+    assert "findVisibleCheckbox(id)" in tlc
+    assert "cb.checked = next" in tlc
+    assert "updateLibCount()" in tlc
+
+    # “全选”遍历当前可见卡片，将 data-libid 写入唯一选择集。
+    lta = _js_func_body(lib_js, "libToggleAll")
+    assert ".page.active .video-item" in lta
+    assert "state.items" not in lta, \
+        "全选不得遍历被搜索隐藏的条目"
+    assert "cb.dataset.libid" in lta
+    assert "state.checked.add(id)" in lta and "state.checked.delete(id)" in lta
+    assert "updateLibCount()" in lta
+
+    # 封面点击先翻转 DOM，再将同一稳定 ID 交给统一切换函数。
+    thumb = _js_listener_body(lib_js, ".video-item .thumb-wrap")
+    assert "input.vi-check" in thumb
+    assert "cb.checked = !cb.checked" in thumb
+    assert "toggleLibCheck(cb.dataset.libid, cb.checked)" in thumb
+
+    # 操作条计数口径仍是当前可见且勾选的 DOM，而不是全部历史选择。
+    ulc = _js_func_body(lib_js, "updateLibCount")
+    assert "input[data-libid]:checked" in ulc
+    assert "state.checked" not in ulc
+    assert ".lib-count" in ulc and "updateActionBar()" in ulc
+def test_frontend_fast_apply_guard_lives_in_cached_load():
+    """快数据源无感替换的勾选守卫一直在 cachedLoad 里,B1 修复不得动它。
+
+    Property 7: Preservation —— 无搜索词时的勾选与批量操作。
+
+    观察未修复代码(static/js/lib.js 的 cachedLoad):
+        if (opts.fast && state.checked.size === 0) apply(r2);
+        else showFreshHint(pageName, () => { ... });
+    即快源拉到新数据时,只有勾选集为空才静默重渲染;用户已有勾选就退回
+    「查看最新」提示条,不打断选择。守卫用的是 state.checked.size(含被搜索
+    隐藏的勾选),范围比 DOM 计数更保守 —— 修复后仍应保持这个保守口径。
+
+    既有的 test_frontend_fast_apply_never_breaks_checking 对整包做子串断言,
+    看不出这个守卫落在谁身上;这里收窄到 cachedLoad 函数体,守卫被挪走或
+    被换成 DOM 计数都会被抓到。
+
+    锁住:3.5(快源后台拉到新数据且用户已有勾选 → 退回「查看最新」提示条)
+
+    Validates: Requirements 3.5
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    cl = _js_func_body(lib_js, "cachedLoad")
+    # 行为已按用户要求改成「有新数据直接换」:不再有 fast 守卫与提示条。
+    assert "showFreshHint(" not in cl, \
+        "cachedLoad 里不应再弹「查看最新」:有更新直接静默替换"
+    apply_at = cl.index("apply(freshResponse)")
+    assert "stillValid()" in cl[:apply_at], \
+        "静默替换前仍要确认这一代请求还有效(否则旧响应会覆盖新列表)"
+def test_frontend_downloads_uses_single_aggregate_stream_and_deferred_render():
+    """下载状态只有一个聚合 SSE；健康时停轮询，有选择时延后整体重绘。
+
+    稳定 ID 使任务 Map 可以持续接收事件，而 DOM 正在选择时只推迟重绘。
+    清空选择后从最新 Map 快照补绘，不再维护“每任务 SSE + 固定轮询”双轨。
+
+    Validates: Requirements 3.6
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+
+    # 可见选择守卫与延迟重绘都使用稳定 ID DOM。
+    visible = _js_func_body(dl_js, "hasVisibleChecks")
+    assert "input[data-libid]:checked" in visible
+    commit = _js_func_body(dl_js, "commitTaskCollection")
+    assert "forceRender && hasVisibleChecks()" in commit
+    assert "_dirty = true" in commit
+
+    # 全应用只有一个聚合 EventSource；兼容入口不会创建每任务连接。
+    ensure = _js_func_body(dl_js, "ensureTaskStream")
+    assert "new EventSource('/api/tasks/events')" in ensure
+    assert dl_js.count("new EventSource(") == 1
+    assert "_activeSSE" not in dl_js
+    assert "/api/progress/" not in dl_js
+    subscribe = _js_func_body(dl_js, "subscribeProgress")
+    assert "ensureTaskStream()" in subscribe and "EventSource" not in subscribe
+
+    # snapshot 建立 revision，patch 只接受严格连续版本并支持增删。
+    snapshot = _js_func_body(dl_js, "handleTaskSnapshot")
+    assert "_taskRevision = revision" in snapshot
+    assert "replaceTaskMap(payload.tasks)" in snapshot
+    patch = _js_func_body(dl_js, "handleTaskPatch")
+    assert "revision !== _taskRevision + 1" in patch
+    assert "_taskById.set(taskId, task)" in patch
+    assert "_taskById.delete(String(rawId))" in patch
+    assert "_taskRevision = revision" in patch
+
+    # 健康流期间轮询直接返回；仅断线/超时才请求全量快照。
+    poll = _js_func_body(dl_js, "pollTasks")
+    assert "if (!force && streamIsRecent()) return;" in poll
+    assert "getJSON('/api/tasks'" in poll
+
+    # 选择清零后从最新任务 Map 补上被推迟的重绘。
+    hook_at = dl_js.index("onChecksEmpty:")
+    hook = dl_js[hook_at:dl_js.index("},", hook_at)]
+    assert "_dirty" in hook and "_dirty = false" in hook
+    assert "commitTaskCollection(taskSnapshot(), { forceRender: true })" in hook
+    ulc = _js_func_body(lib_js, "updateLibCount")
+    assert "n === 0 && _itemExtras.onChecksEmpty" in ulc
+def test_frontend_default_list_inits_shown_before_window():
+    """非搜索态始终渲染 state.items 的 shown 前缀，且先初始化窗口。
+
+    Validates: Requirements 3.1, 3.2, 3.3
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    rdl = _js_func_body(lib_js, "renderDefaultList")
+    vp = _js_func_body(lib_js, "visiblePairs")
+
+    assert "index < state.shown" in vp, \
+        "非搜索态必须按原顺序限制在 state.shown 前缀"
+    shown_at = rdl.find("state.shown = curChunk()")
+    window_at = rdl.find("visiblePairs(q)")
+    assert shown_at >= 0, "renderDefaultList 应负责首屏窗口初始化"
+    assert window_at >= 0, "renderDefaultList 应通过 visiblePairs(q) 取窗"
+    assert shown_at < window_at, \
+        "state.shown 必须在 visiblePairs(q) 读取窗口之前初始化"
+def test_frontend_visible_pairs_equals_prefix_slice():
+    """visiblePairs('') 保序选取 shown 前缀，并为每项计算稳定业务 ID。
+
+    数组下标只用于窗口边界，绝不进入 pair、DOM 或选择状态。
+
+    Validates: Requirements 3.1, 3.2, 3.3
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    vp = _js_func_body(lib_js, "visiblePairs")
+
+    assert "state.items.forEach((it, index)" in vp
+    for bad in (".sort(", ".reverse(", ".filter(", ".slice("):
+        assert bad not in vp, f"visiblePairs 内不得 {bad} 重排 state.items"
+
+    assert "index < state.shown" in vp
+    assert "pairs.push({ it, id: itemBusinessId(it) })" in vp
+    assert "pairs.push({ it, index" not in vp
+    assert "pairs.length" not in vp, \
+        "不得用命中计数器构造身份"
+def test_frontend_download_key_shared_rule():
+    """「已下载」判定的键规则前后端绑定:分隔符常量相等 + 两侧取 page 的方式不写反。
+
+    Property 3: Bug Condition —— 已下载判定的粒度是 (bvid, page)。
+
+    前后端天然是两份运行时,无法共享代码;纪律的落地方式是把分隔符提到两侧各自的
+    唯一来源(后端 extras.DL_KEY_SEP / 前端 static/js/util.js 的 DL_KEY_SEP),
+    再用测试把两个常量绑定比较 —— 沿用本项目 TASK_ACTIVE ↔ taskstore.ACTIVE 与
+    quality.js ↔ up_list.QUALITY_CHOICES 的既有做法。
+
+    这条测试同时抓两类漂移,它们都不会在运行时报错、只会让角标与批量跳过各说各话:
+
+      1. **少了 page 维度**:未修复现场 static/js/pages/downloads.js:16 是
+         `let _doneBvids = new Set();`,集合只按 BV 建
+         (`tasks.filter(...).map(t => bvFromUrl(t.url))`),于是 P1 下完之后
+         同 BV 的全部分 P 都挂上「已下载」角标,newdl.batchDownload() 里
+         `lib.isUrlDownloaded(it.url)` 把 P2–P5 全过滤掉、提示「所选项均已下载过」
+         (1.7 的真实现场:resolve_playlist 对多 P 视频产出的正是 `?p=N` 形态)。
+         → 用「旧名 _doneBvids 不得再出现」+「必须出现 dlKey(...)」两侧夹住。
+
+      2. **两侧取 page 的方式写反**:任务侧只能读 `t.page`(/api/tasks 的任务对象
+         已含该字段;任务 url 常不带 `?p=`,解析它会得到 1),查询侧只能解析 URL
+         (isDownloaded 的入参只有 URL)。这个不对称是刻意的,写反了判定照样全错。
+         → 断言 `dlKey(bv, t.page || 1)`(建集合)与 `dlKey(bv, pageFromUrl(url))`
+           (查集合)逐字出现。
+
+      3. **分隔符漂移**:后端 `f"{bv}:{page}"` 配前端 `bv + '#p' + page`,集合永远
+         对不上。→ regex 提取前端字面值与后端常量比较。
+
+    键规则由任务 9.1(后端)/ 9.3、9.4(前端)引入;落地前守卫断言先挂。
+
+    Validates: Requirements 2.6, 2.7, 2.8
+    """
+    import re
+    import extras
+    html = _tpl()
+    util_js = (_js_dir() / "util.js").read_text(encoding="utf-8")
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+
+    # 1) 分隔符常量绑定:后端 extras.DL_KEY_SEP ↔ 前端 util.js 的 DL_KEY_SEP
+    assert hasattr(extras, "DL_KEY_SEP"), (
+        "后端 extras.DL_KEY_SEP 尚未引入(任务 9.1):键规则没有唯一来源可绑定")
+    m = re.search(r"DL_KEY_SEP\s*=\s*['\"]([^'\"]*)['\"]", util_js)
+    assert m, ("static/js/util.js 未找到 DL_KEY_SEP 定义(前端键规则的唯一来源);"
+               "前端若把分隔符散落在拼接处,两侧漂移不会有任何报错")
+    assert m.group(1) == extras.DL_KEY_SEP, (
+        f"键分隔符前后端不一致:后端 {extras.DL_KEY_SEP!r} / 前端 {m.group(1)!r} "
+        "—— 角标与批量跳过会各说各话")
+
+    # 2) 前端键规则与后端同层同源:util.js 导出,downloads.js 只 import 不复制
+    for name in ("dlKey", "pageFromUrl"):
+        assert re.search(rf"export\s+(?:function|const|let|var)\s+{name}\b", util_js), (
+            f"static/js/util.js 应导出 {name}(与 bvFromUrl 同层的键规则唯一来源)")
+        assert f"function {name}" not in dl_js, (
+            f"downloads.js 不得自建第二份 {name},必须从 ../util.js 引入")
+    imp = re.search(r"import\s*\{([^}]*)\}\s*from\s*'\.\./util\.js'", dl_js, re.S)
+    assert imp, "downloads.js 应从 '../util.js' 引入工具函数"
+    imported = {n.strip() for n in imp.group(1).split(",")}
+    assert {"dlKey", "pageFromUrl"} <= imported, (
+        f"downloads.js 应从 util.js 引入 dlKey / pageFromUrl,现在只有:{sorted(imported)}")
+
+    # 3) 任务侧读 t.page 建集合;查询侧解析 URL 查集合 —— 两侧取法必须不对称
+    assert "dlKey(bv, t.page || 1)" in dl_js, (
+        "已下载集合应按 (BV, 分P) 建键、任务侧读 t.page(缺失兜底 1);"
+        "任务 url 常不带 ?p=,从它解析会把所有任务都算成 P1")
+    assert "dlKey(bv, pageFromUrl(url))" in dl_js, (
+        "isDownloaded 应用 (BV, URL 的分P) 查集合;查询侧只能从 URL 解析")
+
+    # 4) 只按 BV 建集合的旧名必须绝迹(整个前端范围)
+    assert "_doneBvids" not in html, (
+        "仍有只按 BV 建的已下载集合 _doneBvids(缺陷 B3 现场):"
+        "合集下完 P1 后其余分 P 全被当已下载而跳过")
+def test_frontend_downloaded_consumers_preserved():
+    """3.13 保持基线:「已下载 → 批量提交时跳过 / 列表挂角标」这条消费链不许断。
+
+    Property 9: Preservation —— 单 P 与同分 P 的已下载判定。
+
+    与上一条测试的分工:上一条(任务 7)锁的是**判定本身**要加 page 维度,它在
+    未修复代码上是红的;这一条锁的是判定的**消费方**,在未修复代码上就是绿的,
+    记录 B3 修复不许动的部分。
+
+    任务 9.4 会重写 downloads.js 的集合构建与 isDownloaded 实现(`_doneBvids`
+    → `_doneKeys`、新增 doneKeySet)。重写时最容易顺手动掉的不是判定,而是这条
+    穿过三个模块的消费链:
+
+        downloads.js  isDownloaded ──setItemExtras──> lib.js _itemExtras
+                                                        ├─ isUrlDownloaded(url)  → newdl.batchDownload 过滤
+                                                        └─ 列表角标「已下载」
+        downloads.js  isDownloaded ─────────────────────> libDownload 过滤
+
+    任一环掉了都不会报错:注入名写错 → `_itemExtras.isDownloaded` 是 undefined,
+    只在渲染时才炸;过滤行被删 → 已下载的条目重复入队、重复下载同一个文件
+    (3.13 的「并在批量提交时跳过」当场失效)。所以逐环用子串断言钉住。
+
+    断言刻意不碰 `_doneBvids` / `dlKey` 这些会被 9.4 改名的标识符 —— 那是
+    test_frontend_download_key_shared_rule 的活儿,基线只锁不该变的部分。
+
+    Validates: Requirements 3.13
+    """
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    newdl_js = (_js_dir() / "newdl.js").read_text(encoding="utf-8")
+
+    # 1) 注入点:downloads.js 把 isDownloaded 交给 lib 的 _itemExtras
+    assert "isDownloaded," in dl_js, \
+        "downloads.js 应把 isDownloaded 注入 setItemExtras(列表角标与 newdl 过滤都取这一份)"
+    assert "export function isUrlDownloaded(url)" in lib_js, \
+        "lib.js 应导出 isUrlDownloaded 作为跨页判定入口"
+    assert "_itemExtras.isDownloaded(url)" in lib_js, \
+        "isUrlDownloaded 应转发到注入的 isDownloaded,不得自建第二份判定"
+
+    # 2) 列表角标:非下载页才挂「已下载」
+    #   2026-11-10 起这里改用 downloadState(it.url):同一份注入来源、同一套
+    #   (bv, 分P) 键规则,只是多返回一个「下载中」态供卡片显示。
+    assert "_itemExtras.downloadState(it.url)" in lib_js, \
+        "renderLibList 的下载状态角标应走同一份注入判定(downloadState)"
+    assert "state.mode !== 'downloads'" in lib_js, \
+        "角标只在内容页挂;下载记录页本身不需要(那里渲染的是任务卡)"
+
+    # 3) 批量提交过滤:两个入口都要「统计跳过数 + 过滤 + 全跳过时提示」
+    for name, src, pred in (("newdl.js", newdl_js, "isUrlDownloaded"),
+                            ("pages/downloads.js", dl_js, "isDownloaded")):
+        assert f"items.filter(it => {pred}(it.url)).length" in src, \
+            f"{name} 应统计被跳过的已下载条目数(用户要看到「跳过 N 个已下载」)"
+        assert f"items.filter(it => !{pred}(it.url))" in src, \
+            f"{name} 的批量提交必须过滤掉已下载条目(3.13),否则重复下载同一文件"
+        assert "toast('所选项均已下载过')" in src, \
+            f"{name} 应在全部条目都已下载时明确提示,而不是静默提交空列表"
+        assert "跳过 ${skipped} 个已下载" in src, \
+            f"{name} 应在成功提示里回报跳过数量"
+def test_frontend_lib_download_carries_page():
+    """任务条目保留持久化 page，公共批量提交继续携带真实分 P。
+
+    下载任务不能从原始 URL 猜 page（URL 可能不含 ``?p=``）；其他内容页没有
+    持久化 page 时才使用 ``pageFromUrl``。任务映射与提交两层必须同时保留。
+
+    Validates: Requirements 2.6, 2.7, 3.13
+    """
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+
+    task_item = _js_func_body(dl_js, "taskToItem")
+    assert "page: task.page || 1," in task_item, \
+        "任务投影必须保留 /api/tasks 返回的权威 page"
+    assert "pageFromUrl(task.url)" not in task_item, \
+        "任务 URL 可能不带分 P 参数，不能据此覆盖持久化 page"
+
+    lib_body = _js_func_body(dl_js, "libDownload")
+    assert "page: 1" not in lib_body
+    assert "page: it.page || pageFromUrl(it.url)," in lib_body, \
+        "任务记录应走 it.page，其他内容条目才回退到 URL 分 P"
+
+    assert "function pageFromUrl" not in dl_js, \
+        "downloads.js 不得复制 pageFromUrl，必须从 ../util.js 引入"
+def test_frontend_batch_download_uses_page_from_url():
+    """newdl.batchDownload 的分 P 解析必须走 pageFromUrl,不许第三份手写实现(缺陷 C3)。
+
+    Property 3 的延伸 —— 键规则的唯一来源被绕过,行为与唯一来源不一致。
+
+    缺陷表现:未修复现场 newdl.js 有第三份手写解析
+    `it.url.includes('?p=') ? parseInt(it.url.split('?p=')[1]) : 1`,
+    与 util.pageFromUrl(正则 `[?&]p=(\\d+)`)在两类输入上结论不同,且都不报错:
+
+      - `&p=N` 形态(如 `?spm_id_from=333.999&p=2`):`includes('?p=')` 判假
+        → 提交 page: 1(pageFromUrl 得 2)→ 下错集数。这不是理论形态:
+        /api/batch/parse 的多链接模式与 resolve_playlist 的单视频分支都把
+        **用户粘贴的原始 URL 原样透传**成条目 url,而从 B 站地址栏/分享按钮
+        复制出来的链接普遍带 spm_id_from / vd_source 等参数在 p 之前。
+      - `?p=abc`:`parseInt('abc')` → NaN → 提交 `page: NaN`
+        (JSON 序列化成 null)(pageFromUrl 归一为 1)。
+
+    修法是删掉这份副本、改调 pageFromUrl,并在顶部 import 里追加它 ——
+    同一条规则不留第三份,将来改正则只需动 util.js 一处。
+
+    Validates: Requirements 2.6, 2.7
+    """
+    import re
+    newdl_js = (_js_dir() / "newdl.js").read_text(encoding="utf-8")
+
+    # 1) 手写解析必须绝迹(整个文件范围)
+    for frag in ("includes('?p=')", "split('?p=')"):
+        assert frag not in newdl_js, (
+            f"newdl.js 仍含手写分 P 解析 {frag!r}(缺陷 C3 现场):"
+            "它与 util.pageFromUrl 在 `&p=N` / `?p=abc` 上结论不同,且不会报错")
+
+    # 2) batchDownload 的提交体改走唯一来源
+    body = _js_func_body(newdl_js, "batchDownload")
+    assert "page: pageFromUrl(it.url)," in body, (
+        "batchDownload 的 page 应取 pageFromUrl(it.url):"
+        "条目只有 URL(拿不到任务对象),查询侧只能解析 ?p=,这是 B3 定下的原则")
+
+    # 3) 顶部 import 里要有 pageFromUrl,否则运行时 ReferenceError
+    imp = re.search(r"import\s*\{([^}]*)\}\s*from\s*'\./util\.js'", newdl_js, re.S)
+    assert imp, "newdl.js 应从 './util.js' 引入工具函数"
+    imported = {n.strip() for n in imp.group(1).split(",")}
+    assert "pageFromUrl" in imported, (
+        f"newdl.js 应从 util.js 引入 pageFromUrl,现在只有:{sorted(imported)}")
+def test_frontend_page_parsing_only_in_util():
+    """全 static/js/ 范围:`?p=` 的手写解析只许存在于 util.js 的 pageFromUrl 内部。
+
+    Property 3 的延伸 —— 守住键规则的唯一来源,防止长出第四份。
+
+    上两条各锁一处已知缺陷(C2 的 downloads.js、C3 的 newdl.js);这一条是方向性
+    守卫:B3 把分 P 键规则收敛到 util.js 之后,任何文件再出现 `'?p='` 字面量,
+    都意味着有人绕过唯一来源手写了新的解析。这类副本不会报错,只会在某个查询参数
+    顺序上静默给出与唯一来源不同的分 P —— 正是 C3 的成因,所以按文件粒度直接禁掉。
+
+    只禁被引号包起来的 `?p=` 字面量(手写解析的必要材料),不碰 util.js:唯一来源
+    自己要写正则,且它用的是 `[?&]p=` 而非该字面量。
+
+    按整行扫、不排除注释是刻意的:排除注释就得先判断「这一行是不是注释」,而
+    `x = f(); // ...` 这类行注释能让真正的解析躲在同一行里混过去。代价是注释想提
+    旧写法也会被拦(C3 修复时就撞到了),那就改成描述性措辞 —— 让守卫保持严格。
+
+    Validates: Requirements 2.6, 2.7
+    """
+    offenders = {}
+    for f in sorted(_js_dir().rglob("*.js")):
+        if f.name == "util.js":
+            continue  # 唯一来源自己实现规则
+        src = f.read_text(encoding="utf-8")
+        hits = [ln.strip() for ln in src.splitlines() if "'?p='" in ln or '"?p="' in ln]
+        if hits:
+            offenders[f.name] = hits
+    assert not offenders, (
+        f"以下文件出现了 '?p=' 字面量,是绕过 util.pageFromUrl 的手写分 P 解析:{offenders}"
+        " —— 键规则必须只有一份(B3),副本会在某个查询参数顺序上静默给出不同的分 P")
+def test_frontend_up_check_has_no_fixed_window():
+    """upCheckNow 必须读响应的 started,而不是靠固定 30 秒假禁用窗口猜。
+
+    Property 4: Bug Condition —— 后来者跳过而非排队(前端侧)。
+
+    未修复现场(static/js/pages/feed.js):路由无论有没有真的启动新一轮都返回
+    同一个 {"ok": True},前端无从区分,于是写了
+
+        // 串行检查耗时取决于 UP 数,先给个固定反馈窗口,期间队列轮询会带回新任务
+        setTimeout(() => { btn.disabled = false; btn.innerHTML = old; }, 30000);
+
+    这个窗口既不准也不对:真实一轮耗时取决于 UP 数量(UP 之间 sleep 5 秒,
+    30 个 UP 就是两分半往上),30 秒到点解禁后再点仍然会叠加一轮 —— 它只是让按钮
+    看起来被禁用了,一个请求都拦不住。假窗口是缺陷 B4 的**症状**:后端不肯说实话,
+    前端只能猜。
+
+    修复后后端如实回报 started(2.10),前端据此提示,「绝不并发、绝不排队」
+    这个不变量由后端保证;按钮只在请求在途期间禁用。
+
+    Validates: Requirements 2.10
+    """
+    feed_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(feed_js, "upCheckNow")
+
+    assert "r.started" in body, (
+        "upCheckNow 应读响应的 started 字段来决定提示(2.10),而不是无视响应内容")
+    assert "已有检查在进行中" in body, (
+        "started 为 false 时要如实告知用户本次未启动新一轮")
+    assert "30000" not in body, (
+        "固定 30 秒假禁用窗口必须删除(缺陷 B4 的症状):真实一轮耗时取决于 UP 数量,"
+        "窗口到点后再点仍会叠加一轮,它拦不住任何请求")
+def test_up_card_toggles_have_no_confirmation_dialog():
+    """关注/自动下载两个开关都不弹二次确认:点击即切换、可立即反悔。
+
+    回归:曾按写操作惯例给取关/移出清单加确认弹窗;用户反馈不必要——
+    开关交互里反悔成本为零,确认只会打断操作节奏。
+    """
+    feed_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(feed_js, "upToggleFollow")
+    assert "confirmAction" not in body, "取关不应弹二次确认"
+    assert "relation/modify" in body, "回关/取关仍要走 relation/modify"
+    pick_body = _js_func_body(feed_js, "upAutoPick")
+    assert "confirmAction" not in pick_body, "自动下载分段点击不应弹二次确认"
+    assert "up-list/remove" in pick_body and "up-list/add" in pick_body
+def test_up_card_auto_is_flat_segment_row():
+    """自动下载档位平铺成分段胶囊(2026-11-17 用户定稿),点哪个切哪个。
+
+    「不下载 + 最高/4K/2K/1080」统一平铺一排——纯分辨率档:同分辨率默认
+    最高帧率(144→60→30),没有所选分辨率时自动降档到所选以下最高(由后端
+    quality.resolve_quality_label 在挑流时落实);60 帧独立档已移除,仅音频
+    保留为正式档位,「最高画质」更名「最高」。切换即时生效但列表位置不动、卡片不立刻消失,
+    重排与移卡只发生在页面加载/刷新时。关注胶囊在 UP 名后靠右(与视频卡
+    .vi-meta 的 space-between 一致);封面右上角不再有关注角标。
+    """
+    feed_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    card = _js_func_body(feed_js, "upCardHtml")
+    assert "upAutoControlHtml" in card and "uc-actions" in card, \
+        "自动下载控件应收进 uc-actions"
+    assert 'class="uc-actions">${upAutoControlHtml(u)}</div>' in card, \
+        "控件条里只应剩自动下载控件(关注胶囊已挪到名字后)"
+    assert "${nameHtml}${followChip}</div>" in card, \
+        "关注胶囊要挂在 UP 名后面(与视频卡同一枚样式)"
+    assert "uc-follow" in card and "upToggleFollow" in card, \
+        "关注胶囊用 uc-follow 类、点击走 upToggleFollow(不被 follow.js 扫到)"
+    assert "badge" not in card, "封面右上角的关注角标应删除(名字后的胶囊已表达)"
+    assert "dl-badge" not in card, "绿色自动下载标签应移除"
+    assert "加入清单" not in card and ">移除<" not in card, \
+        "旧的加入清单/移除按钮应移除"
+    ctrl = _js_func_body(feed_js, "upAutoControlHtml")
+    assert "UP_QUALITY_SEGMENTS" in ctrl and "_normQuality" in ctrl, \
+        "分段档位来自 quality.js 共享清单(UP/合集/收藏同源),存量旧档读时归一"
+    # 注意:_js_func_body 会把函数前的模块级常量与注释一并带进 ctrl,
+    # 旧档位字面量(归一映射)与注释里的措辞不该在这里做字面量禁令,
+    # 「不下载/最高/4K/2K/1080」的档位约束全部落在上面 seg_decl 断言。
+    assert "uc-auto-pill" in ctrl and "upAutoPick" in ctrl, \
+        "分段是可点的胶囊按钮,统一走 upAutoPick"
+    assert "tgl" not in ctrl and "<select" not in ctrl, \
+        "平铺分段不再用开关/下拉"
+    assert "停止下载" not in feed_js, "文案统一,不出现「停止下载」"
+    # 分段清单:UP/合集/收藏三处共用,单一来源在 quality.js;「不下载」第一项
+    import re
+    import up_list as up_list_module
+    qjs = (_js_dir() / "quality.js").read_text(encoding="utf-8")
+    assert "AUTO_QUALITY_SEGMENTS = [" in qjs, "quality.js 应有 UP/合集/收藏共用的分段清单"
+    assert "AUTO_QUALITY_SEGMENTS as UP_QUALITY_SEGMENTS" in feed_js \
+        and "normAutoQuality as _normQuality" in feed_js, \
+        "订阅页分段清单与归一函数应从 quality.js 别名导入"
+    assert '"1080P60": "1080"' in qjs and '"720P60": "1080"' in qjs, \
+        "旧精确标签在前端同样归一(720 档退役,统一落到新的最低档 1080)"
+    seg_at = qjs.index("AUTO_QUALITY_SEGMENTS = [")
+    seg_decl = qjs[seg_at:qjs.index("];", seg_at)]
+    assert '["__off", "不自动下载"]' in seg_decl and '["", "最高"]' in seg_decl \
+        and '["音频", "仅音频"]' in seg_decl, \
+        "首项「不自动下载」(2026-11-17 改名),仅音频保留为正式档位,「最高画质」已更名「最高」"
+    assert "720P60" not in seg_decl and "1080P60" not in seg_decl, \
+        "60 帧独立档不在订阅分段里(音频是正式档位,标签「仅音频」)"
+    seg_values = re.findall(r'\["([^"]*)",', seg_decl)
+    assert set(seg_values[1:]) == set(up_list_module.QUALITY_CHOICES), \
+        "分段档位与后端 up_list.QUALITY_CHOICES 一致(最高/4K/2K/1080/音频)"
+    pick_body = _js_func_body(feed_js, "upAutoPick")
+    assert "/api/up-list/remove" in pick_body and "/api/up-list/add" in pick_body \
+        and "/api/up-list/set-quality" in pick_body, \
+        "分段分别走移除/加入/换档接口"
+    # 位置不跳、卡片不立刻消失(2026-11-17 用户要求):切换即时生效但不重排
+    assert "sortUps" not in pick_body, "切换档位后列表位置不动,重排只在页面加载/刷新时发生"
+    assert "_mergedUps = _mergedUps.filter" not in pick_body, \
+        "停用自动下载不立刻移卡,刷新后才消失"
+    assert "auto: false" in pick_body, "关档仍要即时更新本地状态(分段高亮跟着变)"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".uc-auto-row" in css and ".uc-auto-pill" in css, "分段胶囊要有样式"
+    assert ".uc-auto-pill.on{color:#fff;background:var(--accent-bright)" in css, \
+        "当前档在封面暗底上要实底粉白字(同 .uc-badge.on 的理由)"
+    assert ".up-list .uc-auto-pill" in css, "行式白底要有自己的分段配色"
+    assert "tgl" not in ctrl, "分段控件不引入开关"
+    assert ".up-card .uc-tgl" not in css, "开关时代的专属规则应删除"
+    assert ".up-card .uc-actions > button" not in css, \
+        "控件条里是分段行不是按钮,旧的 64px 等宽规则应删除"
+    # 行式:分段单行横滚,卡片高度不因平铺暴涨
+    assert ".up-list .uc-auto-row{flex-wrap:nowrap" in css, "行式分段要单行横滚"
+def test_action_bar_bottom_pill():
+    """批量操作条为底部居中胶囊(终选 B 站 Next 设计)。
+
+    出现时 .content 预留底部空间,不遮末排卡片;隐藏态用 transform 收起,
+    不占布局。此前的「顶部条」回归点由终选设计替代,如需回改请连同本测试。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    # 静态规则必须落在顶层(桌面与窄屏同用底部胶囊)。
+    # 用括号配对判断,不能靠「第一个 @media 的位置」——顶栏新增窄屏媒体查询
+    # 后那种启发式会把顶层规则误判成在断点内。
+    assert css.index(".action-bar{") != -1, "操作条规则要存在"
+    assert not _in_media_block(css, ".action-bar{"), \
+        "操作条规则不应塞进响应式断点内"
+    assert ".action-bar{position:fixed;left:50%;bottom:22px;" in css, \
+        "操作条应固定在底部居中(胶囊)"
+    assert ".action-bar.show{transform:translate(-50%,0);opacity:1;" in css, \
+        "勾选后应以 .show 浮现"
+    assert "body.action-bar-open .content{padding-bottom:150px}" in css, \
+        "出现操作条时内容区应预留底部空间,不遮末排卡片"
+def test_frontend_collection_toggle_wired():
+    """追更合集/我的收藏卡片上有自动下载分段控件,并接到合集订阅接口。"""
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    app_js = (_js_dir() / "app.js").read_text(encoding="utf-8")
+    assert "collectionAutoControl" in seasons_js
+    assert "collectionAutoPick" in seasons_js
+    assert "/api/collection/add" in seasons_js
+    assert "/api/collection/remove" in seasons_js
+    assert "/api/collection/set-quality" in seasons_js
+    assert "collectionAutoControl" in fav_js, "收藏夹也应复用同一控件"
+    assert "collectionAutoPick" not in fav_js, "点击处理器定义在 seasons.js,收藏页不重复实现"
+    assert "stopPropagation" in seasons_js, "分段点击不得触发进入合集"
+    assert "collectionAutoPick: seasons.collectionAutoPick" in app_js, \
+        "内联 onclick 依赖 window 桥"
+    assert "collectionAutoChanged" not in seasons_js \
+        and "collectionAutoChanged" not in app_js, "旧下拉的 change 处理器应随下拉一起删除"
+def test_collection_auto_control_is_flat_segment_row():
+    """追更合集/我的收藏的下载配置与关注 UP 卡同一套平铺分段(2026-11-17 用户要求)。
+
+    下拉退役:档位字典与 UP 分段同源(quality.js AUTO_QUALITY_SEGMENTS,
+    值集合 = up_list.QUALITY_CHOICES),旧精确标签读/写归一;点击统一走
+    collectionAutoPick(订阅/换档/停止三接口),未订阅时只有「不自动下载」
+    胶囊处于选中态,点任一画质胶囊即订阅——不再有「选了不触发 change
+    就永远订阅不上」的下拉回归面。切换即时生效但列表位置不动(重算只挂加载)。
+    """
+    import re
+    import up_list as up_list_module
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    qjs = (_js_dir() / "quality.js").read_text(encoding="utf-8")
+    assert "AUTO_QUALITY_SEGMENTS = [" in qjs, "quality.js 应有 UP/合集/收藏共用的分段清单"
+    ctrl = _js_func_body(seasons_js, "collectionAutoControl")
+    assert "uc-auto-row" in ctrl and "uc-auto-pill" in ctrl, "分段与 UP 卡同一套胶囊"
+    assert "collectionAutoPick" in ctrl, "胶囊点击统一走 collectionAutoPick"
+    assert "AUTO_QUALITY_SEGMENTS" in ctrl and "normAutoQuality" in ctrl, \
+        "档位来自共享清单,存量旧档显示时归一"
+    assert "<select" not in ctrl and "<option" not in ctrl and "onchange" not in ctrl, \
+        "下拉与 change 事件彻底退役"
+    assert "aria-pressed" in ctrl, "胶囊用 aria-pressed 表达选中态"
+    assert "value === '__off'" in ctrl, "「不自动下载」胶囊的选中态单独判定(未订阅只有它亮)"
+    assert "data-title" in ctrl, "订阅落库的真实标题仍由卡片带上"
+    assert "event.stopPropagation()" in ctrl, "分段点击不得冒泡到卡片触发进入详情"
+    # 分段清单与后端绑定(与 UP 分段同一来源,顺序:不自动下载 → 最高 → 4K…)
+    seg_at = qjs.index("AUTO_QUALITY_SEGMENTS = [")
+    seg_decl = qjs[seg_at:qjs.index("];", seg_at)]
+    assert seg_decl.index("__off") < seg_decl.index("最高") < seg_decl.index("4K"), \
+        "首项「不自动下载」,其次「最高」,再往下才是具体分辨率"
+    seg_values = re.findall(r'\["([^"]*)",', seg_decl)
+    assert seg_values[0] == "__off"
+    assert set(seg_values[1:]) == set(up_list_module.QUALITY_CHOICES), \
+        "分段档位与后端 up_list.QUALITY_CHOICES 一致(最高/4K/2K/1080/音频)"
+    assert "720P60" not in seg_decl and "1080P60" not in seg_decl, \
+        "60 帧独立档不在分段里(音频是正式档位,标签「仅音频」)"
+    # pick 语义:三接口齐全;切换即时生效但列表位置不动(重算只挂在加载路径)
+    pick = _js_func_body(seasons_js, "collectionAutoPick")
+    assert "/api/collection/add" in pick and "/api/collection/remove" in pick \
+        and "/api/collection/set-quality" in pick, "分段分别走订阅/停止/换档接口"
+    assert "_orderDirty = true" not in pick, \
+        "切换档位后列表位置不动,重排只在数据加载时发生"
+    assert seasons_js.count("_orderDirty = true") >= 2, \
+        "合集页重算点应挂在加载路径(loadSeasons 与订阅状态到达)"
+    assert fav_js.count("_orderDirty = true") >= 2, \
+        "收藏页重算点应挂在加载路径(favLoadFolders 与订阅状态到达)"
+    # 两页都不再渲染旧下拉
+    assert "<select" not in seasons_js and "<select" not in fav_js, "旧下拉应删干净"
+    assert "_qualityOptionsHtml" not in seasons_js and "_qualityOptionsHtml" not in fav_js, \
+        "下拉选项生成器应删除"
+def test_auto_pill_template_html_survives_parsing():
+    """分段胶囊模板产出的 HTML 必须经得起真实解析(2026-11-17 生产 bug 回归锁)。
+
+    collectionAutoControl 的按钮模板曾少写 class 属性的收尾引号:字符串层面
+    data-value、onclick 全都在(子串断言全绿),但浏览器解析时 data-value 被
+    吞进 class,dataset.value 永远是空串——点「不自动下载」被当成「点当前档」
+    静默 return,连请求都不发。子串断言查不出「源码对、产物坏」,必须把模板
+    按真实插值拼成 HTML 走一遍解析器。UP 渲染器一并锁定防漂移。
+    """
+    import re
+    from html.parser import HTMLParser
+
+    class _PillParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.attrs = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "button" and self.attrs is None:
+                self.attrs = dict(attrs)
+
+    def _pill_attrs(src: str, func: str, extra_repl: dict) -> dict:
+        body = _js_func_body(src, func)
+        segs = re.findall(r"`([^`]*)`", body)
+        start = next(i for i, s in enumerate(segs)
+                     if s.startswith('<button type="button" class="uc-auto-pill'))
+        parts = []
+        for seg in segs[start:start + 3]:
+            for expr, value in {
+                "${on ? ' on' : ''}": " on",
+                "${value === '__off' ? ' off' : ''}": " off",
+                "${on ? 'true' : 'false'}": "false",
+                "${escapeAttr(value)}": "__off",
+                "${escapeAttr(tip)}": "tip",
+                "${escapeAttr(title)}": "tip",
+                "${escapeHtml(text)}": "X",
+                **extra_repl,
+            }.items():
+                seg = seg.replace(expr, value)
+            parts.append(seg)
+        html = "".join(parts)
+        assert "${" not in html, f"{func} 模板插值后仍残留表达式"
+        assert html.endswith("</button>"), f"{func} 抽出的模板段不完整"
+        parser = _PillParser()
+        parser.feed(html)
+        assert parser.attrs is not None, f"{func} 应解析出 button 开标签"
+        return parser.attrs
+
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    attrs = _pill_attrs(seasons_js, "collectionAutoControl", {})
+    assert attrs.get("data-value") == "__off", \
+        "data-value 必须作为独立属性存活——class 属性缺收尾引号会把它吞进 class"
+    assert attrs.get("class") == "uc-auto-pill on off", \
+        "class 只含样式类,不得混入被吞的属性残片"
+    assert attrs.get("onclick") == "collectionAutoPick(this)", "点击处理器必须存活"
+
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    up_attrs = _pill_attrs(subs_js, "upAutoControlHtml", {"${escapeAttr(mid)}": "123"})
+    assert up_attrs.get("data-value") == "__off", "UP 分段的 data-value 同样必须存活"
+    assert up_attrs.get("data-mid") == "123", "UP 分段的 data-mid 必须存活"
+    assert up_attrs.get("onclick") == "upAutoPick(this)", "UP 分段点击处理器必须存活"
+def test_frontend_module_urls_are_not_duplicated():
+    """同一个模块文件不得以两个不同 URL 被导入。
+
+    回归:app.js 用 `./pages/seasons.js?v=...`、fav.js 用 `./seasons.js`
+    导入同一个文件。带查询串与不带查询串在浏览器里是两个不同资源,于是
+    seasons.js 被实例化两次:`_collSubs` 状态分裂、`registerPage('seasons')`
+    被重复注册,合集页的开关和列表会读到另一份内存状态。
+    """
+    import re
+    import posixpath
+    js_dir = _js_dir()
+    refs: dict[str, set] = {}
+    for f in js_dir.rglob("*.js"):
+        src = f.read_text(encoding="utf-8")
+        rel = f.relative_to(js_dir).as_posix()
+        for spec in re.findall(r"from\s+['\"]([^'\"]+)['\"]", src):
+            if not spec.startswith("."):
+                continue
+            path, _, query = spec.partition("?")
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(rel), path))
+            refs.setdefault(target, set()).add(query)
+    duplicated = {k: sorted(v) for k, v in refs.items() if len(v) > 1}
+    assert not duplicated, f"同一模块存在多个导入 URL: {duplicated}"
+def test_subs_merge_ups_orders_auto_first_then_time():
+    """关注 UP 列表排序:自动下载优先,组内按关注时间倒序。
+
+    用户明确要求恢复这个顺序:先按「是否自动下载」分组,同一组内再按
+    关注时间排。卡片上的关注时间因此与列表顺序一致。
+    同时列表要携带关注时间/最近投稿/签名三项卡片信息。
+    """
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(subs_js, "mergeUps")
+    sort_body = _js_func_body(subs_js, "sortUps")
+    assert ".auto" in sort_body, "排序第一关键字必须是「是否自动下载」"
+    assert "followedAt" in sort_body, "组内第二关键字必须是关注时间"
+    assert "sortUps(merged)" in body, "mergeUps 必须走统一排序"
+    # 2026-11-17 用户要求:切换档位后位置不动,重排只发生在页面加载/刷新时
+    pick_body = _js_func_body(subs_js, "upAutoPick")
+    assert "sortUps" not in pick_body, \
+        "切换档位后列表位置不跳,卡在原地"
+    for key in ("followedAt", "lastPubAt", "sign"):
+        assert key in body, f"mergeUps 应携带 {key}"
+
+    card = _js_func_body(subs_js, "upCardHtml")
+    for text in ("关注于", "加入于", "最近投稿", "尚未检查投稿", "暂无个性签名"):
+        assert text in card, f"卡片缺少「{text}」"
+    assert "uc-sign" in card and "uc-meta" in card, "卡片应有签名行与时间行"
+def test_fav_folders_order_auto_first_then_subscription_time():
+    """收藏夹与另外两页同一套排序:已订阅在前,组内按订阅时间倒序。
+
+    收藏夹接口(created/list-all)不返回任何时间字段,唯一可用的时间键是
+    本地订阅记录里的 added_at;未订阅的一组没有时间键,保持 B 站原顺序。
+    """
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    body = _js_func_body(fav_js, "favFolderList")
+    assert "collectionSub(" in body, "排序第一关键字必须是「是否已订阅」"
+    assert "added_at" in body, "组内第二关键字必须是订阅时间"
+    render = _js_func_body(fav_js, "renderFolders")
+    assert "favFolderList()" in render, "渲染必须使用排序后的列表"
+    assert "_favFolders.length" not in render, \
+        "统计口径应取排序后的全集,不能再用未排序的 _favFolders"
+    # 订阅记录通过访问函数读取,收藏页不直接碰 seasons.js 的模块内 Map
+    assert "export function collectionSub(" in seasons_js
+    assert "collectionSub" in fav_js
+    assert "_collSubs" not in fav_js, "收藏页不应直接访问 seasons.js 的内部 Map"
+    # 2026-11-17 分段控件:切换订阅档位即时生效但位置不动——重算只挂在加载路径
+    pick = _js_func_body(seasons_js, "collectionAutoPick")
+    assert "_orderDirty = true" not in pick, "切换档位后收藏夹列表位置不跳"
+    assert fav_js.count("_orderDirty = true") >= 2, \
+        "收藏页重算点应挂在加载路径(favLoadFolders 与订阅状态到达)"
+def test_seasons_overview_orders_auto_first_then_time():
+    """追更合集与关注 UP 同一套排序:已订阅在前,组内按合集更新时间倒序。"""
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    body = _js_func_body(seasons_js, "overviewList")
+    assert "_collSubs.has" in body, "已开自动下载的合集必须排在前面"
+    assert "mtime" in body, "组内必须按合集更新时间倒序"
+    render = _js_func_body(seasons_js, "renderOverview")
+    assert "overviewList()" in render, "渲染必须使用排序后的列表"
+    assert "_seasons.length" not in render, \
+        "统计口径应取排序后的全集,不能再用未排序的 _seasons"
+    # 2026-11-17 分段控件:切换订阅档位即时生效但位置不动——重算只挂在加载路径
+    pick = _js_func_body(seasons_js, "collectionAutoPick")
+    assert "_orderDirty = true" not in pick, "切换档位后合集列表位置不跳"
+    assert seasons_js.count("_orderDirty = true") >= 2, \
+        "合集页重算点应挂在加载路径(loadSeasons 与订阅状态到达)"
+
+    import inspect
+    import bilibili_api as bapi
+    src = inspect.getsource(bapi.fetch_collected_seasons)
+    assert '"mtime"' in src, "合集列表解析必须保留 mtime,否则组内无法按时间排序"
+def test_up_card_poster_cover():
+    """UP 卡为海报式:16:9 封面,关注/清晰度控件条压在封面底部。
+
+    DOM 里 uc-actions 嵌在 uc-thumb 内;控件条必须绝对定位压底,否则会从
+    52px 封面里溢出、竖着堆在头像下方(2026-11-10 真实页回归)。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert "--card-min:" in css and "--card-gap:" in css, \
+        "卡片列宽下限/间距必须由 :root 令牌单点控制"
+    grid_spec = "minmax(var(--card-min),1fr)"
+    for sel in (".lib-grid{", ".up-grid{"):
+        rules = [ln for ln in css.splitlines() if ln.replace(" ", "").startswith(sel)]
+        assert rules and grid_spec in rules[0], \
+            "所有内容网格必须共用同一弹性轨道:同一窗口跨页等宽,任何宽度不留空带"
+    assert "minmax(min(var(--card-min),100%)" not in css, \
+        "下限含百分比会让 auto-fill 退回 min-content 数列,列数塌缩成巨卡(2026-11-10 回归)"
+    assert "--card-max" not in css, \
+        "固定上限会被 auto-fill 按上限计列数,宽窗口留下接近一张卡宽的空带(2026-11-10 首页回归)"
+    assert 'page[data-page="fav"] .lib-grid' not in css, \
+        "收藏/合集总览已并入统一网格规格,不再需要独立覆盖"
+    assert css.count("max-height:220px") >= 3, \
+        "视频/UP/收藏封面限高必须统一为 220px"
+    block = css[css.index(".up-card{"):css.index(".uc-text{")]
+    assert "aspect-ratio:16/9" in block and "max-height:220px" in block, \
+        "封面区应为 16:9 且限高,单卡全宽时不至于巨高"
+    assert "position:absolute" in block, "控件条应绝对定位压在封面底部"
+    assert ".up-card .uc-actions > button" not in css, \
+        "控件条里不再有按钮(关注胶囊在名字后,开关是 label),旧的 64px 等宽规则应删除"
+    assert ".up-list .up-card{flex-direction:row" in css, "列表模式应为行式"
+def test_badge_icon_svg_has_explicit_size():
+    """封面角标里的勾选图标必须有显式尺寸。
+
+    回归（2026-11-10 关注动态页实拍）：icons.js 的 icon() 只输出带 viewBox 的
+    <svg>，不带 width/height 属性；当年 .dl-badge（标题后行内标签）是全项目唯一
+    漏写尺寸规则的图标容器，勾选图标退回"替换元素默认尺寸"（约 150px 方块），
+    把角标撑成占满标题行的大矩形。2026-11-17 行内标签随「标题后不放胶囊」删除，
+    图标角标统一走 .uc-badge——尺寸守卫随之锁到 .uc-badge svg 上。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    # 基础层兜底：任何新容器忘写尺寸都不会退回 150px 方块
+    base_rule = [ln for ln in css.splitlines() if ln.replace(" ", "").startswith("svg{")]
+    assert base_rule and "width:1em" in base_rule[0] and "height:1em" in base_rule[0], \
+        "基础层要给 svg 一个 1em 兜底尺寸：icon() 的 svg 没有 width/height 属性"
+    # 出事的那一处：显式尺寸
+    badge_svg = css[css.index(".uc-badge svg{"):]
+    badge_svg = badge_svg[:badge_svg.index("}")]
+    assert "width:11px" in badge_svg and "height:11px" in badge_svg, \
+        ".uc-badge svg 必须显式给尺寸，否则勾选图标会撑成一个大矩形盖住标题"
+    assert ".dl-badge" not in css, "行内已下载标签已删除，样式不应残留"
+    # 根因是图标缺尺寸，不要再用改标题行布局的方式绕过（已用 A/B 复现页证伪）
+    assert ":has(.dl-badge)" not in css and ":has(.rcmd-badge)" not in css, \
+        "角标问题根因在图标尺寸，不应再改 .vi-title 的布局去绕过"
+def test_downloaded_badge_sits_on_cover_corner():
+    """「已下载」标记挂在封面右上角，与合集卡的「追更中」是同一枚角标。
+
+    回归（2026-11-10 实拍）：它原先跟在标题行里（标题 + 「✓已下载」挤同一行，
+    长标题和角标互相压），用户圈图要求「和追更中放一样的位置」，网格卡先移进
+    封面容器。2026-11-17 用户定稿「标题后面的胶囊全去掉」：行式列表的行内标签
+    也删除，两种视图都挂封面右上角（.uc-badge .ok = 实底绿白字）。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert 'class="uc-badge ok"' in lib_js, \
+        "「已下载」应复用封面角标 .uc-badge（与「追更中」同一枚）"
+    assert 'class="dl-badge' not in lib_js, "行内「已下载」标签已随标题胶囊清零删除"
+    lv_at = lib_js.index('<div class="video-item lv${checkedCls}">')
+    grid_at = lib_js.index('<div class="video-item${checkedCls}">')
+    assert lv_at < grid_at, "两个分支的顺序变了，下面切片的前提不成立"
+    lv_card = lib_js[lv_at:grid_at]
+    grid_card = lib_js[grid_at:lib_js.index("updateLibCount();", grid_at)]
+    lv_title_at = lv_card.index('<div class="vi-title"')
+    assert "coverBadgeHtml" in lv_card[:lv_title_at], "行式列表的角标也要落在封面容器内"
+    assert "coverBadgeHtml" not in lv_card[lv_title_at:], "标题行里不应再挂「已下载」"
+    grid_title_at = grid_card.index('<div class="vi-title"')
+    assert "coverBadgeHtml" in grid_card[:grid_title_at], "网格卡的角标必须落在封面容器内"
+    assert "coverBadgeHtml" not in grid_card[grid_title_at:], "标题行里不应再挂「已下载」"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".uc-badge svg{width:11px;height:11px}" in css, \
+        "角标里的勾选图标必须显式给尺寸，否则退回替换元素默认尺寸（约 150px 方块）"
+    assert ".uc-badge.ok{color:#fff;background:var(--green-solid)}" in css, \
+        "已下载角标要用实底绿：浅底绿只有 9% 不透明度，压在封面上读不出来"
+    assert css.count("--green-solid:") == 2, \
+        "实底绿要有明暗两套令牌（对齐 --red-solid 的做法）"
+def test_active_download_badge_on_cover_corner():
+    """正在下载的视频，封面右上角也显示角标「下载中」。
+
+    用户要求（2026-11-10）：「已下载或者有下载中 [都] 放一样的位置」。原先下载过程中
+    卡片上没有任何标记——只有任务完成后才出现「已下载」，正在下的视频看起来和没下过
+    一样。现在把进行中的任务键也算进卡片状态（与 doneKeySet 同粒度：(bv, 分P)），
+    网格卡显示实底蓝「下载中」角标，行式列表显示行内蓝色小标签。
+    """
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    assert "function activeKeySet(" in dl_js, "要有「进行中任务」键集合"
+    assert "TASK_ACTIVE.includes(t.status)" in dl_js, "进行中集合按 TASK_ACTIVE 判状态"
+    assert "function downloadState(" in dl_js, "要把状态判定暴露给卡片"
+    assert "downloadState," in dl_js, "downloadState 要挂进 setItemExtras"
+    assert "playTaskId," in dl_js, "已下载条目的本地播放入口也要挂进 setItemExtras"
+    badges = dl_js[dl_js.index("function applyTaskBadges("):]
+    badges = badges[:badges.index("\n}")]
+    assert "_activeKeys" in badges, "applyTaskBadges 要维护进行中集合"
+    assert "||" in badges, \
+        "进行中集合变化也要算 changed 并触发重绘，否则角标要等下次整页刷新才出现"
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert "downloadState: () => ''" in lib_js, "lib.js 要有缺省实现（未接线时不报错）"
+    assert 'class="uc-badge dl"' in lib_js, "网格卡的「下载中」用同一枚封面角标"
+    assert "dlState === 'active'" in lib_js, "已下载 / 下载中两态都要处理"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".uc-badge.dl{color:#fff;background:var(--blue-solid)}" in css, \
+        "「下载中」角标要用实底蓝：浅底蓝压在封面画面上读不出来"
+    assert css.count("--blue-solid:") == 2, "实底蓝要有明暗两套令牌"
+    assert 'class="dl-badge' not in lib_js, \
+        "行内「下载中」标签已随标题胶囊清零删除;两种视图都用封面角标"
+def test_content_area_fills_width_without_cap():
+    """内容区不许设宽度上限。
+
+    回归:原来 `.content` 是 max-width: 1560px + margin: auto,1440 以上
+    的屏两侧就各空出一条带(2560 屏每侧近 400px),卡墙被夹在中间、卡片被
+    迫变小。卡墙是浏览型内容,多宽的屏只是多一列,不需要阅读宽度限制。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    content = [line for line in css.splitlines()
+               if line.replace(" ", "").startswith(".content{")]
+    assert content, "应存在 .content 规则"
+    assert "max-width" not in content[0], \
+        "内容区不该设宽度上限:宽屏两侧会留出空带,卡片也跟着变小"
+def test_frontend_module_imports_all_resolve():
+    """所有 ES module 的相对 import 都能在目标文件里找到对应导出。
+
+    回归:页面拆分时 seasons.js 里的 collectionAutoControl 忘了加 export,
+    fav.js 却 import 了它——浏览器端整个模块图加载失败,页面白屏,而当时
+    344 个 pytest 全绿。这类断链只能在「导出/导入」层面静态校验。
+    """
+    import re
+    js_dir = _js_dir()
+    exports: dict[str, set] = {}
+    for f in js_dir.rglob("*.js"):
+        src = f.read_text(encoding="utf-8")
+        names = set(re.findall(r"export (?:async )?function (\w+)", src))
+        names |= set(re.findall(r"export (?:const|let) (\w+)", src))
+        for group in re.findall(r"export \{([^}]+)\}", src):
+            for part in group.split(","):
+                part = part.strip()
+                if " as " in part:
+                    names.add(part.split(" as ")[1].strip())
+                elif part:
+                    names.add(part)
+        exports[f.name] = names
+
+    problems = []
+    for f in js_dir.rglob("*.js"):
+        src = f.read_text(encoding="utf-8")
+        for blob, target in re.findall(r"import\s*\{([^}]+)\}\s*from\s*'([^']+)'", src):
+            key = target.split("?")[0].lstrip("./").split("/")[-1]
+            avail = exports.get(key)
+            if avail is None:
+                problems.append(f"{f.name}: 模块 {target} 不存在")
+                continue
+            for raw in blob.split(","):
+                name = raw.strip().split(" as ")[0].strip()
+                if name and name not in avail:
+                    problems.append(f"{f.name}: 从 {target} 导入 {name} 未导出")
+    assert not problems, "前端模块断链: " + "; ".join(problems)
+def test_frontend_init_does_not_call_removed_functions():
+    """app.js 初始化流程不得调用已删除的页面函数。
+
+    回归:feed.syncSeg() 在页面拆分后已被删除,app.js 启动时仍调用它 →
+    TypeError → 整个 init 中断,页面停在空白初始态。
+    """
+    import re
+    app_js = (_js_dir() / "app.js").read_text(encoding="utf-8")
+    init = app_js[app_js.find("async function init()"):]
+    calls = re.findall(r"\b(feed|subs|lib|downloads|login|settings)\s*\.\s*(\w+)\s*\(", init)
+    for alias, name in calls:
+        target = {"feed": "pages/feed.js", "subs": "pages/subscriptions.js",
+                  "lib": "lib.js", "downloads": "pages/downloads.js",
+                  "login": "login.js", "settings": "settings.js"}[alias]
+        src = (_js_dir() / target).read_text(encoding="utf-8")
+        has = (f"function {name}(" in src or f"const {name}" in src
+               or f"let {name}" in src)
+        assert has, f"init() 调用了 {alias}.{name}，但 {target} 里没有该定义"
+def test_feed_page_writes_items_into_state():
+    """feed 页的 apply 必须把结果写进共享 state(否则列表永远空白)。
+
+    回归:拆分时漏掉 replaceItems(b.items),数据拉回来了但从不渲染。
+    """
+    feed_js = (_js_dir() / "pages" / "feed.js").read_text(encoding="utf-8")
+    apply_body = _js_func_body(feed_js, "loadFollowBili")
+    assert "replaceItems(" in apply_body, "apply 必须调用 replaceItems 写入列表数据"
+def test_collection_cards_are_not_buttons():
+    """合集/收藏卡片容器不能用 <button>:内部嵌了清晰度 <select>。
+
+    HTML 规范禁止交互元素嵌套,浏览器会忽略内层 select 的点击;
+    回归:原实现是 <button class="fav-card"> 里塞 select。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    for page in ("seasons.js", "fav.js"):
+        src = (_js_dir() / "pages" / page).read_text(encoding="utf-8")
+        for marker in ('<button type="button" class="fav-card"',
+                       '<button type="button" class="fav-folder"'):
+            assert marker not in src, f"{page} 仍用 button 包裹卡片: {marker}"
+    # 真正的 DOM 在共享函数里:两种卡必须各自满足,不能用另一种卡的标记凑数。
+    for function_name, class_name in (("collectionCard", "fav-card"),
+                                      ("collectionRow", "fav-folder")):
+        body = _js_func_body(lib_js, function_name)
+        assert f'<div class="{class_name}" role="button" tabindex="0"' in body, \
+            f"{function_name} 必须使用 div[role=button][tabindex=0],不能嵌套 select 进 button"
+def test_collection_card_control_shares_title_row():
+    """合集/收藏卡的画质控件与标题同一行,不再独占一行。
+
+    回归一(2026-11-10 实拍打回):控件自占一行,前面还跟一枚类型小字
+    (「追更中」/「收藏夹」),「小字标签 + 28px 描边下拉」两个不等重的块并排,
+    整行像硬凑在一起。现在控件收进标题行并改浅底标签语言。
+    回归二(同日):把「追更中」做成标题行内的小标签不是用户要的——他要的是
+    封面右上角的角标,与关注 UP 卡的「已关注」同一套(.uc-badge.on)。
+    """
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    for name, src in (("seasons.js", seasons_js), ("fav.js", fav_js)):
+        assert "collectionCard" in src or "collectionRow" in src, \
+            f"{name} 应复用 lib.js 的共享合集卡片"
+        assert "collectionAutoControl" in src, f"{name} 的标题行应带画质控件"
+    assert "fc-head" in lib_js, "共享卡片正文应为「标题 + 控件」一行"
+    assert "fc-sub" not in lib_js, "共享卡片不应再有独占一行的控件行"
+    # 2026-11-18 用户决策:追更页数据来自「我追的合集」接口,每张卡必然在
+    # 追更,角标零信息量;收藏页同理(档位沙发已是订阅状态,角标重复)——
+    # 两页的「追更中」标记全部撤下,共享卡片的角标插槽保留备用。
+    card = seasons_js[seasons_js.index("const seasonCard"):]
+    card = card[:card.index("function seasonRow")]
+    assert '<span class="uc-badge on">追更中</span>' not in card, \
+        "追更页每张卡必然在追更,角标不应再渲染"
+    assert '<span class="fav-tag">追更中</span>' not in seasons_js, \
+        "行式列表的「追更中」小标签同理由已撤下"
+    cover = lib_js[lib_js.index('class="fc-cover"'):lib_js.index('class="fc-head"')]
+    assert "${badge}" in cover, "共享卡片的角标插槽保留备用"
+    assert "fc-tag" not in seasons_js, "不要标题行内的「追更中」小标签"
+    assert "icon('folder') + '收藏夹'" not in fav_js, \
+        "收藏页的类型小字保持移除(用户只点了「追更中」)"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    # .fav-tag 已随「追更中」角标撤下整体删除(2026-11-22 清理,插槽 ${badge} 仍在)
+    assert ".fav-tag{" not in css, "行式标签样式已删,不该回来"
+    assert ".fc-tag{" not in css, "标题行标签样式应撤掉"
+    assert ".uc-badge{position:absolute;top:8px;right:8px" in css, \
+        "角标靠 .uc-badge 的绝对定位钉在右上角"
+    # 卡内控件与 UP 卡同一套分段胶囊(白卡面配色);旧的下拉专属规则删除
+    assert ".fc-head .uc-auto," not in css and ".fav-folder .uc-auto{" not in css, \
+        "旧下拉专属规则应随下拉一起删除"
+    assert ".fc-head .uc-auto-pill" in css and ".fav-folder .uc-auto-pill" in css, \
+        "白卡面上的分段胶囊要有浅底配色(与 UP 行式同款)"
+    # 长沙发两端圆头:首尾分段自圆,容器更宽时右端不出现方角(2026-11-18)
+    assert ".uc-auto-row .uc-auto-pill:first-child{border-radius:999px 0 0 999px}" in css, \
+        "分段链左端要自带圆头"
+    assert ".uc-auto-row .uc-auto-pill:last-child{border-radius:0 999px 999px 0}" in css, \
+        "分段链右端要自带圆头"
+    # 合集卡 UP 名:与视频卡 .vi-ident a 同构(space 链接+悬停品牌粉)
+    assert '.fc-up:hover{color:var(--accent)}' in css, \
+        "合集卡 UP 名要可点进 UP 主页,悬停态与视频卡一致"
+    assert ".fav-folder .uc-auto-row{flex:0 1 auto" in css, \
+        "行式分段单行横滚,不挤名称列"
+    # 网格卡标题行放不下 7 颗胶囊 + 有意义的标题(实测标题被挤到 1px):标题独占
+    # 一行,分段整行 flex-basis 100% 强制换到标题下方
+    head_rule = css[css.index(".fc-head{"):]
+    head_rule = head_rule[:head_rule.index("}")]
+    assert "flex-wrap:wrap" in head_rule, "fc-head 要允许换行,标题不被分段挤没"
+    assert ".fc-head .uc-auto-row{flex:0 0 100%" in css, \
+        "标题行里的分段整行独占一行(flex-basis 100%),标题吃整行"
+def test_dark_collection_quality_control_has_readable_contrast():
+    """深色下合集/收藏卡上的分段胶囊仍是可操作控件,不能退成难认的装饰。
+
+    这里直接按 CSS 实际引用计算 WCAG 对比度,而不是锁定某个变量名,
+    允许以后换成其他同样可读的 Geist 色阶。白卡面分段胶囊与 UP 行式共用
+    同一套配色(三上下文并列的规则块),深色下验的就是那组令牌。
+    """
+    import re
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    dark = css.split("body.dark{", 1)[1].split("}", 1)[0]
+    marker = ".up-list .uc-auto-pill,.fc-head .uc-auto-pill,.fav-folder .uc-auto-pill{"
+    assert marker in css, "白卡面分段配色应是三上下文并列的同一规则块"
+    chip = css.split(marker, 1)[1].split("}", 1)[0]
+    color_name = re.search(r"(?<!-)color:var\((--[\w-]+)\)", chip).group(1)
+    bg_name = re.search(r"background:var\((--[\w-]+)\)", chip).group(1)
+    contrast = _css_contrast(dark, color_name, bg_name)
+    assert contrast >= 4.5, \
+        f"深色合集画质控件文字对比度仅 {contrast:.2f}:1({color_name} / {bg_name})"
+def test_dark_muted_text_has_readable_contrast_on_all_surfaces():
+    """三级文字仍承载 UP 签名、时间和任务 ETA,在所有深色表面都要可读。"""
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    dark = css.split("body.dark{", 1)[1].split("}", 1)[0]
+    for surface in ("--bg", "--card", "--bg-soft"):
+        contrast = _css_contrast(dark, "--text-mute", surface)
+        assert contrast >= 4.5, \
+            f"深色 --text-mute 在 {surface} 上仅 {contrast:.2f}:1"
+def test_autorefresh_status_element_matches_consumers():
+    """settings.js 读的状态元素必须真的存在于 index.html。
+
+    回归:页面拆分时把 auto-refresh-feed-status 改名成 auto-refresh-subs-status,
+    settings.js 仍按旧 id 查找 → 关注 UP 页的「检查状态」永远空白。
+    """
+    html = _tpl()
+    settings_js = (_js_dir() / "settings.js").read_text(encoding="utf-8")
+    import re
+    ids = set(re.findall(r"getElementById\('(auto-refresh[^']*)'\)", settings_js))
+    for element_id in ids:
+        assert f'id="{element_id}"' in html, \
+            f"settings.js 引用的 #{element_id} 在 index.html 中不存在"
+def test_collection_subs_rerender_covers_fav_page():
+    """合集订阅状态加载后要能刷新收藏页,而不是只重画合集页 DOM。
+
+    回归:loadCollectionSubs 硬编码 renderOverview(),收藏页的开关永远停在
+    「不下载」,与实际订阅状态不符。
+
+    重画还必须是「只在收藏夹列表视图」:该回调是另一条异步请求的迟到回调,
+    用户可能已经点进某个收藏夹,无条件下 renderFolders() 会把 meta-fav
+    从「共 N 条」刷回「共 M 个收藏夹」。
+    """
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    assert "loadCollectionSubs(rerender)" in seasons_js, \
+        "loadCollectionSubs 应接受调用方的重渲染回调"
+    assert "typeof rerender === 'function'" in seasons_js, \
+        "应按回调重渲染,缺省才回落合集页"
+    assert "loadCollectionSubs(" in fav_js, \
+        "收藏页应传入自己的重渲染函数"
+    assert "state.mode === 'fav' && !_favCurrent" in fav_js, \
+        "收藏页的重画回调必须限定在收藏夹列表视图,否则会覆盖夹内列表的 meta"
+def test_collection_add_skips_rebaseline_when_already_subscribed():
+    """已订阅时重复调用不再拉一次全集内容(省请求,也避免拉取失败误报 502)。"""
+    src = (_js_dir().parent.parent / "app.py").read_text(encoding="utf-8")
+    start = src.find("def collection_add():")
+    body = src[start:src.find("@app.route(\"/api/collection/remove\"")]
+    assert "existing is not None" in body, "应前置判断是否已订阅"
+    assert '"already": True' in body, "已订阅应直接返回,不建立新基线"
+def test_refresh_between_up_and_collection_has_interval():
+    """UP 与第一个合集之间也要 sleep,否则最后一个 UP 后立刻打下一个请求。"""
+    src = (_js_dir().parent.parent / "auto_refresh.py").read_text(encoding="utf-8")
+    idx = src.find("# UP 与第一个合集之间也要保持间隔")
+    assert idx > 0 and "time.sleep(UP_INTERVAL)" in src[idx:idx + 200]
+def test_collection_card_keydown_ignores_child_controls():
+    """卡片是 div[role=button],内部有分段控件;键盘事件必须只认卡片自身。
+
+    回归:控件聚焦时按 Enter 会冒泡到卡片 keydown → 直接进入合集,
+    而不是操作控件。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    for function_name in ("collectionCard", "collectionRow"):
+        body = _js_func_body(lib_js, function_name)
+        assert 'onkeydown="' in body, f"{function_name} 丢失了键盘处理"
+        handler = body.split('onkeydown="', 1)[1].split('"', 1)[0]
+        assert handler.startswith("if(event.target!==this)return;"), \
+            f"{function_name} 必须先隔离子控件事件"
+        assert "event.key==='Enter'||event.key===' '" in handler, \
+            f"{function_name} 必须同时支持 Enter 与 Space"
+        assert "event.preventDefault()" in handler, \
+            f"{function_name} 必须阻止 Space 滚动等默认行为"
+        assert "${onEnter}(this.dataset.id)" in handler, \
+            f"{function_name} 键盘事件必须进入对应详情"
+    for page in ("seasons.js", "fav.js"):
+        src = (_js_dir() / "pages" / page).read_text(encoding="utf-8")
+        assert "collectionCard" in src or "collectionRow" in src, \
+            f"{page} 应复用共享卡片的键盘处理"
+def test_fav_folder_gram_cover_pipeline():
+    """收藏夹卡拼图封面:取数接口、前端规则、CSS 与后端路由四层都在位。
+
+    2026-11-18 用户要求:收藏夹卡默认展示最新收藏视频的封面拼图
+    (>=9 张 3x3、4-8 张 2x2、1-3 张单图),完全没有才落「暂无封面」。"""
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    body = _js_func_body(lib_js, "collectionCoverMedia")
+    assert "gram9" in body and "gram4" in body, "拼图规则(3x3/2x2)缺失"
+    assert "list.length >= 9" in body and "list.length >= 4" in body
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    assert "/api/fav-folder-covers" in fav_js, "收藏页要异步拉拼图封面"
+    assert "patchFolderCovers" in fav_js, "拼图数据到货后就地补,不整页重渲染"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".fc-gram.gram9{grid-template-columns:repeat(3,1fr);" \
+        "grid-template-rows:repeat(3,1fr)}" in css
+    assert ".fc-gram.gram4{grid-template-columns:1fr 1fr;" \
+        "grid-template-rows:1fr 1fr}" in css
+    app_src = (_js_dir().parent.parent / "app.py").read_text(encoding="utf-8")
+    assert "@app.route(\"/api/fav-folder-covers\")" in app_src
+    api_src = (_js_dir().parent.parent / "bilibili_api.py").read_text(encoding="utf-8")
+    assert "def fetch_fav_folder_covers" in api_src
+def test_collection_fav_items_carry_publish_time():
+    """合集/收藏内容条目要带发布时间(pubtime),卡片与首页口径一致。"""
+    api_src = (_js_dir().parent.parent / "bilibili_api.py").read_text(encoding="utf-8")
+    for func_name, marker in (("fetch_season_content", "x/space/fav/season/list"),
+                              ("fetch_fav_content", "x/v3/fav/resource/list")):
+        start = api_src.find("def %s" % func_name)
+        body = api_src[start:api_src.find("\ndef ", start + 10)]
+        assert marker in body
+        assert 'view_at_key="pubtime"' in body, "%s 未映射发布时间" % func_name
+        assert "view_at_key=None" not in body, "%s 不能再丢弃时间" % func_name
+def test_collection_add_does_not_swallow_rate_limit():
+    """限流与认证变更必须原样透出,不能被包装成「读不到内容」。"""
+    src = (_js_dir().parent.parent / "app.py").read_text(encoding="utf-8")
+    start = src.find("def collection_add():")
+    body = src[start:src.find('@app.route("/api/collection/remove"')]
+    assert "except UpstreamRateLimitError:" in body, "限流应透传"
+    assert "except auth.AuthContextChangedError:" in body, "认证变更应透传"
+    assert "baseline_failed" in body, "真正的读取失败仍应明确报错"
+def test_subscribe_success_reflected_even_if_quality_fails():
+    """开启成功即更新本地状态;换清晰度失败不得把卡片打回「未开启」。
+
+    2026-11-17 改开关交互后,原「add 后立刻 set-quality」的链路拆开了:
+    开关开启走 add(默认最高画质)并立刻 patch 本地状态;换清晰度是独立的
+    upAutoChanged,失败时只影响清晰度显示,不得回退开启状态。
+    2026-11-18 改乐观切换后,patch 提前到请求之前(先亮后请求,失败回滚),
+    本测试相应改为验证「乐观更新在 add 之前发生,且回滚只出现在 catch」。
+    """
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(subs_js, "upAutoPick")
+    patch_idx = body.find("patchUp(mid, turnOff")
+    add_idx = body.find("'/api/up-list/add'")
+    assert patch_idx > 0 and add_idx > patch_idx, \
+        "乐观更新必须先于 add 请求(先亮,失败再回滚)"
+    catch_idx = body.find("} catch (error) {")
+    assert catch_idx > add_idx, "catch 在请求之后,回滚只影响失败路径"
+    assert "patchUp(mid, prev)" in body[catch_idx:], "失败时回滚到操作前状态"
+def test_collection_items_parse_page_from_url():
+    """合集条目入队时按 URL 解析分 P,不能硬编码 page=1。"""
+    src = (_js_dir().parent.parent / "auto_refresh.py").read_text(encoding="utf-8")
+    assert "page_from_url(it[\"url\"])" in src, "应按 URL 解析分 P"
+def test_subs_extract_returns_array_for_sig():
+    """订阅页的 extract 必须返回数组:sig() 对非数组一律返回 "0"。
+
+    回归:extract 返回 {items, local_ups, total} 对象时,sig 新旧都是 "0",
+    cachedLoad 永远判定「无变化」——加 UP 或订阅状态变化后页面不更新。
+    """
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(subs_js, "loadSubscriptions")
+    assert "extract:" in body
+    extract_part = body[body.find("extract:"):body.find("stillValid:")]
+    # 只看 extract 的返回起始,不能拿数组元素的对象字面量误判
+    assert "extract: (b) => [" in extract_part, \
+        "extract 必须直接返回数组(供 sig 比对);返回对象会让 sig 恒为 \"0\""
+def test_subs_refresh_bypasses_cache():
+    """订阅页刷新(顶栏分发与加 UP 后)都必须绕过缓存。
+
+    回归:慢源数据被磁盘缓存与内存缓存挡住,用户点刷新看不到任何变化。
+    """
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    app_js = (_js_dir() / "app.js").read_text(encoding="utf-8")
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert "force=1" in subs_js, "应支持 force 参数绕过缓存"
+    assert "loadSubscriptions(true)" in subs_js, "加 UP 后应强制刷新"
+    assert "refresh: refreshSubs" in subs_js, \
+        "订阅页应注册 refresh 控制器,顶栏刷新才走强制刷新路径"
+    assert "refreshCurrentPage" in lib_js and "refreshCurrentPage" in app_js, \
+        "刷新应统一经 refreshCurrentPage 分发到各页控制器(Cmd/Ctrl+R 拦截)"
+def test_subs_force_refresh_applies_data_directly():
+    """强制刷新(force=1)绕过后端内存缓存,且不传已废弃的 fast 死参数。
+
+    回归:cachedLoad 曾对慢源只在 sig 变化时弹提示;2026-11-11 起有新数据
+    直接静默应用(fast 选项随之删除),强制刷新只负责绕过服务端缓存。"""
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    body = _js_func_body(subs_js, "loadSubscriptions")
+    assert "force=1" in body, "强制刷新应绕过服务端内存缓存"
+    assert "fast:" not in body, "fast 选项已删除,不应再传死参数"
+def test_save_flash_has_visible_state():
+    """「已自动保存」轻提示必须有显示态样式。
+
+    回归:settings.js 加的是 .show 类,样式表只有 opacity:0 的静息态,
+    提示永远不可见。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".save-flash{display:inline-flex" in css
+    assert ".save-flash.show{opacity:1}" in css, "缺显示态 → 提示永远不出现"
+def test_confirm_dialog_is_centered_by_margin_auto():
+    """确认弹窗必须居中:全局 *{margin:0} 覆盖了原生 dialog 的 UA margin:auto。
+
+    回归:showModal() 弹窗贴到视口左上角(2026-11-11 实测截图)。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    block = css[css.index(".confirm-dialog{"):]
+    block = block[:block.index("}")]
+    assert "margin:auto" in block, "必须有 margin:auto,否则弹窗贴左上角"
+def test_cover_boxes_declare_explicit_width():
+    """16:9 封面容器必须显式 width:100%。
+
+    回归:aspect-ratio 的传递尺寸在 max-height:220px 生效时会把宽度反压回
+    220×16/9≈391px,列宽 >391px 的窗口(约 2 列宽)下封面右侧留白带。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    for sel in (".thumb-wrap{", ".fc-cover{", ".uc-thumb{"):
+        rule = css[css.index(sel):]
+        rule = rule[:rule.index("}")]
+        assert "width:100%" in rule, f"{sel} 缺显式 width:100%(封面右侧会留白带)"
+def test_up_list_controls_escape_avatar_clip():
+    """行式 UP 卡的关注/清晰度控件必须可见,不能留在 52px 圆头像盒里被裁。
+
+    回归:DOM 里 uc-actions 嵌在 uc-thumb 内,行式把控件设成 position:static,
+    被圆盒 overflow:hidden 裁掉、再被绝对定位的头像图盖住,控件整列消失
+    (2026-11-11 实测)。修法:行式让 uc-thumb 变 display:contents。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".up-list .uc-thumb{display:contents}" in css, \
+        "行式必须去掉 uc-thumb 自身盒子,子项才参与行的 flex 布局"
+    cover = css[css.index(".up-list .uc-cover{"):]
+    cover = cover[:cover.index("}")]
+    assert "position:static" in cover and "52px" in cover, \
+        "头像盒改由 uc-cover 承担(52px 圆形)"
+    assert ".up-list .uc-actions{order:2" in css and ".up-list .uc-text{order:1" in css, \
+        "顺序应为 头像 → 文本 → 控件"
+def test_fav_row_shows_subscription_tag():
+    """收藏行不再挂「追更中」标签(2026-11-18 用户决策)。
+
+    历史回归(2026-11-11)曾要求网格/行式两视图订阅状态一致可见;
+    2026-11-18 用户明确:档位沙发本身已是订阅状态,网格与行式的
+    「追更中」标记都是重复信息,一并撤下——两视图仍然保持一致(都不挂)。
+    """
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    body = _js_func_body(fav_js, "folderRow")
+    assert "collectionSub('fav', f.id)" not in body, \
+        "角标撤下后不应再读订阅状态"
+    assert '<span class="fav-tag">追更中</span>' not in body, \
+        "收藏行不应再挂「追更中」小标签"
+def test_no_native_alert_left_in_frontend():
+    """可见反馈统一走非阻塞 toast,不再用阻塞的原生 alert。
+
+    2026-11-11 复查:35 处 alert 与自绘 UI 风格断裂,还与 announce 双通道。
+    """
+    html = _tpl()
+    names = ["lib.js", "confirm.js", "settings.js", "login.js", "newdl.js",
+             "theme.js", "drawer.js", "net.js", "util.js", "icons.js",
+             "pages/home.js", "pages/downloads.js", "pages/seasons.js",
+             "pages/subscriptions.js", "pages/fav.js", "pages/feed.js",
+             "pages/history.js", "pages/later.js"]
+    for name in names:
+        src = (_js_dir() / name).read_text(encoding="utf-8")
+        assert "alert(" not in src, f"{name} 仍有原生 alert 调用"
+    assert "export function toast(" in html, "confirm.js 应提供 toast"
+    assert ".toast{" in html and ".toast.show{" in html, "toast 样式应存在"
+def test_overview_search_placeholder_matches_implementation():
+    """总览搜索只按名称过滤,占位符不许承诺 UP 主/标题。"""
+    html = _tpl()
+    assert "搜索收藏夹名称" in html and "搜索合集名称" in html
+    assert "搜索收藏夹 / 标题 / UP 主" not in html
+    assert "搜索合集 / 标题 / UP 主" not in html
+    fav_js = (_js_dir() / "pages" / "fav.js").read_text(encoding="utf-8")
+    seasons_js = (_js_dir() / "pages" / "seasons.js").read_text(encoding="utf-8")
+    assert "搜索收藏夹名称" in fav_js and "搜索合集名称" in seasons_js, \
+        "进出详情时切换占位符的那份文案也要同步"
+    assert "搜索标题 / UP 主" in fav_js and "搜索标题 / UP 主" in seasons_js, \
+        "详情态仍应承诺标题/UP 主(那里确实按这两个字段过滤)"
+def test_frontend_assets_bumped_for_fix_batch():
+    """改过的静态资源版本号必须前进,避免浏览器吃旧副本。"""
+    html = _tpl()
+    assert "main.css?v=20261121d" in html and "app.js?v=20261121a" in html
+    assert "20261116x" not in html and "20261116w" not in html and "20261116v" not in html, "旧版本号不应残留"
+def test_downloads_head_has_single_new_download_entry():
+    """「新建下载」唯一入口在下载页页头(2026-11-21 从顶栏移入,顶栏不再有)。"""
+    html = _tpl()
+    page = html[html.index('<div class="page" data-page="downloads">'):html.index('<div class="page" data-page="history">')]
+    assert "openDrawer('newdl')" in page, "下载页页头应有新建下载按钮"
+    topbar = html[html.find('class="tb-right"'):html.find('</header>')]
+    assert "openDrawer('newdl')" not in topbar, "顶栏不应再有新建下载入口"
+def test_local_player_frontend_contract():
+    """封面播放按钮 → 弹层播放的接线:标记、模块、结构、样式都要在。"""
+    js_dir = _js_dir()
+    player_js = (js_dir / "player.js").read_text(encoding="utf-8")
+    assert "data-play-task" in player_js, "播放器靠 [data-play-task] 认领本地播放"
+    assert "data-play-online" in player_js, "没下载的条目走 [data-play-online]"
+    assert "/api/stream/" in player_js, "本地播放源走流路由"
+    # 在线播放改成自己播:后端按登录态解析直链,前端 <video> + <audio> 同步。
+    # 用 iframe 拿不到登录态(第三方 Cookie 被拦),只能拿到 360P/480P。
+    assert "/api/online/qualities" in player_js, "在线清晰度走后端解析"
+    assert "/online/stream/" in player_js, "两条媒体轨走后端代理"
+    assert "player.bilibili.com/player.html" not in player_js, \
+        "在线不该再用 iframe:那拿不到登录态的高清档位"
+    assert "syncAudioToVideo" in player_js, "DASH 音视频分离,必须做音画同步"
+    assert "closeLocalPlayer" in player_js and "Escape" in player_js, "要有 Esc 关闭"
+
+    lib_js = (js_dir / "lib.js").read_text(encoding="utf-8")
+    assert "vi-play-main" in lib_js, "每张封面都要有播放按钮(右下角、时长胶囊上方)"
+    assert "data-play-online=" in lib_js, "未下载走在线源"
+    dl_js = (js_dir / "pages" / "downloads.js").read_text(encoding="utf-8")
+    assert "function playTaskId(" in dl_js, "下载记录页要按 (bv, 分P) 解析播放任务"
+    assert "vi-play-main" in dl_js, "下载记录的卡片同样要有播放按钮"
+
+    html = _tpl()
+    assert 'id="player-video"' in html and 'id="player-close"' in html, "播放器结构要在模板里"
+    assert 'id="player-audio"' in html, "DASH 音轨要单独一路 <audio>"
+    assert 'id="pl-quality-segs"' in html, "在线要有清晰度档位(胶囊)"
+    assert 'id="player-gate"' not in html, "不再用起播闸门:点进去直接播"
+    assert 'id="pl-speed-segs"' in html and 'id="pl-volume"' in html, "本地要有倍速档位与音量控件"
+    assert 'id="pl-seek"' in html and 'id="pl-full"' in html, "进度与全屏要自己给"
+
+    css = (js_dir.parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".player.open{display:flex}" in css, "播放器要有显隐状态"
+    # 勾选热区只能压封面:曾经铺满整卡,把标题链接和封面按钮一起压死
+    assert ".vi-check-hit{position:absolute;inset:0;z-index:3;cursor:pointer}" in css
+    # 播放按钮要压过热区,否则点播放会变成勾选
+    # (2026-11-22 起 z-index 落在封面底部条 .thumb-bottom 上,动作柱/统计块都是它的子节点)
+    bar_rule = css[css.index(".thumb-bottom{"):]
+    bar_rule = bar_rule[:bar_rule.index("}")]
+    assert "z-index:5" in bar_rule, "封面底部条必须高于勾选热区(z-index:3)"
+    assert ".pl-controls[hidden]" in css, \
+        "display:flex 会盖掉 hidden,必须显式归零,否则在线播放时本地控件还在"
+    for name in ("lib.js", "pages/downloads.js"):
+        source = (js_dir / name).read_text(encoding="utf-8")
+        for index in [i for i in range(len(source)) if source.startswith("${checkHtml}", i)]:
+            assert "thumb" in source[max(0, index - 260):index], \
+                f"{name} 的勾选标签必须渲染在封面容器内"
+def test_cover_play_button_does_not_toggle_selection():
+    """封面播放/定位按钮在 thumb-wrap 里,点它们不能顺手把卡片勾上。"""
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    guard = lib_js[lib_js.index("document.addEventListener('click'"):]
+    guard = guard[:guard.index("});")]
+    assert ".vi-check-hit, .vi-play-main, .vi-play, .vi-follow" in guard, \
+        "封面点击处理器必须跳过勾选热区、播放/定位按钮与关注按钮"
+def test_title_link_hit_area_regression():
+    """封面按钮要压过勾选热区,标题链接才点得动(z-index 顺序是这条链的核心)。"""
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    play_rule = css[css.index(".vi-play{"):]
+    play_rule = play_rule[:play_rule.index("}")]
+    assert "z-index:4" in play_rule, ".vi-play 必须在 .vi-check-hit(z-index:3) 之上"
+def test_checked_badge_lives_on_hit_target():
+    """选中态的粉圆/对勾必须画在勾选热区 label 自己的伪元素上(2026-11-16 用户报障)。
+
+    画在外壳 .video-item.checked::after/::before(z-index:5/6)上时,它们压在热区
+    label(z-index:3)之上:点击对勾落在伪元素上,事件目标变成卡片本身——热区收不到,
+    封面兜底处理器也跳过,左上角 22px 圆圈变成死区,只有挪出圆圈才点得动。且「伪元素
+    pointer-events:none 穿透」各浏览器实现不一致(WebKit 167021),不能依赖。视觉与
+    热区同一个元素,点击才在任何浏览器都落在热区上。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    # 死区回归:卡片外壳上不允许再出现选中态伪元素
+    assert ".video-item.checked::after" not in css, "选中态视觉不得画在外壳 ::after 上(会盖住热区)"
+    assert ".video-item.checked::before" not in css, "选中态视觉不得画在外壳 ::before 上(会盖住热区)"
+    # 选中态视觉:粉圆与对勾都在热区 label 的伪元素上
+    fill_rule = css[css.index(".video-item.checked .vi-check-hit::before{background:"):]
+    fill_rule = fill_rule[:fill_rule.index("}")]
+    assert "border-color:var(--accent-bright)" in fill_rule, "选中态方框要变实底强调色"
+    assert "border-radius" not in fill_rule and "width" not in fill_rule and "height" not in fill_rule, \
+        "选中态不得改变方框形状/尺寸——方变圆的形状跳变被用户打回(2026-11-17)"
+    check_rule = css[css.index(".video-item.checked .vi-check-hit::after"):]
+    check_rule = check_rule[:check_rule.index("}")]
+    assert "opacity:1" in check_rule, "选中态对勾必须是热区 ::after 的显形规则"
+def test_sub_info_row_height_uniform_across_pages():
+    """所有页面的 sub-info 信息行必须预留同一高度,首列卡片起始位置才跨页一致。
+
+    2026-11-17 用户报障:下载页首列卡片比其他页低一截。差异全在信息行——下载页
+    这一行里有按钮,其余页只有 ~19px 文字;min-height 按文字给时下载页整行被按钮
+    撑高,首行卡片 top=162px,其余页 154px,整整低 8px。2026-11-21 下载页清除
+    按钮改 ghost(32px,与 UP 页「立即检查新视频」同款),统一预留改用 var(--ctl-h)
+    跟随控件档,不再硬编码像素。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    rule = css[css.index(".sub-info{"):]
+    rule = rule[:rule.index("}")]
+    assert "min-height:var(--ctl-h)" in rule, "sub-info 行高必须统一预留控件档 var(--ctl-h)(下载页 ghost 按钮档)"
+    assert "min-height:28px" not in rule and "min-height:20px" not in rule, "硬编码的旧行高会被按钮撑破,首列卡片跨页错位"
+def test_cover_layout_play_bottom_right_stats_bottom_left():
+    """播放键在右下角时长胶囊上方,播放/点赞胶囊在封面左下角。
+
+    2026-11-22 起两块并进封面底部条 .thumb-bottom(同一条 flex 行、各贴一端):
+    旧结构两块各自绝对定位贴角,列表小封面上「观看+点赞」会横向压住时长胶囊。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert 'class="thumb-bottom"' in lib_js, "封面底部要有统一底部条"
+    assert 'class="thumb-actions"' in lib_js, "封面右下角要有动作区"
+    assert 'class="thumb-row"' in lib_js, "时长/定位与播放键同列"
+    assert 'class="vi-play-main"' in lib_js, "播放键用 vi-play-main(不再放正中)"
+    assert 'class="thumb-stats"' in lib_js, "播放/点赞胶囊要搬到封面左下角"
+    assert "vi-play-center" not in lib_js, "原来的居中播放键应彻底退役"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    bar = css[css.index(".thumb-bottom{"):]
+    bar = bar[:bar.index("}")]
+    assert "left:8px" in bar and "right:8px" in bar and "bottom:8px" in bar, "底部条横贯封面底边"
+    assert "display:flex" in bar, "统计胶囊与动作柱必须同处一条 flex 行(各贴一端才不互压)"
+    assert "pointer-events:none" in bar, "底部条本身不吃点击,空白处仍要落在勾选热区上"
+    actions = css[css.index(".thumb-actions{"):]
+    actions = actions[:actions.index("}")]
+    assert "flex-direction:column" in actions, "播放键要在时长上方而非并排"
+    assert "margin-left:auto" in actions, "动作柱贴右端"
+    stats = css[css.index(".thumb-stats{"):]
+    stats = stats[:stats.index("}")]
+    assert "flex:0 1 auto" in stats and "min-width:0" in stats, "统计块要可收缩,宁可裁切也不压时长胶囊"
+def test_list_cover_wide_enough_for_cover_pills():
+    """列表封面底部要同时放得下「观看+点赞」与时长胶囊两组胶囊。
+
+    回归:列表封面只有 150px 宽时,左下角统计组与右下角时长胶囊横向重叠
+    17–34px(2026-11-22 实测,用户报障)。封面宽度不足,底部条再怎么排也排不开。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    rule = css[css.index(".video-item.lv .thumb-wrap{"):]
+    rule = rule[:rule.index("}")]
+    assert "width:200px" in rule, "列表封面宽度固定 200px,底部两组胶囊才排得开"
+    sk = css[css.index(".video-item.lv.sk .sk-thumb{"):]
+    sk = sk[:sk.index("}")]
+    assert "width:200px" in sk, "骨架屏封面宽度要与真实封面一致,否则首屏会跳"
+def test_online_player_autoplays_without_gate():
+    """用户要求点进去就播:不能再摆「点击播放」的闸门。"""
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "player-gate" not in player_js, "起播闸门应移除"
+    assert "attemptOnlinePlay" in player_js, "在线要自动起播"
+    assert "armUnmuteOnGesture" in player_js, \
+        "被自动播放策略拦掉时要先静音播,再在用户手势里放开声音"
+    html = _tpl()
+    assert 'id="player-gate"' not in html, "模板里也不该留闸门"
+def test_speed_and_quality_use_segmented_pills():
+    """倍速与清晰度改成平铺胶囊:点一下直接切档。
+
+    起因(用户原话):「现在的滑动用起来如果我想要切回1倍速,我得鼠标慢慢挪到1那里」——
+    档位本来就有限,摊平成一排按钮点谁是谁,比滑条准确。
+    """
+    html = _tpl()
+    assert 'id="pl-speed-segs"' in html, "倍速要有一排胶囊容器"
+    assert 'id="pl-quality-segs"' in html, "清晰度要有一排胶囊容器"
+    assert 'id="pl-speed"' not in html, "原来的倍速滑条应退役"
+    assert 'id="pl-quality"' not in html, "原来的清晰度滑条应退役"
+
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "SPEEDS = { steps:" in player_js, "倍速档位要显式列出,不能是连续区间"
+    assert "buildSpeedSegs" in player_js and "markSpeedSegs" in player_js, \
+        "胶囊要能生成与选中态同步"
+    assert "markQualitySegs" in player_js, "清晰度胶囊也要标出当前档"
+
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".pl-seg.on{" in css, "选中的胶囊要有明确的高亮态"
+def test_search_wires_home_and_subs_as_real_search_bars():
+    """首页与关注 UP 的搜索框要能搜全站,而不是只过滤当前列表。"""
+    html = _tpl()
+    assert "回车搜索" in html, "占位文案要说明这是站内搜索"
+    search_js = (_js_dir() / "search.js").read_text(encoding="utf-8")
+    assert "/api/search?type=" in search_js, "回车走站内搜索接口"
+    assert "registerSearchTarget" in search_js, "页面注册式接入"
+    home_js = (_js_dir() / "pages" / "home.js").read_text(encoding="utf-8")
+    assert "registerSearchTarget('home'" in home_js, "首页接搜索"
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+    assert "registerSearchTarget('subs'" in subs_js, "关注 UP 页接搜索"
+    assert "kind: 'user'" in subs_js, "关注 UP 搜的是用户"
+def test_search_results_not_refiltered_by_raw_query():
+    """站内搜索结果不得再用搜索原文做本地过滤(2026-11-17 回归)。
+
+    B 站搜索自带纠错/模糊匹配:搜「傅立叶」返回的标题是「傅里叶」,
+    原文 includes 一条都匹配不上——实测 18 条命中被本地过滤筛成
+    「共 18 条 · 匹配 0」,列表只剩「没有匹配结果」空态。搜索态渲染必须
+    跳过本地过滤;本地过滤职责只属于非搜索页(下载记录/观看历史等)。
+    """
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    search_js = (_js_dir() / "search.js").read_text(encoding="utf-8")
+    home_js = (_js_dir() / "pages" / "home.js").read_text(encoding="utf-8")
+    subs_js = (_js_dir() / "pages" / "subscriptions.js").read_text(encoding="utf-8")
+
+    # search.js 暴露搜索态;lib.js 引入后经 renderFilterQuery 在渲染路径生效。
+    assert "export function isSearchMode" in search_js, "搜索态要能被渲染层查询"
+    assert "from './search.js'" in lib_js, "lib.js 必须从 search.js 引入搜索态查询"
+    rdl = _js_func_body(lib_js, "renderDefaultList")
+    assert "renderFilterQuery()" in rdl, "renderDefaultList 必须用搜索态感知的有效过滤词"
+    assert "visiblePairs(q)" in rdl, "取窗入口保持 visiblePairs(q) 不变"
+    assert "renderFilterQuery()" in _js_func_body(lib_js, "advanceDefaultChunk"), \
+        "无限滚推进的渲染同样不按原文过滤"
+
+    # applyLibFilter 先撤销已排队的本地过滤,再让位给站内搜索态。
+    alf = _js_func_body(lib_js, "applyLibFilter")
+    assert alf.index("clearTimeout(_filterTimer)") < alf.index("_bdSearchActive"), \
+        "applyLibFilter 要先清旧定时器再判断搜索态,否则旧渲染排队闪空"
+
+    # 搜索态置位必须用捕获阶段监听:内联 oninput 在目标阶段先执行,
+    # 冒泡置位会让首个按键仍按原文调度一次本地过滤(输入过程闪空)。
+    assert "addEventListener('input', onSearchInput, true)" in search_js, \
+        "搜索输入监听走捕获阶段,压过内联 oninput 的执行顺序"
+
+    # 搜索态空态文案不得落回非搜索话术(「暂无推荐」「还没有关注」)。
+    assert "isSearchMode('home')" in home_js
+    assert "isSearchMode('subs')" in subs_js
+
+    # 关注 UP 页渲染改用有效过滤词,站内结果不再被原文筛掉。
+    assert "renderFilterQuery()" in _js_func_body(subs_js, "renderUps")
+def test_search_hint_no_inner_html_with_user_input():
+    """搜索提示条绝不能用 innerHTML 拼用户输入:搜索词和上游错误文案都会进
+    这个汇点,搜 <img src=x onerror=...> 就能在同源上下文执行脚本(2026-11-23)。
+    setHint 必须用 textContent + replaceChildren 组装。"""
+    search_js = (_js_dir() / "search.js").read_text(encoding="utf-8")
+    body = _js_func_body(search_js, "setHint")
+    assert "innerHTML" not in body, \
+        "setHint 不得使用 innerHTML:查询词/上游错误文案原样拼接即 DOM XSS"
+    assert "textContent = text" in body, "文本必须走 textContent"
+    assert "replaceChildren" in body, "结构重建必须走 replaceChildren"
+def test_follow_cache_cleared_on_auth_changed():
+    """关注状态缓存必须随登录态切换清空,且 flush 只缓存成功响应。
+
+    回归:statusByMid 跨账号永不清理——A 已关注/B 未关注的 UP 在 B 登录后
+    仍显示「已关注」,点击胶囊即把 unfollow 发出去(2026-11-23 审查);
+    flush() 不检查 response.ok/payload.ok,mids 超上限的 400 JSON 会把整批
+    缓存成「未关注」。
+    """
+    follow_js = (_js_dir() / "follow.js").read_text(encoding="utf-8")
+    assert "addEventListener('auth:changed'" in follow_js, \
+        "必须挂 auth:changed 清缓存,否则关注状态跨账号复用"
+    assert "statusByMid.clear()" in follow_js, "缓存本体必须清空"
+    flush_body = _js_func_body(follow_js, "flush")
+    assert "response.ok" in flush_body and "payload.ok" in flush_body, \
+        "flush 写缓存前必须确认响应成功,失败响应不得缓存成 false"
+    assert "if (payloadOk) statusByMid.set" in flush_body, \
+        "只有成功响应才允许写入缓存"
+def test_search_frontend_session_cache_and_keepalive():
+    """前端会话内同词秒回 + 上游 keep-alive 连接池(2026-11-17 二轮提速)。
+
+    前端:同页同词命中会话缓存时直接上屏,不再发请求(连后端缓存都不用打);
+    换词/换页仍走真实搜索。后端:_get 在生产走带连接池的 Session(实测每次
+    省 0.05–0.15s TLS 握手),测试替换顶层 requests.get 时要让路给桩。
+    """
+    lib_dir = _js_dir()
+    search_js = (lib_dir / "search.js").read_text(encoding="utf-8")
+    api_src = (lib_dir.parent.parent / "bilibili_api.py").read_text(encoding="utf-8")
+
+    # 会话缓存只在「输入仍是触发词」时上屏,防竞态;成功拉取后必须写入缓存。
+    run_body = _js_func_body(search_js, "runSearch")
+    assert "cacheGet(cacheKey(pageName, target.kind, q))" in run_body, \
+        "runSearch 必须先查会话缓存"
+    assert "nowInput && (nowInput.value || '').trim() === q" in run_body, \
+        "命中缓存也要校验当前输入,防止旧词覆盖新词"
+    assert "cacheSet(cacheKey(pageName, target.kind, q), items)" in run_body, \
+        "真实搜索成功后必须写入会话缓存"
+    assert "SEARCH_CACHE_MAX" in search_js, "会话缓存必须有上限"
+
+    # 生产走连接池会话;测试替换 requests.get 时让路,不破坏既有桩。
+    assert "_UPSTREAM_SESSION = requests.Session()" in api_src
+    getter_line = [ln for ln in api_src.splitlines() if "getter = requests.get if" in ln]
+    assert getter_line and "_UPSTREAM_SESSION.get" in getter_line[0], \
+        "_get 生产路径必须使用连接池会话"
+    assert "_requests_get = requests.get" in api_src, \
+        "必须锚定顶层 requests.get 原始实现,供桩替换检测"
+def test_follow_write_invalidates_followings_cache(monkeypatch):
+    """关注/取关成功后必须作废关注列表缓存,否则卡片刷新仍是旧状态。"""
+    import bilibili_api as bapi
+    # 1) 真实函数要真的清掉缓存
+    bapi._followings_cache.update(items=[{"mid": 1}], total=1, ts=1e9, context=None)
+    bapi._invalidate_followings()
+    assert bapi._followings_cache["items"] == [], "作废后缓存要清空"
+    assert bapi._followings_cache["ts"] == 0.0, "时间戳归零才会重新拉"
+
+    # 2) 关注/取关的写路径必须调用它(否则刷新仍显示旧状态)
+    source = (_js_dir().parent.parent / "bilibili_api.py").read_text(encoding="utf-8")
+    body = source[source.index("def modify_relation("):]
+    body = body[:body.index("\ndef ")]
+    assert "_invalidate_followings()" in body, \
+        "modify_relation 成功后必须作废关注列表缓存"
+def test_face_player_top_quality_and_reveal_button_move():
+    """2026-11-18 三项:账号头像、播放默认最高档、Finder 按钮挪到播放键上方。
+
+    用户原话:头像一直没图;清晰度默认选最高(调低只该是网络卡);
+    文件夹按钮别挤时间胶囊,放播放键上方、做成一样大。
+    """
+    auth_src = (_js_dir().parent.parent / "bilibili_auth.py").read_text(encoding="utf-8")
+    start = auth_src.find("def get_login_status")
+    body = auth_src[start:auth_src.find("\ndef ", start + 10)]
+    assert '"face": (data.get("face") or "")' in body, "登录状态要带 nav 头像"
+    html = _tpl()
+    assert 'id="acct-face"' in html, "账号卡要有真实头像 img"
+    login_js = (_js_dir() / "login.js").read_text(encoding="utf-8")
+    assert "setAccountFace" in login_js, "登录状态渲染要落头像"
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert ".acct-avatar img{position:absolute" in css, "头像图要铺满圆框"
+
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "markQualitySegs(0)" in player_js, "清晰度默认最高档(0 = 最高)"
+    assert "QUALITY_KEY" not in player_js, "档位跨会话记忆应退役"
+    assert "bd_play_quality" not in player_js, "旧记忆键应清干净"
+    assert "prevIndex" in player_js, "断流恢复要保持断流前档位"
+
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    assert "${durHtml}${playHtml}" not in lib_js, \
+        "thumb-row 不再塞 Finder 按钮(时间胶囊恢复独占)"
+    assert "${durHtml}${revealButton}" not in dl_js, \
+        "下载记录卡同样不再塞 Finder 按钮"
+    assert "export function metaRowHtml" in lib_js, \
+        "元信息行(身份+定位钮+关注胶囊)收进公共件 metaRowHtml(2026-11-22 收敛)"
+    assert "<span class=\"vi-meta-actions\">${locateHtml}${followChipHtml(mid, it.uploader)}</span>" in lib_js, \
+        "Finder 钮与关注胶囊同排放元信息行(2026-11-19 用户要求,网格/列表两态通用)"
+    assert "metaRowHtml(it, uploaderMid, locateHtml)" in lib_js, \
+        "标准卡走公共件渲染元信息行"
+    assert "metaRowHtml(it, uploaderMid, revealButton)" in dl_js, \
+        "任务卡的 Finder 钮同样进元信息行右侧组"
+    assert "${revealButton}${mainPlay}" not in dl_js, "封面动作柱不再叠 Finder 钮"
+    assert ".vi-locate{" in css and ".vi-meta-actions{" in css, \
+        "元信息行 Finder 钮要有自己的内联样式"
+    assert ".thumb-actions > .vi-reveal" not in css, \
+        "封面动作柱里的 Finder 圆钮规则应随搬迁退役"
+def test_progress_card_finder_button_stays_in_meta_row():
+    """下载记录页「在 Finder 中显示」不能逃出元信息行。
+
+    2026-11-22 审查发现的真 bug:下载页的任务卡(排队/下载中/失败/取消)
+    自写了一份 Finder 按钮,类名是 .vi-play vi-reveal——.vi-reveal 在 CSS 里
+    根本没有定义,于是继承 .vi-play 的 position:absolute,按钮脱离元信息行
+    落到卡片右下角,压住关注胶囊/进度条。已完成卡走 lib.js 的 .vi-locate
+    是对的,所以只有「任务还在跑」时才露出来。
+    """
+    dl_js = (_js_dir() / "pages" / "downloads.js").read_text(encoding="utf-8")
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert "vi-reveal" not in _strip_block_comments(dl_js), \
+        "下载页不该再出现没有 CSS 定义的 .vi-reveal 类(会继承绝对定位)"
+    assert 'class="vi-locate"' in dl_js, \
+        "任务卡的 Finder 钮要用有定义的 .vi-locate 内联胶囊"
+    start = css.index(".vi-locate{")
+    locate_rule = css[start:css.index("}", start)]
+    assert "position:absolute" not in locate_rule, \
+        ".vi-locate 是元信息行里的流内胶囊,不能绝对定位"
+    assert "position:static" not in locate_rule, \
+        ".vi-locate 是流内元素,不需要额外复位"
+def test_online_prefetch_failure_is_not_cached_forever():
+    """预热失败不能把该视频整个会话废掉。
+
+    2026-11-22 审查发现的真 bug:prefetchOnline 失败时把 resolve 成 null 的
+    promise 留在 prefetched Map 里,openOnlinePlayer 直接复用它 → 拿到 null
+    只提示报错、不再发请求。一次网络抖动后该视频整个会话都点不开。
+    """
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    prefetch_body = _js_func_body(player_js, "prefetchOnline")
+    assert "prefetched.delete(url)" in prefetch_body, \
+        "预热失败要把条目从缓存里摘掉,让下一次点击能重新请求"
+    assert "catch" in prefetch_body, "预热仍要兜住网络异常"
+    open_body = _js_func_body(player_js, "openOnlinePlayer")
+    assert "requestQualities" in open_body, \
+        "播放路径要能自己重发一次请求(复用失败结果时)"
+    assert "prefetched.delete(url)" in open_body, \
+        "复用失败结果后要清掉缓存,别让失败结果继续被复用"
+    # 重发必须有上限:不能递归成无限重试。2026-11-23(遗留项 24)起有两条
+    # 互斥的重发路径——复用结果 resolve 成 null(then 分支)与请求被中止/
+    # 拒绝(catch 分支)——各自至多重发一次,fresh 的处理不再重发,
+    # 所以单条链仍然至多一次,总数上限从 2 放宽到 3。
+    assert open_body.count("requestQualities()") <= 3, \
+        "单条链至多重发一次,不能递归成无限重试"
+def test_topbar_narrow_window_keeps_all_page_tabs_reachable():
+    """窄窗口下顶栏第 8 个页签不能被裁掉。
+
+    2026-11-22 审查发现的真 bug:#nav 与搜索框都是 flex:1,剩余空间对半分,
+    而搜索框被 max-width 截住 → 导航被挤窄。1280 视口实测 nav 溢出 56px,
+    「下载」页签只剩 18px 可见(可横向滚动,但默认看不见)。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert "@media (max-width:1400px)" in css, \
+        "窄屏要有一段媒体查询把搜索框收窄,给导航让位"
+    assert ".tb-search{flex:0 1 240px" in css, \
+        "窄屏下搜索框要可收缩(flex-shrink 生效),而不是硬占宽度"
+    assert not _in_media_block(css, ".action-bar{"), \
+        "顶栏新增的媒体查询不能影响操作条规则所在层级"
+def test_home_page_uses_shared_business_id():
+    """首页翻页去重必须用统一的业务 ID。
+
+    2026-11-22 审查发现的真 bug:首页自写了一份 video:<bvid>#p<page> 拼接,
+    首页数据缺 bvid 时会退化成 video:undefined#p1,与 state.itemById 的键
+    对不上 → 翻页去重永久失效(同一批反复追加)。
+    """
+    home_js = (_js_dir() / "pages" / "home.js").read_text(encoding="utf-8")
+    lib_js = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert "itemLibId" not in home_js, "首页不该再自写业务 ID"
+    assert "itemBusinessId" in home_js, "首页要用 lib.js 的统一业务 ID"
+    assert "export function itemBusinessId" in lib_js, "业务 ID 的唯一来源要在 lib.js"
+def test_overlay_dark_background_uses_css_tokens():
+    """封面覆盖件的暗底色要有单一来源。
+
+    2026-11-22 审查发现:rgba(20,21,24,…) 在 main.css 里硬编码 9 处,
+    改一次要动 9 个点。现在统一走 --overlay-rgb / --overlay-bg 令牌,
+    数值逐个保持原样(视觉零变化)。
+    """
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    body = css[css.index(":root{"):]
+    # 必须是逗号分隔:引用处是 rgba(var(--overlay-rgb),.72) 这种逗号语法,
+    # 变量值写成空格分隔会让整条 background 失效 → 覆盖件底色全透明
+    # (2026-11-22 实测踩过:播放量/点赞/时长都变成透明背景白字)。
+    assert "--overlay-rgb:20, 21, 24" in body, "暗底色要有令牌化的唯一来源(逗号分隔)"
+    assert "--overlay-rgb:20 21 24" not in body, \
+        "空格分隔的令牌值配 rgba(逗号语法) 会让声明失效"
+    assert "--overlay-bg:" in body, "覆盖件底色要有语义令牌"
+    # 注释里出现色值字面量是正常的(说明来历),只查真正的规则
+    import re
+    rules = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    leftovers = [line for line in rules.splitlines()
+                 if "rgba(20,21,24" in line and "--overlay" not in line]
+    assert not leftovers, f"不应再有裸写的 rgba(20,21,24,…): {leftovers}"
+def test_follow_chip_state_update_is_single_pass():
+    """关注状态回写不能对每个 UP 都做一次全文档查询。
+
+    2026-11-22 审查发现:applyToDom 每个 mid 都做一次全页 querySelectorAll,
+    三十张卡就是三十次全页扫描。现在一次收集 mid → 胶囊列表再回写。
+    """
+    follow_js = (_js_dir() / "follow.js").read_text(encoding="utf-8")
+    assert "function collectChipsByMid" in follow_js, \
+        "要一次收集 mid → 胶囊列表"
+    refresh_body = _js_func_body(follow_js, "refreshFollowChips")
+    assert "collectChipsByMid" in refresh_body, \
+        "批量刷新要复用收集好的映射,而不是逐个 mid 查全文档"
+    assert "applyToDom(mid," not in refresh_body, \
+        "批量刷新里不应再逐 mid 调 applyToDom(每次都全文档查询)"
+def test_player_online_session_generation_guards():
+    """在线会话竞态:响应只属于发起它的那一代会话(遗留项 24)。
+
+    回归(2026-11-23 审查):applyPayload 只守 currentMode !== 'online'——
+    用户关掉播放器立刻打开另一个视频时,旧会话的解析响应落地成新会话的
+    档位与 token;解析 fetch 没有 AbortController,旧请求继续跑、旧响应
+    继续抢;playOnlineAt 每次 append loadedmetadata 监听却不摘旧的,
+    快速换档监听越叠越多,旧 onReady 还会往新 src 上 seek。
+    修法=会话代号(每次打开递增)+ 会话级 abort + 监听先摘后挂。
+    """
+    src = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "let onlineSessionSeq = 0;" in src, "必须有会话代号声明"
+    assert "let onlineSessionAbort = null;" in src, "必须有会话级中止器"
+
+    open_body = _js_func_body(src, "openOnlinePlayer")
+    assert "++onlineSessionSeq" in open_body, "每次打开必须递增会话代号"
+    assert "new AbortController()" in open_body, "打开新会话要建中止器"
+    assert "abort()" in open_body, "打开新会话要中止上一代在途请求"
+    assert "seq !== onlineSessionSeq" in open_body, \
+        "响应落地前必须核对会话代号"
+
+    play_body = _js_func_body(src, "playOnlineAt")
+    assert "onlineOnReady" in play_body, \
+        "loadedmetadata 监听必须先摘旧再挂新,不许越叠越多"
+
+    recover_body = _js_func_body(src, "recoverOnlineStream")
+    assert "onlineSessionSeq" in recover_body, \
+        "断流自恢复同样只属于当前会话"
+
+    close_body = _js_func_body(src, "closeLocalPlayer")
+    assert "onlineSessionAbort" in close_body and "abort()" in close_body, \
+        "关闭播放器要中止在途解析请求"
+    assert "onlineSessionSeq += 1" in close_body, \
+        "关闭后旧会话的迟到响应必须全部作废"
+def test_search_results_belong_to_current_page():
+    """跨页竞态:搜索响应落地必须核对发起页与轮次(遗留项 25)。
+
+    回归(2026-11-23 审查):runSearch 的落地检查只校验顶栏输入框的词,
+    不校验「现在还在不在发起页」。首页搜索在途时切页(如 downloads 等不
+    清空顶栏输入的页面),响应落地后 active={page:'home'}、home 的
+    apply 走 replaceItems 写全局列表再渲染当前活动页——别的页面被铺上
+    首页的搜索结果。修法=轮次代号+发起页核对,退出搜索态/换页时中止
+    在途请求。
+    """
+    src = (_js_dir() / "search.js").read_text(encoding="utf-8")
+    assert "let searchSeq = 0;" in src, "必须有轮次代号声明"
+    body = _js_func_body(src, "runSearch")
+    assert "++searchSeq" in body, "每轮搜索必须递增代号"
+    assert "seq !== searchSeq" in body, "落地前必须核对轮次"
+    assert "pageName !== currentPage()" in body, \
+        "落地前必须核对发起页仍是当前活动页"
+
+    exit_body = _js_func_body(src, "exitSearch")
+    assert "abort()" in exit_body, "退出搜索态要中止在途请求"
+
+    lib_src = (_js_dir() / "lib.js").read_text(encoding="utf-8")
+    assert "isSearchMode(state.mode)) exitSearch" not in lib_src, \
+        "goPage 必须无条件走 exitSearch(在途请求也要中止),不能只在搜索态才走"
+def test_app_icon_assets_exist_and_are_vector_first():
+    """应用图标资产要齐,且源文件是矢量(小尺寸不糊)。
+
+    2026-11-22:顶栏 logo 原是 2px 细描边小电视,30px 下细碎发虚。
+    改为手写矢量 packaging/icon.svg,同一份源文件出 16px–1024px 全尺寸。
+    """
+    import os as _os
+    base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+
+    svg_path = _os.path.join(base, "packaging", "icon.svg")
+    assert _os.path.isfile(svg_path), "图标矢量源文件要在 packaging/icon.svg"
+    svg = open(svg_path, encoding="utf-8").read()
+    assert "<svg" in svg and "viewBox" in svg, "源文件要是矢量 SVG"
+    assert "#fb7299" in svg, "图标要用 B 站粉做品牌色"
+
+    for name in ("icon.icns", "icon.ico"):
+        path = _os.path.join(base, "packaging", name)
+        assert _os.path.isfile(path), f"打包需要的 {name} 要提交进仓库"
+        assert _os.path.getsize(path) > 1000, f"{name} 看起来是空文件"
+
+    assert _os.path.isfile(_os.path.join(base, "static", "icons", "app-icon.png")), \
+        "界面用的图标 PNG 要在"
+
+    # 顶栏 logo 用的是同一套字形,不能再是旧的细描边版本
+    html = _tpl()
+    assert "M7.55 7.92" in html, "顶栏 logo 要换成新的小电视字形"
+    assert 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"' not in \
+        html.split('class="logo"')[1][:600], "顶栏 logo 不该再是旧的细描边版本"
+def test_desktop_shell_keeps_running_after_window_close():
+    """桌面壳:关窗口要收进后台,不能退出进程。
+
+    2026-11-22 用户报障:点左上角关闭会弹崩溃报错,而且应用就死了——
+    但这东西本质是监控器,关窗口不该停掉下载与追更。
+    """
+    import os as _os
+    base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    src = open(_os.path.join(base, "desktop.py"), encoding="utf-8").read()
+
+    # macOS 上 pystray 只能用 run_detached():run() 会再跑一次 NSApp.run(),
+    # 和 pywebview 的事件循环撞车 → SIGTRAP 直接崩(实测踩过)。
+    assert "run_detached()" in src, "macOS 托盘必须用 run_detached(),不能起第二个事件循环"
+    assert "tray.run(" not in src, "tray.run() 会和 pywebview 抢 NSApp 主循环"
+
+    # 关闭处理器必须是「隐藏 + 返回 False」
+    assert "def make_closing_handler(window, state):" in src, \
+        "关闭逻辑要抽成可测函数"
+    assert "window.hide()" in src, "关窗口要隐藏窗口而不是退出进程"
+    assert 'state.get("quitting")' in src, "托盘里的「退出应用」才允许真的关掉"
+
+    # 关窗口要最小化(留个能回来的入口),不能藏得凭空消失
+    assert "window.minimize()" in src, "关窗口应最小化到 Dock,用户点 Dock 图标就能回来"
+    assert "window.hide()" in src, "最小化不可用时才回退到隐藏"
+
+    # 再双击一次要能打开窗口,而不是弹「已有另一个实例在运行」
+    assert "def _open_client_window(" in src, "已有实例时要有「只开窗口」的客户端模式"
+    assert "return _open_client_window()" in src, "单实例锁冲突时走客户端模式"
+    assert "def read_instance_port(" in src, "客户端要能读到已有实例的端口"
+    assert "write_instance_info(port)" in src, "主实例要记录自己的端口"
+
+    # 退出入口:界面里能点,不靠猜菜单栏图标
+    assert "def watch_quit_request(" in src, "桌面壳要盯着退出请求"
+    assert "quit.request" in src, "退出请求走数据目录里的标记文件"
+
+    # 页头要真正贴顶,而且读起来是「一条栏」而不是浮在内容上的一条
+    css = (_js_dir().parent / "css" / "main.css").read_text(encoding="utf-8")
+    assert "padding:0 var(--content-px) 130px" in css, \
+        "内容区的顶部留白要归零(否则 .page 被顶下去,sticky 页头只能钉在半空)"
+    head_rule = css[css.index(".page-head{"):css.index(".page-head{") + 420]
+    assert "position:sticky" in head_rule, "页头要吸顶"
+    assert "background:var(--card)" in head_rule, \
+        "页头背景要与顶栏同色,读起来是「一条栏」而不是浮在内容上的灰带"
+    assert "border-bottom:1px solid var(--line)" in head_rule, "页头要有底部分隔线"
+    assert "calc(-1 * var(--content-px))" in head_rule, \
+        "页头要铺满内容区可见宽度,两侧不露底"
+    assert "padding:var(--content-pt) var(--content-px)" in head_rule, \
+        "顶部留白要由页头自己的 padding 承担,自然位置与吸顶位置才一致(否则滚动时会往上跳一下)"
+    html = _tpl()
+    assert 'id="app-exit-row"' in html, "账号抽屉里要有「退出应用」这一行"
+    assert "quitApp()" in html, "退出按钮要能点"
+    assert "export async function quitApp(" in open(
+        _os.path.join(base, "static", "js", "settings.js"), encoding="utf-8").read(), \
+        "前端要有 quitApp 实现"
+
+    # 后端:打包版才允许通过接口退出
+    app_src = open(_os.path.join(base, "app.py"), encoding="utf-8").read()
+    assert '@app.route("/api/app/quit"' in app_src, "要有退出应用的接口"
+    assert "not_packaged" in app_src, "源码运行模式不允许接口退出(Ctrl-C 才是对的)"
+    assert '@app.route("/api/app/info")' in app_src, "前端要能知道自己是不是打包版"
+def test_downloads_card_offers_redownload_for_failed_task():
+    """失败/中断的任务卡上要有一枚「重新下载」钮,并挂到全局桥。"""
+    html = _tpl()
+    assert "redownloadTask" in html, "重新下载函数必须存在"
+    assert "重新下载" in html, "失败任务卡必须有「重新下载」入口"
+    assert "redownloadTask: downloads.redownloadTask" in html, \
+        "内联 onclick 需要全局桥挂载"
+    assert "'failed', 'interrupted', 'cancelled'" in html, \
+        "只有终态失败类任务才给重新下载"
+def test_player_audio_drift_soft_correction():
+    """音画同步要软纠偏:小偏差用倍速微调追,超阈值才硬 seek。
+
+    背景(2026-11-24 播放卡顿复盘):实测 B 站下发 CDN 节点有 0.6-2s 的流中
+    停顿,撞上浏览器缓冲低位就视频 underrun;原实现偏差超 0.25s 就硬 seek
+    音轨,每次 underrun 都放大成「画面停 + 声音跳」的双重卡顿感。改为
+    0.25-0.6s 用 1±0.15 的倍速微调悄悄追平,0.6s 以上才硬 seek。
+    """
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "DRIFT_SOFT = 0.25" in player_js, "软纠偏下限 0.25s(区间内不动)"
+    assert "DRIFT_TOLERANCE = 0.6" in player_js, "硬 seek 阈值放宽到 0.6s"
+    body = _js_func_body(player_js, "syncAudioToVideo")
+    assert "DRIFT_SOFT" in body and "DRIFT_TOLERANCE" in body, \
+        "纠偏逻辑要区分软区间与硬 seek"
+    assert "playbackRate" in body, \
+        "软区间要用倍速微调追平,不再直接跳变"
+    assert body.count("currentTime = v.currentTime") == 1, \
+        "硬 seek 只留在超阈值分支"
+    # 倍速微调必须以用户倍速为基准,不能覆盖用户档位
+    assert "SPEED_KEY" in body, "微调基准要读用户倍速档位"
+def test_player_buffering_diagnostics_reported():
+    """播放器要把 waiting/stalled 上报服务端,断卡顿能按时刻对日志。
+
+    CDN 节点的间歇停顿不产生任何服务端日志;不上报就只能开 devtools 蹲点。
+    上报走 /api/client-log,失败静默,节流防刷屏。
+    """
+    player_js = (_js_dir() / "player.js").read_text(encoding="utf-8")
+    assert "/api/client-log" in player_js, "埋点要落到 /api/client-log"
+    diag = _js_func_body(player_js, "reportPlaybackEvent")
+    assert "catch" in diag, "上报失败必须静默,不能影响播放"
+    wire_body = _js_func_body(player_js, "wireVideoEvents")
+    assert "'waiting'" in wire_body and "'stalled'" in wire_body, \
+        "video 的 waiting/stalled 要挂上报"
+    assert "'playing'" in wire_body, "恢复播放要报一条带卡顿时长的 resume"
