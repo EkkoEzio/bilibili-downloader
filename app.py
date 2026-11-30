@@ -1524,6 +1524,11 @@ def task_reveal(task_id):
     return jsonify({"ok": True, "found": False})
 
 
+# 在线解析的发起原因(打点用):悬停预热 / 静默预热 / 用户点击 / 断流恢复。
+# 与前端 static/js/player.js 的 PARSE_REASONS 保持一致。
+_PARSE_REASONS = frozenset({"hover", "warm", "play", "recover"})
+
+
 @app.route("/api/online/qualities")
 @api_errors
 def online_qualities():
@@ -1534,6 +1539,18 @@ def online_qualities():
     """
     url = _string(request.args.get("url"), "url", required=True,
                   max_length=_MAX_TEXT_LENGTH)
+    # reason:这次解析是谁发起的(2026-11-30 TECH-14 打点)。前端区分
+    # 悬停预热 / 静默预热 / 用户点击 / 断流恢复——没有它就回答不了
+    # 「静默预热占了多少请求」。
+    #
+    # 白名单外的值归一化成空串而**不报错**:打点参数不该让正常播放失败。
+    # 缺省也按空串(语义「未标注」),**不默认成 play**——否则没打点的请求
+    # 会被算成用户点击量,污染统计。绝不拼进发给 B 站的 params。
+    reason = _string(request.args.get("reason"), "reason", max_length=16)
+    if reason not in _PARSE_REASONS:
+        reason = ""
+    if reason:
+        log.info("在线解析 reason=%s", reason)
     # 2026-11-23 审查(遗留项 21):子串检查挡不住 https://evil.com/?x=
     # bilibili.com 一类绕过;generic 提取器又允许任意站点出 formats,下游
     # token 代理会变成任意 URL 读回。改为 urlparse+hostname 白名单。
@@ -1704,6 +1721,48 @@ def app_info():
         "ffmpeg": _ffmpeg_info(),
         "python_version": platform.python_version(),
     })
+
+
+@app.route("/api/app/update-check")
+@api_errors
+def app_update_check():
+    """检查 GitHub 上有没有新版本(TECH-17 · 产品方案 PROD-16)。
+
+    **独立的路由,不做成 ``/api/app/info`` 的一部分**:检查更新是用户
+    主动点按钮触发的动作,挂到 info 上等于每次打开诊断面板就打一次外网。
+    只有点击才出网,平时零出站。
+
+    失败也回 200 + ``{"ok": false, "reason": ...}``:用户点一下按钮不该
+    看到「服务器处理失败」——那既不像错误信息,也没告诉用户下一步做什么。
+    真实原因在 ``reason`` / ``message`` 里,由前端翻译成文案。
+
+    实现全部委托给 ``update_check`` 模块:目标主机写死、请求不带任何
+    凭据与本机信息、结果缓存 1 小时、**不经 B 站的 request_governor**
+    (它的冷却不区分目标主机,GitHub 的一次 429 会被当成 B 站限流)。
+    """
+    # 模块在路由里 import(而不是顶层):打包白名单是显式清单
+    # (scripts/build_local.sh 的暂存清单),漏收一个模块不该让整个
+    # 应用起不来——只在用户真的点「检查更新」时才需要它。
+    try:
+        import update_check
+    except ImportError as exc:  # noqa: BLE001 - 打包漏收模块时的降级
+        log.warning("检查更新模块不可用:%s", exc)
+        return jsonify({
+            "ok": False,
+            "update_available": False,
+            "current_version": _app_version(),
+            "latest_version": "",
+            "latest_is_prerelease": False,
+            "release_url": "",
+            "reason": "unavailable",
+            "message": "当前安装包缺少检查更新组件，无法检查",
+            "checked_at": int(time.time()),
+            "from_cache": False,
+            "retry_after_seconds": 0,
+        })
+
+    result = update_check.check_for_update(local_version=_app_version())
+    return jsonify(result)
 
 
 @app.route("/api/health")

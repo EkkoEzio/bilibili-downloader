@@ -44,6 +44,18 @@ const RECOVER_COOLDOWN_TIP = '播放反复中断,请重新打开这个视频';
    失效;长会话里点到几十分钟前预热过的卡,先撞 token 过期再靠自愈,
    白耗一次恢复额度。条目带时间戳,超过 PREFETCH_TTL_MS 就重新预热。 */
 const PREFETCH_TTL_MS = 20 * 60 * 1000;  // 预热条目 20 分钟过期
+/* 解析打点(2026-12-01 TECH-14):服务端日志按 reason 聚合,才能回答
+   「静默预热占了多少解析请求」。取值是固定词表,不含任何凭据/标题/
+   ID——它会原样出现在访问日志里,白名单之外的词一律不发出。
+   hover=鼠标悬停播放键;warm=渲染后静默预热;play=用户点播放;
+   recover=播放中断流后自动恢复。 */
+const PARSE_REASONS = ['hover', 'warm', 'play', 'recover'];
+/* 拼解析 URL:只接受白名单里的 reason,其它一律不发(防止调用方把任意
+   字符串塞进查询串——那既是日志注入面,也是无意义的上游请求)。 */
+function parseUrl(url, reason) {
+  const suffix = PARSE_REASONS.includes(reason) ? `&reason=${reason}` : '';
+  return `/api/online/qualities?url=${encodeURIComponent(url)}${suffix}`;
+}
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M14 8.5a4 4 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 const MUTE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M16 9l5 5M21 9l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 
@@ -755,7 +767,7 @@ function recoverOnlineStream() {
   const seq = onlineSessionSeq;
   const signal = onlineSessionAbort ? onlineSessionAbort.signal : undefined;
   setTip('播放中断,正在自动恢复…');
-  fetch(`/api/online/qualities?url=${encodeURIComponent(url)}`,
+  fetch(parseUrl(url, 'recover'),
          { headers: { Accept: 'application/json' }, signal })
     .then(r => r.json())
     .then((payload) => {
@@ -804,8 +816,9 @@ export function openOnlinePlayer(url, meta = {}) {
 
   // 悬停时可能已经预解析过,这里优先复用,省掉等待。
   // 过期的预热条目不复用(会先撞 token 过期),直接重新请求。
+  // reason=play:这次解析由用户点击发起(2026-12-01 TECH-14 打点)。
   const requestQualities = () =>
-    fetch(`/api/online/qualities?url=${encodeURIComponent(url)}`,
+    fetch(parseUrl(url, 'play'),
           { headers: { Accept: 'application/json' }, signal }).then(r => r.json());
   const pending = prefetchEntry(url);
   const request = pending ? pending.task : requestQualities();
@@ -966,11 +979,15 @@ function prefetchEntry(url) {
   return entry;
 }
 
-function prefetchOnline(url) {
+/* 预热一条 URL。reason 说明「这次请求为什么发起」,会进服务端访问日志
+   (2026-12-01 TECH-14):hover=悬停触发,warm=静默预热触发。
+   复用已有新鲜条目时不再发请求——请求只有一条,归属由发起它的那次决定,
+   所以日志里的 reason 永远对应真正产生这条上游请求的动作。 */
+function prefetchOnline(url, reason) {
   if (!url) return null;
   const fresh = prefetchEntry(url);
   if (fresh) return fresh.task;
-  const task = fetch(`/api/online/qualities?url=${encodeURIComponent(url)}`,
+  const task = fetch(parseUrl(url, reason),
     { headers: { Accept: 'application/json' } })
     .then((response) => response.json())
     .catch(() => {
@@ -988,13 +1005,15 @@ function prefetchOnline(url) {
 
 document.addEventListener('pointerenter', (event) => {
   const button = event.target.closest?.('.vi-play-main[data-play-online]');
-  if (button) prefetchOnline(button.dataset.playOnline || '');
+  if (button) prefetchOnline(button.dataset.playOnline || '', 'hover');
 }, true);
 
 /* 静默预热:一页只做前几张(首屏可见的那些),串行、间隔 400ms。
-   每次解析是一次完整 yt-dlp 提取(秒级 CPU 大户),并发多了会把整个
-   Flask 进程拖慢——实测 6 个预热并发能把一次搜索堵到 23s(2026-11-17)。
-   所以同一时间只放行 1 个在途解析,上一个完成(或失败)才发下一个。 */
+   自直连快速路径上线后,一次预热解析是 view + playurl 两个轻接口
+   (合计约 0.5s),不再是完整 yt-dlp 提取;但它仍然要打 B 站上游,
+   并发多了会把整个 Flask 进程拖慢——实测 6 个预热并发能把一次搜索
+   堵到 23s(2026-11-17)。所以同一时间只放行 1 个在途解析,上一个
+   完成(或失败)才发下一个。 */
 const WARM_LIMIT = 6;
 const WARM_GAP_MS = 400;
 const MAX_INFLIGHT_WARM = 1;
@@ -1010,8 +1029,8 @@ function activePageName() {
   return name || '';
 }
 
-/* 丢掉预热队列:切页后继续为上一页的封面发解析就是白烧 CPU(每次解析是
-   秒级的 yt-dlp 提取),而用户已经不看那些卡了(2026-11-30 TECH-10)。 */
+/* 丢掉预热队列:切页后继续为上一页的封面发解析就是白烧上游请求
+   (每次预热都要打 B 站),而用户已经不看那些卡了(2026-11-30 TECH-10)。 */
 export function cancelWarmQueue() {
   warmQueue = [];
   if (warmTimer) { clearTimeout(warmTimer); warmTimer = null; }
@@ -1040,7 +1059,7 @@ export function warmVisibleCovers() {
     const url = warmQueue.shift();
     if (!url) { warmQueue = []; warmTimer = null; return; }
     warmInflight += 1;
-    const task = prefetchOnline(url);
+    const task = prefetchOnline(url, 'warm');
     if (task && typeof task.finally === 'function') {
       task.finally(() => { warmInflight -= 1; });
     } else {
