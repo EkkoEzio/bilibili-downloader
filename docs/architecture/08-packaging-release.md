@@ -139,6 +139,23 @@ pytest 用 Node 驱动 `tests/js_runner/*.mjs`（零 npm 依赖，Node 18+ 原�
 
 ### 6.1 一键脚本
 
+`scripts/release.sh` 的顺序（每一步都是闸门）：
+
+1. **前置校验**：版本号格式、不等于当前版本、工作区干净、本地 tag 不存在。
+2. **跑全量测试**（新增）：红则中止，且**不改任何文件**。解释器定位沿用仓库口径（`BD_PYTHON` → `.venv/bin/python` → PATH 上的 `python3`），没有 pytest 时明确报错而不是让命令炸在无关的 ModuleNotFoundError 上。**放在 bump 之前**：此时仓库还是上一版状态，红的用例说明改动本身有问题。
+3. **切版本 + 重建未发布段**（合并成一个原子操作）：`## [未发布]` → `## [vX.Y.Z] - 日期`，并在顶部重建新的未发布段。不重建的话，下次发版会在「找不到未发布段」处退出——而那正是准备发版时。另有两道显式失败：未发布段不在顶部（会让版本段乱序，直接破 `test_docs.py`）、未发布段只有占位（等于没写）。
+4. 写 `VERSION`、补 CHANGELOG 底部链接引用、同步 README 横幅。
+5. **同步 iss，匹配不到即失败**（不再是静默正则）：多行匹配也报错——不知道该改哪行。
+6. **切完复核 `tests/test_docs.py`**（新增）：针对「版本号落地造成的漂移」，与第 2 步分工不同。
+7. commit → tag → **`git push --atomic origin main "vX.Y.Z"`**（替换原来的分两步推）。
+
+**为什么要原子推送**：分两步推时，第二步失败意味着提交已在远端 main、tag 还在本地，重跑会被「版本号与当前版本相同」拦住，人只能自己去 remote 收拾残局。`--atomic` 让「要么都成要么都不成」。失败时脚本打印 4 条恢复步骤（服务端不支持 `--atomic` 时怎么分两步推、怎么重推、怎么彻底放弃、本地 VERSION 已变怎么复位）。
+
+**演练参数**：`--dry-run`（只打印 diff，不写文件不跑测试不碰 git）、`--no-git`（改文件但不提交/打 tag/推送）、`--skip-tests`（只允许配 `--no-git`）。
+
+**Release 物料自动生成**：`scripts/release_notes.py` 从 CHANGELOG 对应版本段取正文，标题取该段第一个加粗短语拼成「vX.Y.Z · 一句话」（无加粗短语时依次兜底到第一条列表项 → 固定文案，绝不返回空标题）。CI 的 release job 调用它并把结果传给 action；`generate_release_notes: true` 保留——action 会把 GitHub 自动 notes 拼在我们的 body 之后，最终正文是「人工可读的 CHANGELOG 段在前 + 机器生成的变更清单在后」。逻辑抽成纯函数模块，CI 与本地测试共用同一份，不在 workflow 里再抄一遍正则。
+
+
 ```bash
 scripts/release.sh            # 次版本号 +1
 scripts/release.sh 2.9.1      # 指定版本

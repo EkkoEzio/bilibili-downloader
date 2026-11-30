@@ -195,6 +195,25 @@ jobs:
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
           echo "发布 tag: v${VER}"
 
+      # Release 的标题与正文从 CHANGELOG 的对应版本段自动生成。
+      #
+      # 为什么不再靠人工补:release.sh 切完版本后 CHANGELOG 里就有这一版的
+      # 正文段,标题取该段第一个加粗短语拼成「vX.Y.Z · 一句话」。v2.12.0
+      # 实测漏过一次(标题是空的、正文只有 Full Changelog 链接)。
+      #
+      # 版本号沿用上一步算出的 tag(v${VER}),不重新读 VERSION——免得
+      # 「对账用 A、发布用 B」的裂缝。逻辑在 scripts/release_notes.py
+      # (纯函数,本地测试与 CI 共用同一份,不在 workflow 里再抄一遍正则)。
+      - name: 生成 Release 标题与正文
+        id: notes
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          python3 scripts/release_notes.py notes "${TAG#v}" \
+            --root "$GITHUB_WORKSPACE" \
+            --github-output "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -209,6 +228,12 @@ jobs:
           # 手动触发(workflow_dispatch)时 ref 是分支、没有 tag,不给
           # tag_name 会发布失败;tag 触发时直接用同一个 vX.Y.Z。
           tag_name: ${{ steps.ver.outputs.tag }}
+          # generate_release_notes 保持 true:action 会把 GitHub 自动生成的
+          # notes 拼在我们的 body 后面(源码 prepareReleaseMutation:
+          # releaseParams.body = `${body}\n\n${releaseNotes.data.body}`),
+          # 最终正文是「CHANGELOG 段正文在前 + 机器生成的变更清单在后」。
+          name: ${{ steps.notes.outputs.title }}
+          body: ${{ steps.notes.outputs.body }}
           files: |
             artifacts/*.dmg
             artifacts/*.exe
