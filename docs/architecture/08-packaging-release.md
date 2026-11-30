@@ -54,19 +54,26 @@ ARCH=x64    scripts/build_local.sh     # Windows（Git Bash）
 步骤：
 
 1. **暂存**：只复制运行时文件 + `templates/` + `static/` + `packaging/` 到 `/tmp/bili-build-*`；`data/`、`docs/`、`tests/`、`scripts/` 连「被打包的机会」都没有。
-2. **独立构建 venv**：`$STAGE/.venv-build`，不碰项目运行时 venv（往运行时 venv 装包会打断正在跑的服务）。
-3. **PyInstaller**：`packaging/bilibili.spec`（onedir / app bundle）。
-4. **隐私扫描**：`packaging/scan_artifact.py`，失败即构建失败。
-5. **收集**：复制到 `dist/`。
-6. **平台安装包**：mac 出 dmg（含 Applications 软链）+ pkg（`pkgbuild` + `productbuild`）；Windows 出 Inno Setup exe（未装 `iscc` 则跳过，直接分发目录）。
+2. **暂存源码树扫描**：对「会进包的那部分」跑文本层扫描（编译**之前**）。PyInstaller 会匿名化 `co_filename` 再压缩，产物里的自家源码字符串完全不可见——不单独扫这一层，源码里硬编码的家目录路径会随包发布而无人察觉。
+3. **canary 自检**：临时生成一个含家目录样式路径的文件，断言扫描器非零退出。证明扫描器真的会失败，不是空转。canary 用完即删，不进仓库与产物。
+4. **独立构建 venv**：`$STAGE/.venv-build`，不碰项目运行时 venv（往运行时 venv 装包会打断正在跑的服务）。
+5. **PyInstaller**：`packaging/bilibili.spec`（onedir / app bundle）。
+6. **隐私扫描**：`packaging/scan_artifact.py`，失败即构建失败。
+7. **收集**：复制到 `dist/`。
+8. **平台安装包**：mac 出 dmg（含 Applications 软链）+ pkg（`pkgbuild` + `productbuild`）；Windows 出 Inno Setup exe（未装 `iscc` 则跳过，直接分发目录）。
 
 **为什么必须暂存编译**：`.pyc` 的 `co_filename` 记录编译时源码路径。直接在家目录打包，产物里就有 `/Users/<name>/...`。扫描器会命中，构建失败——这是故意的。
 
 ## 4. 隐私扫描
 
-`packaging/scan_artifact.py` 三层：
+`packaging/scan_artifact.py` 分两个入口：
 
-1. **禁止路径清单**：产物里出现 `data/`、`tests/`、`docs/`、`artifacts/` 等 → 失败。
+- `--source-tree`：扫暂存源码树（**编译前**）+ 容器资源（pkg 的安装向导资源等，它们不在 `.app` 里，产物扫描看不见）。
+- 默认：扫产物目录。
+
+两个入口共用的三层：
+
+1. **禁止路径清单**：产物里出现 `data/`、`tests/`、`docs/`、`artifacts/` 等 → 失败。禁入分两层：本项目私有名**任意层级**匹配；上游合法通用名（`README.md` / `build` / `dist`）只限产物根。
 2. **文本关键词**：家目录名、真实账号指纹、真实 UP UID、Cookie 片段等。关键词**从构建机环境动态推导**（读 `data/` 与 `$HOME`），不写死在仓库。
 3. **二进制字符串**：扫描 `.pyc` 与可执行文件里的路径/关键词。
 

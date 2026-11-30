@@ -38,8 +38,10 @@ fi
 
 # ---- 1. 把源码复制到干净的临时目录 ----
 STAGE="$(mktemp -d "/tmp/bili-build-${ARCH}-XXXXXX" 2>/dev/null || mktemp -d)"
+CANARY_DIR=""
 cleanup() {
   cd "$ROOT" 2>/dev/null || true
+  [[ -n "$CANARY_DIR" ]] && rm -rf "$CANARY_DIR" 2>/dev/null || true
   rm -rf "$STAGE" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -59,6 +61,46 @@ done
 cp -R "$ROOT/templates" "$ROOT/static" "$STAGE/"
 cp -R "$ROOT/packaging/." "$STAGE/packaging/"
 if [[ -d "$ROOT/packaging/bin" ]]; then cp -R "$ROOT/packaging/bin" "$STAGE/packaging/"; fi
+
+# ---- 1b. 暂存源码树扫描(编译之前)----
+#
+# 为什么必须在编译前扫:PyInstaller 对 PYZ 条目先匿名化 co_filename,
+# 再逐条 zlib 压缩,所以产物里**看不见**自家源码的任何字符串
+# (实测 BD_DATA_DIR 这类自有字符串在产物主程序里 0 命中)。
+# 源码里硬编码的家目录路径会随包发布,而扫描器对自家代码完全失明。
+#
+# 这一层扫的是「暂存目录里会被打进包的东西」:根目录 *.py(进 PYZ)
+# 与 templates/ static/(spec 的 datas 白名单,原样进包)。
+# 暂存目录本身已是不含个人信息的临时目录,但它是从仓库复制的——
+# 仓库里若有硬编码路径,就该在这里被拦下。
+echo "==> 暂存源码树隐私扫描(编译前)"
+"$PYTHON" "$STAGE/packaging/scan_artifact.py" "$STAGE" --source-tree \
+    --data-dir "$ROOT/data" --project-dir "$ROOT"
+
+# ---- 1c. 扫描器自检(canary)----
+#
+# CI 上没有 data/(它不入库),动态推导出来的关键词接近空集,
+# 扫描器可能「什么都没扫就通过」——空转的绿灯比红灯更危险。
+# 所以造一个 canary:临时放一个含「家目录样式路径」的文件,
+# 断言扫描器**非零退出**。
+#
+# 本机与 CI 都跑:本机有 data/ 时关键词是真实推导出来的,canary 同样要跑
+# (证明扫描器确实会失败,而不是只在 CI 上假装失败)。
+#
+# canary 临时生成、用完即删:不进仓库、不进产物、不进暂存目录。
+echo "==> 扫描器自检(canary)"
+CANARY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bd-canary-XXXXXX" 2>/dev/null || mktemp -d)"
+# 用一个明显是「假的」家目录路径:不指向任何真实用户。
+printf 'LEAK = "/Users/canary-probe-user/Desktop/secret"\n' > "$CANARY_DIR/probe.txt"
+if "$PYTHON" "$STAGE/packaging/scan_artifact.py" "$CANARY_DIR" \
+    --project-dir "$ROOT" >/dev/null 2>&1; then
+  echo "错误:扫描器自检失败——canary 含家目录样式路径,扫描器却返回 0(扫描空转)" >&2
+  exit 1
+fi
+echo "    canary 已按预期被拦下"
+# canary 用完即删:不留文件、不进仓库、不进产物。
+rm -rf "$CANARY_DIR" 2>/dev/null || true
+CANARY_DIR=""
 
 # ---- 2. 构建依赖(装进独立的构建 venv,不碰项目运行时 venv) ----
 # 之前直接往 $ROOT/.venv 里装打包依赖:那正是开发/日常运行用的环境,
@@ -87,10 +129,13 @@ if [[ ! -d "$APP_BUNDLE" && ! -d "$ONEDIR" ]]; then
 fi
 
 # ---- 4. 产物隐私扫描(失败即构建失败) ----
+# --project-dir:打包时 cwd 是暂存目录(名字随机),拿不到真正的仓库名,
+# 显式指仓库根才能把「仓库名硬编码在源码里」这类泄露拦下。
 echo "==> 产物隐私扫描"
 for target in "$APP_BUNDLE" "$ONEDIR"; do
   [[ -d "$target" ]] || continue
-  "$BUILD_PY" "$STAGE/packaging/scan_artifact.py" "$target" --data-dir "$ROOT/data"
+  "$BUILD_PY" "$STAGE/packaging/scan_artifact.py" "$target" \
+      --data-dir "$ROOT/data" --project-dir "$ROOT"
 done
 
 # ---- 5. 输出到 dist/ ----

@@ -3,6 +3,7 @@ import inspect
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -4924,8 +4925,17 @@ def test_artifact_scanner_exists_and_blocks_forbidden_paths():
     assert "rgba" not in scan or True  # 占位:扫描脚本不做像素级判断
     assert "HOME_PATH_PATTERNS" in scan, "要扫家目录路径(开发者用户名)"
     assert "data_dir" in scan, "要从构建机 data/ 动态提取真实指纹与 UID"
-    # 关键词不能写死在仓库里:那等于把个人信息带进仓库
-    assert "hushen" not in scan, "扫描脚本里不能写死开发者用户名"
+    # 关键词不能写死在仓库里:那等于把个人信息带进仓库。
+    # 动态推导本机家目录名来断言(而不是把开发者用户名写进测试文件)——
+    # 通用家目录名(runner / root / user 等)不算个人信息。
+    import pathlib as _pl
+    home_name = _pl.Path.home().name
+    generic_home_names = {"runner", "runneradmin", "root", "user", "users",
+                          "home", "administrator", "admin", "guest",
+                          "ubuntu", "mac", "circleci", "docker"}
+    if home_name and home_name.lower() not in generic_home_names:
+        assert home_name not in scan, \
+            "扫描脚本里不能写死开发者用户名"
 
 
 def _load_scanner():
@@ -4953,18 +4963,20 @@ def test_artifact_scanner_covers_internal_layout(tmp_path):
     internal = app_root / "Contents" / "MacOS" / "_internal"
     leak = internal / "static" / "leak.json"
     leak.parent.mkdir(parents=True)
-    leak.write_text('{"p": "/Users/hushen/Desktop/secret"}', encoding="utf-8")
+    home_path = f"/Users/{Path.home().name}"
+    leak.write_text(f'{{"p": "{home_path}/Desktop/secret"}}', encoding="utf-8")
     blob = internal / "static" / "blob"
     # 可打印占比要低于 is_probably_text 的 0.85 阈值,否则二进制层会把它当
     # 文本文件跳过(文本层覆盖)——测的就是二进制层,不能让它溜走。
-    blob.write_bytes(b"\x00\xff" * 20 + b"path=/Users/hushen/token" + b"\x00" * 20)
+    blob.write_bytes(b"\x00\xff" * 20
+                     + f"path={home_path}/token".encode() + b"\x00" * 20)
 
     mod = _load_scanner()
-    text_problems = mod.scan_text(app_root, ["/Users/hushen"], [])
+    text_problems = mod.scan_text(app_root, [home_path], [])
     assert text_problems, \
         "_internal 下的自家文本文件必须被文本层扫描(家目录路径或关键词命中)"
     assert any("_internal" in p for p in text_problems)
-    binary_problems = mod.scan_binary(app_root, ["/Users/hushen"])
+    binary_problems = mod.scan_binary(app_root, [home_path])
     assert binary_problems, "_internal 下的无后缀二进制文件必须被二进制层扫描"
 
 
@@ -5028,8 +5040,10 @@ def test_artifact_scanner_exempts_onedir_python_runtime(tmp_path):
 
     ours = onedir / "_internal" / "static" / "blob"
     ours.parent.mkdir(parents=True)
-    ours.write_bytes(b"\x00\xff" * 20 + b"path=/Users/hushen/token" + b"\x00" * 20)
-    assert mod.scan_binary(onedir, ["/Users/hushen"]), (
+    home_path = f"/Users/{Path.home().name}"
+    ours.write_bytes(b"\x00\xff" * 20
+                     + f"path={home_path}/token".encode() + b"\x00" * 20)
+    assert mod.scan_binary(onedir, [home_path]), (
         "自家二进制里的开发者家目录路径仍必须被拦")
 
 
@@ -5049,7 +5063,9 @@ def test_artifact_scanner_ignores_upstream_builder_home_path(tmp_path):
     assert mod.scan_binary(root, []) == [], "上游构建者家目录路径不该算泄露"
 
     mine = root / "mine"
-    mine.write_bytes(b"\x00\xff" * 20 + b"path=/Users/hushen/token" + b"\x00" * 20)
+    home_path = f"/Users/{Path.home().name}"
+    mine.write_bytes(b"\x00\xff" * 20
+                     + f"path={home_path}/token".encode() + b"\x00" * 20)
     assert mod.scan_binary(root, []), "开发者家目录路径必须照拦"
 
 
