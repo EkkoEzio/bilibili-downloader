@@ -259,6 +259,25 @@ SELFTEST_PATHS = (
     ("/api/app/info", "运行时信息"),
 )
 
+# 自检还要验「内置 ffmpeg 在不在」:打包产物带 ffmpeg 是为了合并音视频,
+# 缺了它绝大多数档位都会下载失败(2026-11-30 TECH-01)。源码形态没有内置
+# ffmpeg 目录,那一项按「不适用」跳过,不判失败——自检跑在打包产物里时
+# 才是必检项。
+def _bundled_ffmpeg_ok() -> tuple[bool, str]:
+    """内置 ffmpeg 是否就位(打包态才检查)。"""
+    try:
+        import runtime_paths
+
+        bundled = runtime_paths.bundled_bin_dir()
+    except Exception as exc:  # noqa: BLE001 - 推不出目录就当没内置
+        return True, f"推算内置 ffmpeg 目录失败:{exc}"
+    if not bundled or not bundled.exists():
+        return True, "源码形态(无内置 ffmpeg 目录),不适用"
+    exe = bundled / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if not exe.is_file():
+        return False, f"内置 ffmpeg 缺失:{exe}"
+    return True, f"内置 ffmpeg 就位:{exe.name}"
+
 
 def run_selftest_probes(port: int, paths=SELFTEST_PATHS) -> list[dict]:
     """跑一遍自检探测,返回逐项结果(可 JSON 化)。
@@ -330,11 +349,19 @@ def selftest() -> int:
     probes = run_selftest_probes(port)
     ok = all(item["ok"] for item in probes)
 
+    # 内置 ffmpeg:打包产物带它是为了合并音视频,缺了绝大多数档位下载不了。
+    # 源码形态没有内置目录 → 不适用,不判失败(2026-11-30 TECH-01)。
+    ff_ok, ff_detail = _bundled_ffmpeg_ok()
+    probes.append({"path": "bundle/bin/ffmpeg", "label": "内置 ffmpeg",
+                   "ok": ff_ok, "detail": ff_detail})
+    ok = ok and ff_ok
+
     try:
         report = config.DATA_DIR / "selftest.json"
         report.write_text(
             json.dumps({"ok": ok, "data_dir": str(config.DATA_DIR),
-                        "port": port, "probes": probes},
+                        "port": port, "probes": probes,
+                        "ffmpeg": {"ok": ff_ok, "detail": ff_detail}},
                        ensure_ascii=False),
             encoding="utf-8")
         log.info("自检报告已写入:%s", report)

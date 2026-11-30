@@ -36,6 +36,40 @@ if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
   exit 1
 fi
 
+# ---- 0. 取内置 ffmpeg(必须在暂存之前) ----
+#
+# 为什么单独一步、而且拿不到就**明确失败**:
+#   内置 ffmpeg 是音视频合并的硬依赖(几乎所有视频档位都要合并)。
+#   已发布的安装包既不带 ffmpeg 也不检测,用户跑到最后一步才看到
+#   yt-dlp 的英文原文「ffmpeg not found… --ffmpeg-location」——而
+#   --ffmpeg-location 是 GUI 用户用不了的参数。
+#   「静默跳过」正是这个 bug 当初的形态,所以这里不允许跳过:
+#   拿不到 ffmpeg 就**不构建**。
+#
+# 平台键由 ARCH 决定:构建 mac x86_64 包时不能拿 arm64 的二进制。
+case "$ARCH" in
+  arm64)   FFMPEG_PLATFORM="macosx_12_0_arm64" ;;
+  x86_64)  FFMPEG_PLATFORM="macosx_10_13_x86_64" ;;
+  x64)     FFMPEG_PLATFORM="win_amd64" ;;
+  *)
+    echo "错误:ARCH=$ARCH 无法映射到内置 ffmpeg 的平台" >&2
+    echo "      (支持: arm64 / x86_64 / x64)" >&2
+    exit 1
+    ;;
+esac
+
+echo "==> 取内置 ffmpeg(平台 $FFMPEG_PLATFORM)"
+if ! "$PYTHON" "$ROOT/scripts/fetch_ffmpeg.py" \
+      --platform "$FFMPEG_PLATFORM" --dest "$ROOT/packaging/bin"; then
+  echo "" >&2
+  echo "错误:取内置 ffmpeg 失败,构建中止。" >&2
+  echo "      安装包必须内置 ffmpeg(音视频合并的硬依赖)," >&2
+  echo "      静默跳过会重现「用户跑到最后一步才炸」的老问题。" >&2
+  echo "      常见原因:网络不通 / PyPI 上该版本被撤 / 哈希不匹配。" >&2
+  echo "      排查:python scripts/fetch_ffmpeg.py --platform $FFMPEG_PLATFORM" >&2
+  exit 1
+fi
+
 # ---- 1. 把源码复制到干净的临时目录 ----
 STAGE="$(mktemp -d "/tmp/bili-build-${ARCH}-XXXXXX" 2>/dev/null || mktemp -d)"
 CANARY_DIR=""
@@ -60,6 +94,8 @@ for item in app.py desktop.py runtime_paths.py config.py storage.py instance_loc
 done
 cp -R "$ROOT/templates" "$ROOT/static" "$STAGE/"
 cp -R "$ROOT/packaging/." "$STAGE/packaging/"
+# 内置 ffmpeg(第 0 步取的)与它的许可文本一起进暂存目录。
+# 许可文本必须进包:GPL 二进制随包分发时要附许可文本与源码获取方式。
 if [[ -d "$ROOT/packaging/bin" ]]; then cp -R "$ROOT/packaging/bin" "$STAGE/packaging/"; fi
 
 # ---- 1b. 暂存源码树扫描(编译之前)----

@@ -292,6 +292,11 @@ def _base_opts(fmt_str: str, page: int, task_id: str) -> dict:
     }
     if "+" in fmt_str or fmt_str == "best":
         opts["merge_output_format"] = "mp4"
+    # 打包形态显式告诉 yt-dlp 内置 ffmpeg 在哪(源码形态不传:没有该目录,
+    # 传一个不存在的路径会让 yt-dlp 直接放弃在 PATH 上找 ffmpeg)。
+    location = ffmpeg_location()
+    if location:
+        opts["ffmpeg_location"] = location
     if config.SAVE_COVER:
         opts["writethumbnail"] = True
     if config.SAVE_SUBTITLE:
@@ -596,6 +601,132 @@ def _redact_reason(text: str) -> str:
     return raw
 
 
+# ---------- ffmpeg 依赖:检测与可见失败(TECH-01) ----------
+
+# 缺 ffmpeg 时用户看到的是 yt-dlp 的英文原文
+# ("ffmpeg not found. Please install or provide the path using
+# --ffmpeg-location")——而 --ffmpeg-location 是 GUI 用户用不了的参数。
+# 这里给一条稳定的中文文案,三段式:发生了什么 / 影响 / 怎么办。
+FFMPEG_MISSING_MESSAGE = (
+    "系统缺少 ffmpeg,无法合并音视频。"
+    "需要合并的清晰度档位(绝大多数视频档位)会下载失败,"
+    "已经下载好的单文件不受影响。"
+    "请安装 ffmpeg 并确认它能在 PATH 里被找到"
+    "(macOS 用 brew install ffmpeg,Windows 用 winget install ffmpeg),"
+    "或改用不需要合并的档位(纯音频)。"
+)
+
+# yt-dlp 缺 ffmpeg 时抛的异常原文。用于把英文原文映射成上面那条中文。
+_FFMPEG_NOT_FOUND_MARKERS = (
+    "ffmpeg not found",
+    "ffprobe and ffmpeg not found",
+)
+
+
+def _needs_ffmpeg(fmt_str: str) -> bool:
+    """这个格式选择串要不要用 ffmpeg 合并。
+
+    yt-dlp 的 format 串里,``+`` 表示「把多个流合并成一个文件」,那是
+    DASH 音视频分离的 B 站视频的标准形态——几乎所有视频档位都要合并。
+    ``best`` 也可能解析成 bestvideo+bestaudio,同样要合并。
+
+    纯单体格式(纯音频、单文件视频)不需要 ffmpeg:yt-dlp 只是把流存成
+    一个文件,不做任何后处理。这种情况下缺 ffmpeg 不该把任务判死。
+    """
+    if not fmt_str:
+        return False
+    if "+" in fmt_str:
+        return True
+    return fmt_str == "best"
+
+
+def _is_ffmpeg_missing_error(exc: BaseException) -> bool:
+    """这个异常是不是「缺 ffmpeg」导致的。
+
+    yt-dlp 有两处会这么说:后处理器找不到 ffmpeg,以及找不到 ffprobe 且
+    ffmpeg。按消息匹配而不是按异常类型——两个异常类型都是通用的
+    PostProcessingError,类型上区分不出来。
+    """
+    message = str(exc or "").lower()
+    return any(marker in message for marker in _FFMPEG_NOT_FOUND_MARKERS)
+
+
+def ffmpeg_location() -> str | None:
+    """打包形态下内置 ffmpeg 所在目录;源码形态返回 None。
+
+    打包态的 ffmpeg 落在 ``bundle_root()/bin``(desktop.prepare_environment
+    会把该目录补进 PATH)。显式把它交给 yt-dlp 的 ``ffmpeg_location`` 更
+    稳:yt-dlp 自己也接受 PATH 上的 ffmpeg,但那个目录不一定在 PATH 里
+    (GUI 启动的 .app 拿不到用户 shell 的 PATH)。
+
+    源码形态没有该目录,返回 None——**不要**传一个不存在的路径:yt-dlp 见到
+    不存在的 ffmpeg_location 会直接放弃找 ffmpeg,反而把「PATH 上有
+    ffmpeg」的源码形态也弄坏。
+    """
+    try:
+        import runtime_paths
+
+        bundled = runtime_paths.bundled_bin_dir()
+    except Exception as exc:  # noqa: BLE001 - 推不出目录就当作没有内置
+        log.debug("推算内置 ffmpeg 目录失败:%s", exc)
+        return None
+    if not bundled:
+        return None
+    return str(bundled)
+
+
+def ffmpeg_status(refresh: bool = False) -> dict:
+    """ffmpeg 的可用性与版本:``{ok, version}``。
+
+    **这是全仓唯一的判定口径**:``/api/app/info`` 与 ``/api/health`` 返回的
+    ``ffmpeg`` 字段、以及下载前置检查,都走这一个函数——否则会出现
+    「界面说有 ffmpeg、下载却失败」或反过来的裂缝。
+
+    结果里**不含可执行文件路径**:那是本机信息,不该从接口出去。
+    检测逻辑本身在 desktop.py(那里管着 bundle 内置可执行目录),
+    本模块只借用它。
+    """
+    detector = _ffmpeg_detector()
+    if detector is None:
+        # 拿不到检测能力时不能假设「有」——宁可让合并失败得早,
+        # 也不让用户跑完整个下载才发现合并不了。
+        return {"ok": False, "version": ""}
+    try:
+        result = detector(refresh=refresh)
+    except Exception as exc:  # noqa: BLE001 - 检测失败不该让下载崩掉
+        log.warning("检测 ffmpeg 失败:%s", exc)
+        return {"ok": False, "version": ""}
+    if not isinstance(result, dict):
+        return {"ok": False, "version": ""}
+    return {"ok": bool(result.get("ok")),
+            "version": str(result.get("version") or "")}
+
+
+def ffmpeg_available() -> bool:
+    """当前环境能不能用 ffmpeg(口径同 ``ffmpeg_status``)。"""
+    return bool(ffmpeg_status().get("ok"))
+
+
+def _ffmpeg_detector():
+    """找到 ffmpeg 检测函数(桌面壳提供),找不到返回 None。
+
+    与 app.py 的 ``_ffmpeg_detector`` 同一套查找顺序:
+      - ``__main__``:打包形态下入口脚本以 ``__main__`` 的身份执行,
+        ``desktop`` 不会注册进 sys.modules,只能从这儿取;
+      - ``import desktop``:源码形态(以及测试)走这条。
+    """
+    detector = getattr(sys.modules.get("__main__"), "detect_ffmpeg", None)
+    if detector is not None:
+        return detector
+    try:
+        import desktop
+
+        return getattr(desktop, "detect_ffmpeg", None)
+    except Exception as exc:  # noqa: BLE001 - 探测能力缺失不该让下载崩掉
+        log.debug("拿不到 ffmpeg 检测函数:%s", exc)
+        return None
+
+
 def _log_attempt_failure(task_id: str, attempt: int, exc: BaseException) -> None:
     """每次失败尝试写一条 WARNING(第几次、异常类型、脱敏短原因)。"""
     log.warning("下载失败(第 %d 次尝试) task_id=%s 错误类型=%s 原因=%s",
@@ -821,6 +952,19 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
     fmt_str = best_video_audio_choice(formats, resolve_quality_label(formats, label))
     base_opts = _base_opts(fmt_str, page, task_id)
 
+    # 首次尝试前的 ffmpeg 前置检查(TECH-01)。
+    #
+    # 只在「需要合并」时才检查:纯单体格式(音频)不需要 ffmpeg,缺了也照样
+    # 能下完,不该因此把任务判死。
+    #
+    # 缺 ffmpeg 是**确定性失败**:重试 3 次的结果完全一样,只会让用户多等
+    # 二十几秒还看到同一条英文原文。所以这里直接落 failed 且不进重试循环。
+    if _needs_ffmpeg(fmt_str) and not ffmpeg_available():
+        log.error("缺少 ffmpeg,任务直接失败(不重试) task_id=%s 格式=%s",
+                  task_id, fmt_str)
+        _mark_download_failed(task_id, FFMPEG_MISSING_MESSAGE)
+        return
+
     max_retries = 2  # 失败后最多重试 2 次,共尝试 3 次
     last_err = None
     attempts = 0
@@ -888,6 +1032,13 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
             break
         except Exception as e:
             _log_attempt_failure(task_id, attempts, e)
+            # 缺 ffmpeg:确定性失败,不重试(重试的结果完全一样),并且把
+            # yt-dlp 的英文原文换成稳定的中文文案(TECH-01)。
+            if _is_ffmpeg_missing_error(e):
+                log.error("yt-dlp 报告缺少 ffmpeg,任务直接失败(不重试) task_id=%s",
+                          task_id)
+                _mark_download_failed(task_id, FFMPEG_MISSING_MESSAGE)
+                return
             last_err = e
             # 取消标志置位 → 不再重试(锁内只读标志,收尾放锁外,避免重入死锁)
             with _tasks_lock:

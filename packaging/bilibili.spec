@@ -50,6 +50,9 @@ datas = [
     (str(ROOT / "static"), "static"),
     # 版本号进包:打包态运行时读不到仓库根的 VERSION,诊断信息里要显示版本。
     (str(ROOT / "VERSION"), "."),
+    # 第三方组件与许可声明:内置的 ffmpeg 是 GPL 二进制,随包分发时
+    # 必须附许可文本与对应源码的获取方式(见该文件的第 1 节)。
+    (str(ROOT / "packaging" / "THIRD_PARTY_LICENSES.md"), "."),
 ]
 
 # pync 附带的 terminal-notifier.app(mac 的「下载完成通知」靠它,且它支持
@@ -60,11 +63,23 @@ datas = [
 datas += collect_data_files("pync")
 datas += copy_metadata("pync")
 
-# 内置 ffmpeg/ffprobe(可选):packaging/bin/ 下放静态构建版,
-# 家人机器不用自己装 ffmpeg。放了就一起进包。
+# 内置 ffmpeg:packaging/bin/ 下放由 scripts/fetch_ffmpeg.py 取来的静态
+# 构建版(见 packaging/THIRD_PARTY_LICENSES.md)。用户机器不用自己装
+# ffmpeg——音视频合并是几乎所有视频档位的硬依赖。
+#
+# 缺了 ffmpeg 就**构建失败**:曾经发布过的安装包既不带 ffmpeg 也不检测,
+# 用户跑到合并那一步才看到 yt-dlp 的英文原文,而 --ffmpeg-location 是
+# GUI 用户用不了的参数。静默出一个「没有 ffmpeg 的包」正是那个缺陷。
+# 构建脚本(scripts/build_local.sh)会在进这一步之前取 ffmpeg。
 bundled_bin = ROOT / "packaging" / "bin"
-if bundled_bin.is_dir() and any(bundled_bin.iterdir()):
-    datas.append((str(bundled_bin), "bin"))
+_ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+if not (bundled_bin / _ffmpeg_name).is_file():
+    raise SystemExit(
+        "构建中止:packaging/bin/ 下没有内置 ffmpeg。\n"
+        "  音视频合并是几乎所有视频档位的硬依赖,不带 ffmpeg 的安装包\n"
+        "  会让用户在最后一步失败。\n"
+        "  先跑:python scripts/fetch_ffmpeg.py")
+datas.append((str(bundled_bin), "bin"))
 
 hiddenimports = collect_submodules("yt_dlp") + [
     "qrcode",

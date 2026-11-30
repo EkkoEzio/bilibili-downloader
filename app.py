@@ -1761,21 +1761,15 @@ def _ffmpeg_detector():
     本模块**不直接起子进程**——路由层不碰系统命令是既有约定
     (见 tests/test_filename_alignment.py 的契约断言)。
 
+    实现委托给 ``downloader._ffmpeg_detector``:查找顺序只有一份,
+    app.py 与下载前置检查不会因为「各自实现一遍」而给出不同的结论。
+
     查找顺序:
       - ``__main__``:打包形态下入口脚本以 ``__main__`` 的身份执行,
         ``desktop`` 不会被注册进 sys.modules,只能从这儿取;
       - ``import desktop``:源码形态(以及测试)走这条。
     """
-    detector = getattr(sys.modules.get("__main__"), "detect_ffmpeg", None)
-    if detector is not None:
-        return detector
-    try:
-        import desktop
-
-        return getattr(desktop, "detect_ffmpeg", None)
-    except Exception as exc:  # noqa: BLE001 - 探测能力缺失不该让接口 500
-        log.debug("拿不到 ffmpeg 检测函数:%s", exc)
-        return None
+    return downloader._ffmpeg_detector()
 
 
 def _ffmpeg_info(refresh: bool = False) -> dict:
@@ -1784,20 +1778,13 @@ def _ffmpeg_info(refresh: bool = False) -> dict:
     缺 ffmpeg 是安装包形态的高频故障(音视频合并失败),所以这里给结构化
     结果而不是布尔,让界面能说出「有但版本多少」。
 
+    **口径的唯一来源是 ``downloader.ffmpeg_status``**——它与下载前置检查
+    (``downloader.ffmpeg_available``)走同一个函数。两边各写一份判定的
+    后果是界面说「有 ffmpeg」而下载却失败,或反过来。
+
     响应里**不含可执行文件路径**:那是本机信息,不该从接口出去。
     """
-    detector = _ffmpeg_detector()
-    if detector is None:
-        return {"ok": False, "version": ""}
-    try:
-        result = detector(refresh=refresh)
-    except Exception as exc:  # noqa: BLE001 - 探测失败不该让接口 500
-        log.warning("检测 ffmpeg 失败:%s", exc)
-        return {"ok": False, "version": ""}
-    if not isinstance(result, dict):
-        return {"ok": False, "version": ""}
-    return {"ok": bool(result.get("ok")),
-            "version": str(result.get("version") or "")}
+    return downloader.ffmpeg_status(refresh=refresh)
 
 
 @app.route("/api/app/quit", methods=["POST"])

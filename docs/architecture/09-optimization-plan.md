@@ -371,7 +371,7 @@ TECH-08 与 TECH-11 都改 `pages/downloads.js`，TECH-01 与 TECH-08 都改 `ap
 
 | 包 | 优先级 | 规模 | 状态 | 依赖 |
 |---|---|---|---|---|
-| TECH-01 | P0 | M | 待开始（`/api/app/info` 已就绪） | TECH-12（已完成） |
+| TECH-01 | P0 | M | 已完成（2026-12-01；Windows/mac-x86_64 的产物内 ffmpeg 实跑待 CI 确认） | TECH-12（已完成） |
 | TECH-02 | P1 | M–L | 已完成（2026-11-30；首轮全矩阵结果待推送后回填） | TECH-03 |
 | TECH-03 | P1 | S | 已完成（2026-11-30） | — |
 | TECH-04 | P1 | M | 已完成（2026-11-30；Windows 上游豁免待 CI 首轮确认） | TECH-02 |

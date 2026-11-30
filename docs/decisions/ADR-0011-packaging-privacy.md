@@ -22,7 +22,7 @@ deciders: 技术
 
 四道闸，缺一不可：
 
-1. **白名单进包**：只复制运行时代码 + `templates/` + `static/` + 可选 `packaging/bin`（ffmpeg）。`data/`、`docs/`、`tests/`、`scripts/`、`dist/`、`artifacts/` 连被打包的机会都没有。**这是主闸**——其余三道是兜底。
+1. **白名单进包**：只复制运行时代码 + `templates/` + `static/` + `packaging/bin`（ffmpeg，2026-11-30 起**必带**，缺则中止构建）+ `THIRD_PARTY_LICENSES.md`（第三方许可与源码获取方式）。`data/`、`docs/`、`tests/`、`scripts/`、`dist/`、`artifacts/` 连被打包的机会都没有。**这是主闸**——其余三道是兜底。
 2. **暂存编译**：源码先复制到 `/tmp/bili-build-*`（不含个人信息）再 PyInstaller，避免 `co_filename` 烧进家目录。
 3. **暂存源码树扫描**（2026-11-30 TECH-04 新增，编译**之前**）：对暂存源码树里的「会进包的那部分」（根 `*.py` + `templates/` + `static/`）跑文本层扫描。**为什么必须单独一层**：PyInstaller 对 PYZ 条目先匿名化 `co_filename` 再逐条 zlib 压缩，产物里的自家源码字符串**完全不可见**（实测产物主程序里自家字符串 0 命中）——源码里硬编码的家目录路径会随包发布，而产物扫描看不见它。
 4. **产物扫描**：`packaging/scan_artifact.py`——禁止路径（任意层级 / 仅产物根两层）、文本关键词、二进制字符串；关键词从构建机 `$HOME` 与 `data/` 动态推导（不写死仓库）。

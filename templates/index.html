@@ -111,6 +111,13 @@
             </span>
           </div>
         </div>
+        <!-- ffmpeg 缺失提示:缺它绝大多数视频档位下载不了(2026-11-30 TECH-01)。
+             由 downloads.js 检查 /api/app/info 后显示,可关闭。 -->
+        <div class="page-warn warn" id="dl-ffmpeg-warn" hidden>
+          <span id="dl-ffmpeg-warn-text"></span>
+          <button type="button" class="ghost warn-close" id="dl-ffmpeg-warn-close"
+                  onclick="dismissFfmpegWarn()" aria-label="关闭提示">×</button>
+        </div>
         <div id="list-downloads" class="lib-list"></div>
       </div>
 

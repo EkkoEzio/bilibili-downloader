@@ -205,7 +205,8 @@ macOS 第一次要先右键点「打开」再点「打开」，Windows 第一次
 
 **打包隐私红线**（构建脚本强制执行，命中即构建失败）：
 
-- **白名单**：只有运行时代码 + `templates/` + `static/` + 内置 ffmpeg 进包。`data/`（登录态、任务史、UP 清单、页面缓存、日志）、`docs/`、`tests/`、`artifacts/`（测试截图、设计稿；截图里含账号昵称）一律不进。
+- **白名单**：只有运行时代码 + `templates/` + `static/` + 内置 ffmpeg 进包。
+- **内置 ffmpeg**：本版起安装包**自带 ffmpeg**（GPL，来自 PyPI 的 `imageio-ffmpeg` 0.8.2；许可文本与对应源码获取方式见安装包内 `THIRD_PARTY_LICENSES.md`）。构建时自动获取并校验哈希，拿不到就**中止构建**而不是静默出一个下不了任务的包。单平台安装包体积因此增加约 20–40 MB。`data/`（登录态、任务史、UP 清单、页面缓存、日志）、`docs/`、`tests/`、`artifacts/`（测试截图、设计稿；截图里含账号昵称）一律不进。
 - **暂存打包**：源码先复制到不含个人信息的临时目录再编译——`.pyc` 的 `co_filename` 会留下编译时的源码路径，直接在开发目录打包会把家目录路径烧进安装包。
 - **产物扫描**：`packaging/scan_artifact.py` 三层检查（禁止路径清单 → 文本关键词 → 二进制字符串），关键词从构建机环境动态推导（含家目录名、`data/` 里的真实账号指纹与 UP UID），不写死在仓库里。
 - **元数据留名**：Info.plist / Inno Setup 的开发者字段不写个人名；bundle 目录名用 ASCII（`BiliDownloader.app`），界面显示名仍是中文。

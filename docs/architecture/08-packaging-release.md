@@ -53,6 +53,7 @@ ARCH=x64    scripts/build_local.sh     # Windows（Git Bash）
 
 步骤：
 
+0. **取内置 ffmpeg**：`scripts/fetch_ffmpeg.py` 按目标平台与 Python 版本选 `imageio-ffmpeg` 的 wheel，校验 sha256 后取出二进制落到 `packaging/bin/`。**拿不到就中止构建**（明确失败，不静默跳过——静默跳过正是「装上了但下不了任务」的成因）。单平台约 +20–40 MB。
 1. **暂存**：只复制运行时文件 + `templates/` + `static/` + `packaging/` 到 `/tmp/bili-build-*`；`data/`、`docs/`、`tests/`、`scripts/` 连「被打包的机会」都没有。
 2. **暂存源码树扫描**：对「会进包的那部分」跑文本层扫描（编译**之前**）。PyInstaller 会匿名化 `co_filename` 再压缩，产物里的自家源码字符串完全不可见——不单独扫这一层，源码里硬编码的家目录路径会随包发布而无人察觉。
 3. **canary 自检**：临时生成一个含家目录样式路径的文件，断言扫描器非零退出。证明扫描器真的会失败，不是空转。canary 用完即删，不进仓库与产物。

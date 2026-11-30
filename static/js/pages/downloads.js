@@ -194,7 +194,49 @@ function downloadLoadIsCurrent(generation, controller) {
     && !controller.signal.aborted;
 }
 
+/* ---------- ffmpeg 缺失提示(2026-11-30 TECH-01) ----------
+   缺 ffmpeg 时绝大多数视频档位(需要合并音视频)下载不了。这是「不立刻
+   致命但会持续咬人」的事,所以在下载页页头给一条可关闭的常驻提示——
+   而不是等用户撞到失败才说。关闭状态按本机记忆(刷新后不再出现)。 */
+const FFMPEG_WARN_DISMISS_KEY = 'bd_ffmpeg_warn_dismissed';
+
+export async function checkFfmpegNotice() {
+  let info;
+  try {
+    info = await getJSON('/api/app/info');
+  } catch (error) {
+    return;   // 拿不到信息就别添乱
+  }
+  const ff = (info && info.ffmpeg) || {};
+  const warn = document.getElementById('dl-ffmpeg-warn');
+  const text = document.getElementById('dl-ffmpeg-warn-text');
+  if (!warn || !text) return;
+  if (ff.ok) {
+    warn.hidden = true;
+    return;
+  }
+  if (localStorage.getItem(FFMPEG_WARN_DISMISS_KEY) === '1') return;
+  const version = ff.version ? `（检测到的版本：${escapeHtml(ff.version)}）` : '';
+  text.textContent = '系统缺少 ffmpeg，无法合并音视频，需要合并的清晰度档位'
+    + '（绝大多数视频档位）会下载失败；已下载好的单文件不受影响。'
+    + '请安装 ffmpeg 并确认它能在 PATH 里被找到'
+    + '（macOS 用 brew install ffmpeg，Windows 用 winget install ffmpeg），'
+    + `或改用不需要合并的档位（纯音频）。${version}`;
+  warn.hidden = false;
+}
+
+export function dismissFfmpegWarn() {
+  try {
+    localStorage.setItem(FFMPEG_WARN_DISMISS_KEY, '1');
+  } catch (error) { /* 无痕模式等,忽略 */ }
+  const warn = document.getElementById('dl-ffmpeg-warn');
+  if (warn) warn.hidden = true;
+}
+
 export async function loadDownloads(prefetchedTasks) {
+  // 进页面时查一次 ffmpeg 可用性(本地接口,不产生上游请求)。
+  // 不 await:提示条晚到不影响列表渲染。
+  checkFfmpegNotice();
   cancelDownloadLoad();
   const generation = _loadGeneration;
   const controller = new AbortController();
