@@ -30,6 +30,20 @@ const SPEEDS = { steps: [0.5, 0.75, 1, 1.25, 1.5, 2], fallback: 1 };
 const DRIFT_TOLERANCE = 0.6;    // 秒;超过才硬 seek 音轨
 const DRIFT_SOFT = 0.25;        // 秒;软纠偏下限,区间内不动
 const DRIFT_NUDGE_MAX = 0.15;   // 软纠偏的最大倍速偏移(1±0.15)
+/* 断流自恢复的预算(2026-11-30 TECH-10):
+   额度本身防死循环,但「额度 + onplay 回满」合起来是无限循环——流反复
+   「起播即断」时,每次起播都把额度回满,于是可以一直恢复下去。
+   所以再加一层冷却:RECOVER_WINDOW_MS 内最多 RECOVER_MAX_IN_WINDOW 次,
+   超出就明说让人手动重开。回满只回满「窗口内的额度」,回不满冷却。 */
+const RECOVER_BUDGET = 2;             // 单次连续断流的恢复次数上限
+const RECOVER_WINDOW_MS = 60 * 1000;  // 恢复冷却窗口:1 分钟
+const RECOVER_MAX_IN_WINDOW = 3;      // 窗口内最多恢复几次
+const RECOVER_COOLDOWN_TIP = '播放反复中断,请重新打开这个视频';
+/* 预热条目的有效期(2026-11-30 TECH-10):
+   后端 token 硬上限 105 分钟,但预热出来的档位/音频 token 在那之前就可能
+   失效;长会话里点到几十分钟前预热过的卡,先撞 token 过期再靠自愈,
+   白耗一次恢复额度。条目带时间戳,超过 PREFETCH_TTL_MS 就重新预热。 */
+const PREFETCH_TTL_MS = 20 * 60 * 1000;  // 预热条目 20 分钟过期
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M14 8.5a4 4 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 const MUTE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M16 9l5 5M21 9l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 
@@ -41,6 +55,45 @@ let onlineState = { qualities: [], index: 0, audioToken: '' };
 let onlineUrl = '';          // 在线播放的原始链接:断流自恢复时重新解析用
 let onlineMeta = {};         // 打开播放器时的卡片元信息,恢复时还原标题
 let onlineRecoverLeft = 0;   // 剩余自动恢复次数,起播成功即回满
+/* 恢复冷却(2026-11-30 TECH-10):记录最近的恢复时刻,窗口内超次数就停手。
+   onplay 回满的是 onlineRecoverLeft(连续断流的次数),冷却看的是这个
+   时间窗——两者并存,回满不等于绕过冷却。 */
+let recoverTimestamps = [];
+/* 拖动进度条守卫(2026-11-30 TECH-10):timeupdate 约 4Hz 回写滑块值,
+   拖动时与用户抢(滑块被拽回去)。scrubbing 期间不回写,松手后同步一次。
+   scrubPointerDown 记「指针正按在滑块上」:键盘操作没有 pointerup,
+   指针抬起也可能落在别的元素上,靠它区分「还在拖」与「拖完了」。 */
+let scrubbing = false;
+let scrubPointerDown = false;
+let scrubIdleTimer = null;
+let scrubLastInputAt = 0;
+
+/* 兜底:一段时间没有新的 input 就认为拖动结束(键盘改进度条时没有
+   pointerup,某些浏览器也不为键盘的 range 触发 change)。
+   指针仍按在滑块上时先不结束——用户可能只是停在原地想一想;但如果
+   按了很久又没有新 input,多半是 pointerup 丢了(在窗口外松手),
+   这时强制结束,别让滑块永远不回写。 */
+const SCRUB_IDLE_MS = 1500;
+const SCRUB_STUCK_MS = 8000;
+
+function endScrubbing() {
+  scrubbing = false;
+  scrubPointerDown = false;
+  if (scrubIdleTimer) { clearTimeout(scrubIdleTimer); scrubIdleTimer = null; }
+}
+
+function markScrubbing() {
+  scrubbing = true;
+  scrubLastInputAt = Date.now();
+  if (scrubIdleTimer) clearTimeout(scrubIdleTimer);
+  scrubIdleTimer = setTimeout(() => {
+    scrubIdleTimer = null;
+    if (!scrubPointerDown) { endScrubbing(); return; }
+    // 指针还按着但很久没有新 input:pointerup 大概率丢了
+    if (Date.now() - scrubLastInputAt >= SCRUB_STUCK_MS) endScrubbing();
+    else markScrubbing();
+  }, SCRUB_IDLE_MS);
+}
 
 // 会话代号与中止器(2026-11-23 审查,遗留项 24):在线会话的解析响应只属于
 // 发起它的那一代——关掉播放器立刻打开另一个视频时,旧响应不得落地成新会话
@@ -112,7 +165,18 @@ function setTimeLabel(current, total) {
   label.textContent = `${fmt(current)} / ${fmt(total)}`;
 }
 
+/* 只更新进度条底色,不动滑块值。拖动期间用:浏览器自己的 range 滑块
+   已经在用户的位置上,底色要跟上,但滑块值不能被回写抢走。 */
+function setSeekPlayed(ratio) {
+  const bar = byId('pl-seek');
+  if (!bar) return;
+  const clamped = Math.min(1, Math.max(0, ratio));
+  bar.style.setProperty('--played', `${(clamped * 100).toFixed(2)}%`);
+}
+
 function syncSeekBar(current, total) {
+  // 拖动中不回写:用户正握着滑块,timeupdate 抢写会把进度条拽回去
+  if (scrubbing) return;
   const bar = byId('pl-seek');
   if (!bar) return;
   const ratio = total > 0 ? current / total : 0;
@@ -204,6 +268,9 @@ function setMode(mode) {
     if (isLocal) {
       a.pause();
       a.removeAttribute('src');
+      // 换到本地模式时音轨流要彻底断开:只摘 src 不 load(),
+      // 浏览器仍留着已缓冲的音频连接(2026-11-30 TECH-10)。
+      a.load();
     }
   }
   if (local) local.hidden = false;
@@ -354,11 +421,41 @@ function reportPlaybackEvent(kind, el, extra = {}) {
   } catch (error) { /* 忽略 */ }
 }
 
+/* 是不是本应用代理的媒体流?换源、把 src 置空时浏览器同样会抛 error
+   (MEDIA_ELEMENT_ERROR:Empty src attribute),那不是断流,不该触发恢复。 */
+function isManagedStream(el) {
+  if (!el) return false;
+  const src = String(el.src || '');
+  return src.includes('/online/stream/') || src.includes('/api/stream/');
+}
+
+/* 轨道出错的统一入口(2026-11-30 TECH-10):
+   DASH 的音视频是两条独立流,断的也常常不是同一条——音轨 token 过期时
+   画面继续、声音没了。原来只有 <video> 接了恢复入口,画面还在、声音永远
+   不来,用户只能看着无声的片子。现在两条流都走这里:在线模式走
+   recoverOnlineStream,本地模式给出人话。 */
+function handleStreamError(el, track) {
+  // 没有源在放(关闭/换源时浏览器同样会抛 error)不算断流
+  if (!el || !isManagedStream(el)) return;
+  reportPlaybackEvent('error', el, { force: true });
+  if (currentMode === 'online') {
+    if (isOpen()) recoverOnlineStream();
+    return;
+  }
+  // 本地模式:画面播不了由本地封装的监听负责(打开时挂、关闭时摘),
+  // 音轨在本地模式没有独立来源,这里给一句人话。
+  if (track === 'audio' && currentMode === 'local' && isOpen()) {
+    setTip('音轨读取失败,请用系统播放器打开这个文件');
+  }
+}
+
 function wireVideoEvents() {
   const v = video();
   if (!v) return;
   v.onplay = () => {
-    onlineRecoverLeft = 2;   // 真正播起来,恢复额度回满
+    // 真正播起来,恢复额度回满。回满的是「连续断流的次数」,
+    // 冷却窗口另行计算——回满不等于绕过冷却(2026-11-30 TECH-10)。
+    onlineRecoverLeft = RECOVER_BUDGET;
     setPlayIcon(true);
     const a = audio();
     if (a && !a.hidden && a.src) {
@@ -375,7 +472,7 @@ function wireVideoEvents() {
   v.onerror = () => {
     // 在线流断了(token 过期/上游断开)时浏览器只会无声停住,看起来像「自动暂停」;
     // 这里自动重新解析并从当前进度续播,重复失败才提示手动重开。
-    if (currentMode === 'online' && isOpen()) recoverOnlineStream();
+    handleStreamError(v, 'video');
   };
   v.onseeked = () => {
     syncAudioToVideo();
@@ -411,13 +508,38 @@ function wireVideoEvents() {
     }
   });
   const a0 = audio();
-  if (a0) a0.addEventListener('waiting', () => {
-    lastWaitAt = lastWaitAt || Date.now();
-    reportPlaybackEvent('waiting', a0, { force: true });
-  });
+  if (a0) {
+    a0.addEventListener('waiting', () => {
+      lastWaitAt = lastWaitAt || Date.now();
+      reportPlaybackEvent('waiting', a0, { force: true });
+    });
+    a0.addEventListener('stalled', () => reportPlaybackEvent('stalled', a0, { force: true }));
+    // 音轨断流:声音没了画面还在,以前完全不响应(2026-11-30 TECH-10)
+    a0.onerror = () => handleStreamError(a0, 'audio');
+  }
 }
 
 /* ---------- 本地播放 ---------- */
+
+/* 本地封装的 error 监听:打开时挂、关闭时摘(2026-11-30 TECH-10)。
+   原来是 { once: true },正常播完不会摘——之后切到在线播放再出错时,
+   这条残留监听会把提示覆盖成 mkv 文案,让人以为在线流也有封装问题。 */
+let localErrorHandler = null;
+
+function attachLocalErrorHandler(v) {
+  detachLocalErrorHandler();
+  localErrorHandler = () => {
+    setTip('浏览器播不了这个封装(常见于 mkv),点右上角「Finder」用系统播放器打开');
+  };
+  v.addEventListener('error', localErrorHandler);
+}
+
+function detachLocalErrorHandler() {
+  if (!localErrorHandler) return;
+  const v = video();
+  if (v) v.removeEventListener('error', localErrorHandler);
+  localErrorHandler = null;
+}
 
 export function openLocalPlayer(taskId, meta = {}) {
   const id = String(taskId || '');
@@ -447,9 +569,7 @@ export function openLocalPlayer(taskId, meta = {}) {
     }
   };
   v.addEventListener('loadedmetadata', onMeta);
-  v.addEventListener('error', () => {
-    setTip('浏览器播不了这个封装(常见于 mkv),点右上角「Finder」用系统播放器打开');
-  }, { once: true });
+  attachLocalErrorHandler(v);
 
   applySpeed(readNumber(SPEED_KEY, 1));
   applyVolume(readNumber(VOLUME_KEY, 1));
@@ -604,15 +724,33 @@ function playOnlineAt(index, { keepTime = true, autoplay = true } = {}) {
 }
 
 /* 断流自恢复:重新解析拿新 token,再从断点续播(playOnlineAt 的 keepTime
-   会先读 v.currentTime 再换 src)。额度 2 次,防死循环;用尽就明说。 */
+   会先读 v.currentTime 再换 src)。额度 2 次,防死循环;用尽就明说。
+
+   冷却(2026-11-30 TECH-10):额度 + onplay 回满合起来是无限循环——流反复
+   「起播即断」时每次起播都把额度回满,于是可以一直恢复下去。
+   所以再加一层窗口计数:RECOVER_WINDOW_MS 内最多 RECOVER_MAX_IN_WINDOW 次,
+   超出就停手并让人手动重开。onplay 回满的是连续断流额度,回不满这个窗口。 */
 function recoverOnlineStream() {
   const v = video();
   if (!v || currentMode !== 'online' || !isOpen()) return;
-  if (!onlineUrl || onlineRecoverLeft <= 0) {
+  if (!onlineUrl) {
+    setTip('播放流断开了,请重新打开这个视频');
+    return;
+  }
+  const now = Date.now();
+  recoverTimestamps = recoverTimestamps.filter(at => now - at < RECOVER_WINDOW_MS);
+  if (recoverTimestamps.length >= RECOVER_MAX_IN_WINDOW) {
+    // 窗口内已经恢复够多次了:这次是「反复断流」而不是偶发抖动,
+    // 继续自动恢复只是让用户在无声画面/空转之间来回等。
+    setTip(RECOVER_COOLDOWN_TIP);
+    return;
+  }
+  if (onlineRecoverLeft <= 0) {
     setTip('播放流断开了,请重新打开这个视频');
     return;
   }
   onlineRecoverLeft -= 1;
+  recoverTimestamps.push(now);
   const url = onlineUrl;
   const seq = onlineSessionSeq;
   const signal = onlineSessionAbort ? onlineSessionAbort.signal : undefined;
@@ -653,7 +791,8 @@ export function openOnlinePlayer(url, meta = {}) {
   currentMode = 'online';
   onlineUrl = url;
   onlineMeta = meta;
-  onlineRecoverLeft = 2;
+  onlineRecoverLeft = RECOVER_BUDGET;
+  recoverTimestamps = [];   // 新会话重新起算恢复冷却窗口
   buildSpeedSegs();
   setMode('online');
   setHeader(meta);
@@ -663,13 +802,14 @@ export function openOnlinePlayer(url, meta = {}) {
   setTip('正在按你的登录态解析清晰度…');
   setMuted(false);
 
-  // 悬停时可能已经预解析过,这里优先复用,省掉等待
+  // 悬停时可能已经预解析过,这里优先复用,省掉等待。
+  // 过期的预热条目不复用(会先撞 token 过期),直接重新请求。
   const requestQualities = () =>
     fetch(`/api/online/qualities?url=${encodeURIComponent(url)}`,
           { headers: { Accept: 'application/json' }, signal }).then(r => r.json());
-  const pendingTask = prefetched.get(url);
-  const request = pendingTask || requestQualities();
-  prefetched.set(url, request);
+  const pending = prefetchEntry(url);
+  const request = pending ? pending.task : requestQualities();
+  prefetched.set(url, { task: request, at: Date.now() });
 
   const applyPayload = (payload) => {
     if (seq !== onlineSessionSeq || currentMode !== 'online') return false;
@@ -705,7 +845,7 @@ export function openOnlinePlayer(url, meta = {}) {
       requestQualities()
         .then((fresh) => {
           if (seq !== onlineSessionSeq || currentMode !== 'online') return;
-          if (fresh && fresh.ok) prefetched.set(url, Promise.resolve(fresh));
+          if (fresh && fresh.ok) prefetched.set(url, { task: Promise.resolve(fresh), at: Date.now() });
           applyPayload(fresh);
         })
         .catch(() => {
@@ -720,7 +860,7 @@ export function openOnlinePlayer(url, meta = {}) {
       requestQualities()
         .then((fresh) => {
           if (seq !== onlineSessionSeq || currentMode !== 'online') return;
-          if (fresh && fresh.ok) prefetched.set(url, Promise.resolve(fresh));
+          if (fresh && fresh.ok) prefetched.set(url, { task: Promise.resolve(fresh), at: Date.now() });
           applyPayload(fresh);
         })
         .catch(() => {
@@ -738,6 +878,9 @@ export function closeLocalPlayer() {
   const v = video();
   const a = audio();
   if (!overlay || !isOpen()) return;
+  // 本地封装的 error 监听:关闭时摘掉(2026-11-30 TECH-10)。
+  // { once: true } 的旧写法正常播完不摘,之后在线播放出错会被覆盖成 mkv 文案。
+  detachLocalErrorHandler();
   if (v) {
     if (currentMode === 'local') savePosition(currentId, v.currentTime);
     v.pause();
@@ -747,6 +890,9 @@ export function closeLocalPlayer() {
   if (a) {
     a.pause();
     a.removeAttribute('src');
+    // 音轨也要 load():少了这一步,浏览器仍留着已缓冲的音频连接,
+    // /online/stream 的连接数不归零(2026-11-30 TECH-10)。
+    a.load();
     a.hidden = true;
   }
   setMuted(false);
@@ -760,6 +906,8 @@ export function closeLocalPlayer() {
   onlineUrl = '';
   onlineMeta = {};
   onlineRecoverLeft = 0;
+  recoverTimestamps = [];
+  endScrubbing();
   // 会话终结:在途解析请求中止,代号递增让迟到响应全部作废;残留的
   // loadedmetadata 监听一并摘掉(2026-11-23 审查,遗留项 24)。
   if (onlineSessionAbort) { try { onlineSessionAbort.abort(); } catch (error) {} }
@@ -800,12 +948,28 @@ function playFromButton(button) {
      1) 悬停即解析——鼠标移到播放键上就开始;
      2) 渲染完静默预热首屏若干张卡——用户没悬停、直接点也不会等。
    前端去重 + 后端 10 分钟解析缓存,重复点击不会重复解析。
-   串行 + 间隔,避免把 B 站打成风控(412)。 */
-const prefetched = new Map();
+   串行 + 间隔,避免把 B 站打成风控(412)。
+
+   条目带时间戳(2026-11-30 TECH-10):原来只增不删,长会话里点到几十分钟前
+   预热过的卡,会先撞 token 过期(后端 token 硬上限 105 分钟)再靠自愈,
+   白耗一次恢复额度。超过 PREFETCH_TTL_MS 的条目视为过期,重新预热。 */
+const prefetched = new Map();   // url -> { task, at }
+
+/* 取仍然新鲜的预热条目;过期即摘掉(顺带让下一次预热/点击重新解析)。 */
+function prefetchEntry(url) {
+  const entry = prefetched.get(url);
+  if (!entry) return null;
+  if (Date.now() - entry.at > PREFETCH_TTL_MS) {
+    prefetched.delete(url);
+    return null;
+  }
+  return entry;
+}
 
 function prefetchOnline(url) {
   if (!url) return null;
-  if (prefetched.has(url)) return prefetched.get(url);
+  const fresh = prefetchEntry(url);
+  if (fresh) return fresh.task;
   const task = fetch(`/api/online/qualities?url=${encodeURIComponent(url)}`,
     { headers: { Accept: 'application/json' } })
     .then((response) => response.json())
@@ -813,10 +977,12 @@ function prefetchOnline(url) {
       // 失败条目不能留在缓存里:它会 resolve 成 null,而 openOnlinePlayer
       // 会直接复用这个 promise —— 一次网络抖动就把该视频整个会话废掉
       // (2026-11-22 审查)。摘掉后下一次预热/点击会重新发请求。
-      prefetched.delete(url);
+      // 只摘自己那一条:别把后来写入的新条目误删。
+      const entry = prefetched.get(url);
+      if (entry && entry.task === task) prefetched.delete(url);
       return null;
     });
-  prefetched.set(url, task);
+  prefetched.set(url, { task, at: Date.now() });
   return task;
 }
 
@@ -834,21 +1000,45 @@ const WARM_GAP_MS = 400;
 const MAX_INFLIGHT_WARM = 1;
 let warmTimer = null;
 let warmInflight = 0;
+let warmQueue = [];       // 待预热的 URL 队列(切页时清空)
+let warmQueuePage = '';   // 队列所属页面;切页后队列不再为上一页发解析
+
+/* 当前活动页(用于判断队列是否过期)。 */
+function activePageName() {
+  const page = document.querySelector?.('.page.active');
+  const name = page && page.dataset ? page.dataset.page : '';
+  return name || '';
+}
+
+/* 丢掉预热队列:切页后继续为上一页的封面发解析就是白烧 CPU(每次解析是
+   秒级的 yt-dlp 提取),而用户已经不看那些卡了(2026-11-30 TECH-10)。 */
+export function cancelWarmQueue() {
+  warmQueue = [];
+  if (warmTimer) { clearTimeout(warmTimer); warmTimer = null; }
+}
 
 export function warmVisibleCovers() {
+  const page = activePageName();
+  // 切页了:上一页的队列先丢,再按新页重建。
+  if (warmQueuePage && warmQueuePage !== page) cancelWarmQueue();
+  warmQueuePage = page;
   if (warmTimer) return;
   // 先滤掉已预热过的再截断:反过来的话,前 6 张预热完后队列恒空,
   // 后续追加的卡片再也轮不到预解析,点开要干等(2026-11-22 审查)。
-  const queue = [...document.querySelectorAll('.page.active .vi-play-main[data-play-online]')]
+  // 用 prefetchEntry 而不是 has:过期条目要重新预热,不能被当成「已预热」。
+  warmQueue = [...document.querySelectorAll('.page.active .vi-play-main[data-play-online]')]
     .filter(button => button.offsetParent !== null)
     .map(button => button.dataset.playOnline || '')
-    .filter(url => url && !prefetched.has(url))
+    .filter(url => url && !prefetchEntry(url))
     .slice(0, WARM_LIMIT);
-  if (!queue.length) return;
+  if (!warmQueue.length) return;
   const step = () => {
+    warmTimer = null;
+    // 兜底:切页发生在两次 tick 之间时,这里把上一页的队列丢掉。
+    if (warmQueuePage !== activePageName()) { warmQueue = []; return; }
     if (warmInflight >= MAX_INFLIGHT_WARM) { warmTimer = setTimeout(step, WARM_GAP_MS); return; }
-    const url = queue.shift();
-    if (!url) { warmTimer = null; return; }
+    const url = warmQueue.shift();
+    if (!url) { warmQueue = []; warmTimer = null; return; }
     warmInflight += 1;
     const task = prefetchOnline(url);
     if (task && typeof task.finally === 'function') {
@@ -859,6 +1049,29 @@ export function warmVisibleCovers() {
     warmTimer = setTimeout(step, WARM_GAP_MS);
   };
   warmTimer = setTimeout(step, WARM_GAP_MS);
+}
+
+/* 切页即刻取消预热队列:goPage 会切 .page 的 active 类,监听这个类变化
+   就能覆盖所有切页路径(点导航、程序调用 goPage),不必改 lib.js。
+   只认 .page 元素上的 class 变化——页面里其它 class 变动(卡片渲染、
+   悬停态)与队列无关,不进回调。观察范围收在 .content 里,别盯整个
+   body。MutationObserver 缺失时退回 warmVisibleCovers/step 里的兜底检查。 */
+function watchPageSwitches() {
+  if (typeof MutationObserver !== 'function') return;
+  const root = document.querySelector?.('.content') || document.body;
+  if (!root) return;
+  const observer = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      const target = mutation && mutation.target;
+      if (!target || !target.classList || !target.classList.contains('page')) continue;
+      const page = activePageName();
+      if (page === warmQueuePage) continue;
+      warmQueuePage = page;
+      cancelWarmQueue();
+      break;
+    }
+  });
+  observer.observe(root, { subtree: true, attributes: true, attributeFilter: ['class'] });
 }
 
 /* 页面渲染完(切页/首屏)就预热一次;渲染是异步补进来的,多做两次兜底。 */
@@ -955,13 +1168,15 @@ document.addEventListener('input', (event) => {
   if (target.id === 'pl-seek') {
     const v = video();
     if (!v || !Number.isFinite(v.duration)) return;
+    // 拖动中:置标志,让 timeupdate 的回写绕开滑块
+    markScrubbing();
     const ratio = Number(target.value) / 1000;
     v.currentTime = ratio * v.duration;
     const a = audio();
     if (a && !a.hidden) {
       try { a.currentTime = v.currentTime; } catch (error) { /* 忽略 */ }
     }
-    syncSeekBar(v.currentTime, v.duration);
+    setSeekPlayed(ratio);
     setTimeLabel(v.currentTime, v.duration);
     return;
   }
@@ -971,6 +1186,41 @@ document.addEventListener('input', (event) => {
     if (volume > 0) setMuted(false);
     else setMuted(true);
   }
+});
+
+/* 拖动进度条:拖动期间不让 timeupdate 回写滑块(2026-11-30 TECH-10)。
+   timeupdate 约 4Hz 一次,无条件回写会把用户正拖着的滑块拽回去。
+   pointerdown 起标志,pointerup/change 收标志并同步一次真实位置。 */
+function isSeekEvent(event) {
+  const target = event.target;
+  return target && target.id === 'pl-seek';
+}
+
+/* 松手后按真实播放位置同步一次滑块。 */
+function finishScrub() {
+  endScrubbing();
+  const v = video();
+  if (!v) return;
+  syncSeekBar(v.currentTime, v.duration);
+  setTimeLabel(v.currentTime, v.duration);
+}
+
+document.addEventListener('pointerdown', (event) => {
+  if (!isSeekEvent(event)) return;
+  scrubPointerDown = true;
+  markScrubbing();
+});
+
+document.addEventListener('pointerup', (event) => {
+  // 指针抬起可能落在滑块之外(拖出控件区再松手),所以按「按过滑块」判定
+  if (!scrubPointerDown) return;
+  if (isSeekEvent(event)) finishScrub();
+  else endScrubbing();
+});
+
+document.addEventListener('change', (event) => {
+  if (!isSeekEvent(event)) return;
+  finishScrub();
 });
 
 /* 倍速 / 清晰度胶囊:点一下即切,不再有滑条 */
@@ -1005,6 +1255,7 @@ document.addEventListener('click', (event) => {
 
 wireVideoEvents();
 setPlayIcon(false);
+watchPageSwitches();
 
 if (typeof window !== 'undefined') {
   window.closeLocalPlayer = closeLocalPlayer;
