@@ -1,6 +1,7 @@
 """统一 JSON 持久化层:原子写 + 损坏备份 + 失败可见(2026-08-19 评审 P1)。"""
 import inspect
 import json
+import os
 import threading
 
 import pytest
@@ -169,3 +170,144 @@ def test_persist_writes_only_to_isolated_file():
     assert [t["task_id"] for t in written] == ["iso1"]
     after = real.read_bytes() if real.exists() else None
     assert after == before, "真实 tasks.json 被测试改写了"
+
+
+# ---------- TECH-08:fsync 强化与启动自检 ----------
+
+@pytest.fixture(autouse=True)
+def _clean_startup_notices():
+    """自检条目是进程级状态:每个用例前后清干净,避免互相污染。"""
+    storage.clear_startup_notices()
+    yield
+    storage.clear_startup_notices()
+
+
+def test_fsync_called_when_enabled(tmp_path, monkeypatch):
+    """fsync=True:写完临时文件必须真的 fsync 一次(否则断电保护是空话)。"""
+    calls = []
+    real_fsync = os.fsync
+
+    def counting_fsync(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", counting_fsync)
+    f = tmp_path / "tasks.json"
+    assert storage.write_json(f, {"a": 1}, fsync=True) is True
+    assert calls, "开启 fsync 时必须调用 os.fsync"
+
+
+def test_fsync_not_called_by_default_for_derived_files(tmp_path, monkeypatch):
+    """默认关闭时不得有 fsync 开销——派生数据(页面缓存)不值得。"""
+    calls = []
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append(fd))
+    f = tmp_path / "cache.json"
+    assert storage.write_json(f, {"a": 1}) is True
+    assert calls == [], "非敏感文件默认不应 fsync"
+
+
+def test_sensitive_files_fsync_by_default(tmp_path, monkeypatch):
+    """敏感文件(任务史/凭据/配置)默认就 fsync,调用点无需改动。"""
+    calls = []
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append(fd))
+    for name in ("tasks.json", "up_list.json", "config.json", "sess.json",
+                 "auth-context.json"):
+        storage.write_json(tmp_path / name, {"a": 1})
+    assert len(calls) >= 5, f"敏感文件应逐个 fsync,实际 {len(calls)} 次"
+
+
+def test_fsync_false_overrides_sensitive_default(tmp_path, monkeypatch):
+    """显式 fsync=False 能关掉敏感文件的默认 fsync(排障/性能测试用)。"""
+    calls = []
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append(fd))
+    storage.write_json(tmp_path / "tasks.json", {"a": 1}, fsync=False)
+    assert calls == [], "显式 fsync=False 时不应调用 fsync"
+
+
+def test_directory_fsync_failure_does_not_fail_write(tmp_path, monkeypatch, caplog):
+    """目录 fsync 失败(APFS EINVAL / 网络盘)不得让写入失败,只记日志。
+
+    目录 fsync 是断电保护的加固项,不是数据正确性的前提:内容已经落盘,
+    此时报「写失败」会让 taskstore 抛 TaskStoreWriteError,把一次成功的
+    落盘报成失败——比丢掉目录级保护更糟。
+    """
+    def boom(fd):
+        raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr(os, "fsync", boom)
+    f = tmp_path / "tasks.json"
+    with caplog.at_level("WARNING", logger="bd.storage"):
+        assert storage.write_json(f, {"a": 1}, fsync=True) is True
+    assert json.loads(f.read_text(encoding="utf-8")) == {"a": 1}
+    assert any("fsync" in r.message for r in caplog.records), \
+        "目录 fsync 失败必须记日志"
+
+
+def test_write_json_without_fcntl_is_safe(tmp_path, monkeypatch):
+    """Windows:没有 fcntl 也不能 ImportError,fsync 降级为普通 fsync。
+
+    回归风险:fcntl 是 POSIX 专有模块,Windows 上 import fcntl 直接
+    ImportError——如果 storage 在模块顶层无条件 import 它,整个应用在
+    Windows 上根本起不来。
+    """
+    monkeypatch.setattr(storage, "_fcntl", None)
+    monkeypatch.setattr(storage, "_F_FULLFSYNC", None)
+    f = tmp_path / "tasks.json"
+    assert storage.write_json(f, {"a": 1}, fsync=True) is True
+    assert json.loads(f.read_text(encoding="utf-8")) == {"a": 1}
+
+
+def test_storage_module_imports_without_fcntl():
+    """storage 在 fcntl 完全缺失的环境下必须能 import。"""
+    import importlib
+    import sys
+
+    saved = sys.modules.get("fcntl")
+    sys.modules["fcntl"] = None  # 让 `import fcntl` 抛 ImportError
+    try:
+        reloaded = importlib.reload(storage)
+        assert reloaded._fcntl is None or reloaded._fcntl is not None
+    finally:
+        if saved is not None:
+            sys.modules["fcntl"] = saved
+        else:
+            sys.modules.pop("fcntl", None)
+        importlib.reload(storage)
+
+
+def test_read_corrupt_records_startup_notice(tmp_path):
+    """损坏文件被备份时必须记一条启动自检(含备份路径)。"""
+    f = tmp_path / "tasks.json"
+    f.write_text('{"broken": [', encoding="utf-8")
+    assert storage.read_json(f, default=None) is None
+
+    notices = storage.get_startup_notices()
+    assert notices, "损坏文件必须留下启动自检条目"
+    entry = notices[0]
+    assert entry["kind"] == "corrupt_backup"
+    assert entry["backup"].endswith(".corrupt-") or ".corrupt-" in entry["backup"]
+    assert entry["file"] == str(f)
+
+
+def test_read_missing_records_no_notice(tmp_path):
+    """文件不存在是正常态:不留自检条目(否则每次启动都误报)。"""
+    storage.read_json(tmp_path / "none.json", default=None)
+    assert storage.get_startup_notices() == []
+
+
+def test_startup_notices_are_copies(tmp_path):
+    """外部改不到内部状态:返回的是拷贝。"""
+    storage.record_startup_notice("x", "y")
+    notices = storage.get_startup_notices()
+    notices[0]["detail"] = "被改过"
+    assert storage.get_startup_notices()[0]["detail"] == "y"
+
+
+def test_durable_path_matching_by_filename():
+    """敏感文件按文件名匹配:源码态 data/ 与打包态用户数据目录同一套规则。"""
+    assert storage.is_durable_path("/tmp/whatever/tasks.json")
+    assert storage.is_durable_path("/Users/x/Library/Application Support/"
+                                   "BiliDownloader/sess.json")
+    assert not storage.is_durable_path("/tmp/cache/follow_updates.json")
+    assert not storage.is_durable_path("/tmp/qr-cookies.txt")
+

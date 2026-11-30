@@ -366,11 +366,19 @@ def main() -> int:
 
     try:
         import app as app_module
-    except SystemExit:
-        # 已经有实例在跑(app.py 拿不到单实例锁就会退出)。
-        # 这里不报错退出,改为「只开窗口的客户端」——
-        # 再双击一次应该能打开窗口,而不是弹一句「已有另一个实例在运行」。
-        # 注意:这一步不能清退出请求,否则会把主实例的退出信号吃掉。
+    except SystemExit as exc:
+        # SystemExit 有两种来源,类型上分不开,靠 app.py 打上的标记区分:
+        #   1)「已有另一个实例在跑」——不是错误,改成只开窗口的客户端,
+        #      再双击一次应该能打开窗口,而不是弹一句「已有另一个实例在运行」。
+        #      注意:这一步不能清退出请求,否则会把主实例的退出信号吃掉。
+        #   2)「状态文件无法加载」(tasks.json 超出安全上限)——这才是错误,
+        #      必须弹系统提示告诉用户文件在哪、怎么办,不能裸崩。
+        import storage
+
+        message = str(exc)
+        if storage.STARTUP_DATA_ERROR_MARKER in message:
+            show_error("无法启动:任务历史无法加载", message)
+            return 1
         return _open_client_window()
 
     # 拿到单实例锁 = 本进程是主实例,这时才清上一次的退出请求残留
@@ -379,6 +387,12 @@ def main() -> int:
     import config
     import pagecache
     import auto_refresh
+    import storage
+
+    # 启动自检:状态文件被损坏备份过 / 超限 / 迁移过,都写进日志。
+    # 桌面版没有终端,用户看不到 stdout,所以主提示由前端从 /api/health 拿。
+    for _notice in storage.get_startup_notices():
+        print(f"[启动自检] {_notice.get('detail', _notice)}", file=sys.stderr)
 
     try:
         port, server, loop = start_server_on_free_port(app_module,

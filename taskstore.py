@@ -627,6 +627,11 @@ def _load_persisted() -> None:
             "请先备份并人工清理历史，原文件未被修改"
         )
         log.critical(message)
+        storage.record_startup_notice(
+            "capacity_exceeded",
+            f"tasks.json 超过 {MAX_TASKS_FILE_BYTES} 字节安全上限，启动已失败",
+            file=str(TASKS_FILE),
+        )
         raise TaskStoreLoadError(message) from exc
     if data is None:
         return
@@ -639,6 +644,11 @@ def _load_persisted() -> None:
             "请先备份并人工清理历史，原文件未被修改"
         )
         log.critical(message)
+        storage.record_startup_notice(
+            "capacity_exceeded",
+            f"tasks.json 含 {len(data)} 条记录，超过 {MAX_TOTAL_TASKS} 条安全上限，启动已失败",
+            file=str(TASKS_FILE),
+        )
         raise TaskStoreLoadError(message)
 
     normalised: list[dict] = []
@@ -659,6 +669,14 @@ def _load_persisted() -> None:
 
     with _persist_lock:
         ok = storage.write_json(TASKS_FILE, _snapshot(normalised))
+    # 启动迁移(旧 schema 归一 / 活跃态改标 interrupted)已写回：记一条自检，
+    # 免得「记录被改写过」这件事只存在于日志里(2026-11-30 TECH-08)。
+    storage.record_startup_notice(
+        "schema_migrated",
+        f"任务史已按当前 schema 归一写回（{len(normalised)} 条）",
+        file=str(TASKS_FILE),
+        count=len(normalised),
+    )
     if not ok:
         message = "启动迁移未能写回 tasks.json"
         for task in normalised:

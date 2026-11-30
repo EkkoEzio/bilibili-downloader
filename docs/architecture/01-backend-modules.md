@@ -112,13 +112,15 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 
 **职责**：所有 JSON 文件的原子写、受限读、语法损坏备份。
 
-**关键接口**：`write_json(path, data, indent=None, mode=None) -> bool`；`read_json(path, default=None, max_bytes=None)`；异常 `JsonReadLimitError`。
+**关键接口**：`write_json(path, data, indent=None, mode=None, fsync=None) -> bool`；`read_json(path, default=None, max_bytes=None)`；异常 `JsonReadLimitError`；启动自检 `record_startup_notice(kind, detail, **extra)` / `get_startup_notices()` / `clear_startup_notices()`；常量 `STARTUP_DATA_ERROR_MARKER`。
 
 **不变量**
 
 - **INV-STORAGE-01**：写 = 同目录 `.tmp` + `os.replace`；`allow_nan=False`（NaN 会让浏览器 `JSON.parse` 永久失败）；失败清理临时文件并返回 False，不抛。
 - **INV-STORAGE-02**：读超 `max_bytes` 抛 `JsonReadLimitError`，**不改名、不截断**；只有解析/编码损坏才改名 `.corrupt-<ts>`。
 - **INV-STORAGE-03**：`OSError`（权限/IO 故障）必须上抛，绝不能当成损坏备份后按空数据覆盖真实状态。
+- **INV-STORAGE-04**：敏感文件（`tasks.json` / `up_list.json` / `config.json` / `sess.json` / `auth-context.json`，按**文件名**匹配，源码态与打包态同一套规则）落盘时先 fsync 文件内容再 `os.replace`，替换后再 fsync 父目录；macOS 走 `F_FULLFSYNC`，不支持时降级为普通 fsync。**fsync 失败不得把已成功的写入报成失败**（内容已落盘，只是失去断电保护）——记 error 日志与一条启动自检即可。派生数据（页面缓存）不 fsync。
+- **INV-STORAGE-05**：启动自检条目（损坏备份 / 容量超限 / schema 迁移 / fsync 失败）只进内存不落盘，由 `GET /api/health` 暴露；状态文件超出安全上限时 `app.py` 与 `desktop.py` 抛带 `STARTUP_DATA_ERROR_MARKER` 的 `SystemExit`，桌面壳据此弹系统提示而非当成「已有实例」开客户端窗口。
 
 **改动影响面**：任何「读回来是 None 就重建」的调用方，都要确认自己没有把 IO 故障当空状态。
 

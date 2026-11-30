@@ -28,17 +28,14 @@ from flask import (Flask, request, jsonify, render_template, Response, make_resp
 from werkzeug.exceptions import HTTPException
 
 import qrcode
-import auto_refresh
-import pagecache
-import parsing
-import online
-import up_list
-import bilibili_auth as auth
-import bilibili_api as bapi
-import downloader
-import taskstore
-from config import PORT, BROWSER_COOKIE_SOURCE
+
+# config 与日志要先于业务模块就位:业务模块在 import 期就会读/迁移运行时
+# 状态(taskstore 的 _load_persisted 在 import 时执行),一旦那里抛出
+# 「状态文件超出安全加载边界」,我们要能把错误写进 app.log 并给用户一条
+# 能照做的提示,而不是裸崩在一条 traceback 上。
 import config  # DOWNLOAD_DIR 运行时可变,用 config.DOWNLOAD_DIR 实时读
+from config import PORT, BROWSER_COOKIE_SOURCE
+import storage
 from request_governor import UpstreamRateLimitError, governor
 
 # 日志:控制台 + 有界轮转文件，避免无人值守运行时 app.log 无限增长。
@@ -54,6 +51,47 @@ logging.basicConfig(
 )
 log = logging.getLogger("bd.app")
 _diag_log = logging.getLogger("bd.client")   # 播放器诊断埋点,独立 logger 便于过滤
+
+
+def _startup_data_error_message(exc: Exception) -> str:
+    """把「状态文件起不来」翻译成一条用户能照做的中文提示。
+
+    事实:taskstore 在 import 期加载 tasks.json,超出安全上限时抛
+    TaskStoreLoadError(原文件保持不动,绝不截断)。此前 app.py 与 desktop.py
+    都不捕获,打包版直接崩在启动且没有任何提示——用户只看到「应用闪退」。
+    """
+    tasks_file = config.DATA_DIR / "tasks.json"
+    return (
+        f"{storage.STARTUP_DATA_ERROR_MARKER} {exc}\n"
+        f"  文件位置:{tasks_file}\n"
+        "  原文件未被修改,应用不会替你删它。\n"
+        "  处理办法:先把该文件复制一份留底(改名也行,例如 tasks.json.bak),\n"
+        "  再把超出容量的历史清理掉或整个移走,重新启动应用即可。\n"
+        "  历史下载记录不会丢——备份就在上面那个路径里。"
+    )
+
+
+# 业务模块的 import 期会触碰运行时状态(taskstore._load_persisted 在
+# import 时执行)。这里把「状态文件无法加载」这一种失败翻译成带标记的
+# SystemExit:desktop.py 靠标记把它与「已有另一个实例在跑」区分开——
+# 两者都是 SystemExit,类型上分不开。
+try:
+    import auto_refresh
+    import pagecache
+    import parsing
+    import online
+    import up_list
+    import bilibili_auth as auth
+    import bilibili_api as bapi
+    import downloader
+    import taskstore
+except Exception as exc:  # noqa: BLE001 - 只翻译一种已知失败,其余原样上抛
+    if type(exc).__name__ != "TaskStoreLoadError":
+        raise
+    message = _startup_data_error_message(exc)
+    log.critical("%s", message)
+    print(message, file=sys.stderr)
+    raise SystemExit(message) from exc
 
 # 访问日志脱敏:扫码轮询 ?key= 与二维码图片 ?url=…qrcode_key= 会把「可换取
 # 会话的密钥」原样写进 app.log(2026-11-23 审查);/online/stream/<token> 的
@@ -1621,6 +1659,51 @@ def app_info():
     return jsonify({"ok": True, "packaged": runtime_paths.is_frozen()})
 
 
+@app.route("/api/health")
+@api_errors
+def health():
+    """启动自检 + 关键运行状态(TECH-08)。
+
+    只读、绝不含凭据:返回的是「上一次启动到这一次启动之间,用户的下载
+    历史有没有出事」以及若干运行指标。前端据此在下载页页头给一条可关闭的
+    警示条——否则 tasks.json 被损坏备份后以空表启动,用户的下载历史看起来
+    就是凭空消失了(没有任何界面提示)。
+
+    ``notices`` 里的每一项是 ``{kind, detail, at, ...}``:
+      - ``corrupt_backup``:某个状态文件损坏,已备份为 ``.corrupt-<ts>``;
+      - ``corrupt_backup_failed``:文件损坏且备份失败(更严重,原文件可能还在);
+      - ``capacity_exceeded``:状态文件超过安全上限,启动已失败(由 taskstore 补录);
+      - ``schema_migrated``:旧 schema 已迁移写回(由 taskstore 补录);
+      - ``fsync_failed``:落盘后 fsync 失败,内容在但失去断电保护。
+    """
+    import runtime_paths
+    import storage
+
+    notices = storage.get_startup_notices()
+    return jsonify({
+        "ok": True,
+        "version": _app_version(),
+        "packaged": runtime_paths.is_frozen(),
+        "notices": notices,
+        "notice_count": len(notices),
+        # ffmpeg 检测属 TECH-12:这里先留字段,未实现前为 null。
+        "ffmpeg": None,
+    })
+
+
+def _app_version() -> str:
+    """应用版本号;读不到 VERSION 文件时返回空串(不猜、不硬编码)。"""
+    import runtime_paths
+
+    try:
+        version_file = runtime_paths.base_dir() / "VERSION"
+        if version_file.is_file():
+            return version_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 @app.route("/api/app/quit", methods=["POST"])
 @api_errors
 def app_quit():
@@ -1647,5 +1730,9 @@ if __name__ == "__main__":
     print(f"\n  浏览器打开: http://localhost:{PORT}\n")
     pagecache.purge_stale()  # 清掉超 30 天没更新的缓存文件
     auto_refresh.start_loop()  # 订阅追更轮询(间隔见 config.AUTO_REFRESH_MINUTES)
+    # 启动自检:状态文件被损坏备份过 / 超限 / 迁移过,都在控制台点名,
+    # 免得用户的下载历史「凭空消失」而没有任何线索。
+    for _notice in storage.get_startup_notices():
+        print(f"  [启动自检] {_notice.get('detail', _notice)}")
     app.run(host="127.0.0.1", port=PORT, debug=False, threaded=True,
             use_reloader=False)

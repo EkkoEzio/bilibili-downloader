@@ -175,6 +175,14 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S5 运维
 
+### b站下载:状态文件坏掉/超限时用户「历史凭空消失」且没有任何提示(2026-11-30 TECH-08)
+
+- 规则:三件事曾经互相叠加——(a) `tasks.json` 语法或语义损坏时,`_load_persisted` 备份成 `.corrupt-*` 后**以空表启动**,界面零提示,用户的下载历史看起来凭空消失;(b) 超出容量上限时抛 `TaskStoreLoadError`,但 `app.py` 与 `desktop.py` 都不捕获,打包版直接崩在启动;(c) 旧 schema 迁移会写回文件,但「记录被改写过」只存在于日志。
+- 修法:`storage` 里加模块级启动自检容器(`record_startup_notice` / `get_startup_notices`,只进内存不落盘——落盘会变成第二份真相源),`GET /api/health` 暴露;损坏备份由 `storage.read_json` 自己记,容量超限与 schema 迁移由 `taskstore._load_persisted` 补记两行。
+- **SystemExit 有两种来源**:「已有另一个实例在跑」与「状态文件无法加载」都是 `SystemExit`,类型上分不开。靠 `storage.STARTUP_DATA_ERROR_MARKER` 标记区分:`app.py` 抛带标记的 SystemExit,`desktop.py` 按标记决定「弹系统提示」还是「开客户端窗口」。改这段时两处要一起改。
+- 落盘强度:敏感文件(tasks/up_list/config/sess/auth-context)先 fsync 文件内容再 `os.replace`,替换后再 fsync 父目录;macOS 走 `F_FULLFSYNC`,卷不支持时降级普通 fsync。**fsync 失败不等于写入失败**——内容已经落盘,只是失去断电保护,返回 False 会把一次成功落盘报成失败,比丢掉断电保护更糟。
+- 适用:任何「用户看不见的状态变化」;任何用异常类型区分不了两种语义的退出路径。
+
 ### b站下载:删除路径在网络盘上会冻住整张任务表——文件发现必须出锁(2026-11-30 TECH-09)
 
 - 规则:`delete_tasks_detailed` 原先在 `_persist_lock → _tasks_lock` 内做 `resolve / glob / iterdir / is_file`。下载根落在网络盘、SMB 或已断开的外置盘上时,这些调用会把**整张任务表**冻住——SSE、进度钩子、`/api/tasks` 全部阻塞(不只是删除这一个请求卡住)。现在文件发现在锁外做,顺序:持全部 artifact 锁 → 短锁取快照 → 锁外发现 → 持锁写盘 → 删内存 → 锁外删文件。
