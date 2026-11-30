@@ -33,7 +33,11 @@ def test_retry_loop_present():
     assert "time.sleep" in src, "缺少退避 sleep"
     assert 't.get("cancel")' in src, "缺少取消标志检测"
     assert 't["status"] = "retrying"' in src, "缺少 retrying 状态标记"
-    assert 't["error"] = str(last_err)' in src, "缺少最终 error 记录"
+    # 最终 error 记录:2026-11-30 TECH-09 起,失败终态由 _mark_download_failed
+    # 统一落盘(不再在 _run_download 内直接写 t["error"]),错误文案来源是
+    # 最后一次失败异常。
+    assert "_mark_download_failed" in src, "缺少最终 error 记录"
+    assert "str(last_err)" in src, "最终 error 必须来自最后一次失败异常"
 
 
 def test_cancel_during_governor_wait_skips_ytdlp(monkeypatch):
@@ -1687,9 +1691,255 @@ def test_progress_hook_reset_discards_previous_attempt_state(monkeypatch):
 
 
 def test_run_download_resets_progress_hooks_per_attempt():
-    """重试循环里必须对 progress hook 调 reset():光有 reset 方法不接线没用。"""
+    """重试循环里必须对 progress hook 调 reset():光有 reset 方法不接线没用。
+
+    2026-11-30 TECH-09:准备段(清路径 / 重置进度 / 媒体闸门 / 复查取消)被
+    抽成 _prepare_download_attempt,重置逻辑随之搬进该函数——但它仍由重试
+    循环每次尝试调用,所以「必须接线」的约束不变。
+    """
     src = inspect.getsource(downloader._run_download)
-    assert 'getattr(hook, "reset", None)' in src, "重试前没有重置进度钩子"
+    prep_src = inspect.getsource(downloader._prepare_download_attempt)
+    assert 'getattr(hook, "reset", None)' in prep_src, "重试前没有重置进度钩子"
+    assert "_prepare_download_attempt" in src, "重试循环必须调用准备段"
     loop_idx = src.find("for attempt in range(")
-    reset_idx = src.find('getattr(hook, "reset", None)')
+    reset_idx = src.find("_prepare_download_attempt")
     assert 0 < loop_idx < reset_idx, "重置必须发生在重试循环内部"
+
+
+# ---------- TECH-09:下载失败可观测 + 收尾不重试(2026-11-30) ----------
+
+class _FakeTime:
+    """只保留 time.time(),把退避 sleep 变成空操作。
+
+    重试退避是 2s / 4s 递增 sleep;测试里等真实时间会把用例拖成十几秒。
+    这里替换 downloader.time 命名空间,只提供 time() 与 sleep()。
+    """
+
+    @staticmethod
+    def time():
+        import time as _time
+        return int(_time.time())
+
+    @staticmethod
+    def sleep(seconds):
+        return None
+
+
+def _failing_ydl(calls, exc):
+    """每次调用都抛同一个异常的 YoutubeDL 桩。"""
+    class _FailYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def download(self, urls):
+            calls.append(tuple(urls))
+            raise exc
+    return _FailYDL
+
+
+def test_run_download_logs_each_failed_attempt_and_exhaustion(monkeypatch,
+                                                               tmp_path, caplog):
+    """每次失败尝试一条 WARNING,重试耗尽一条 ERROR。
+
+    回归(2026-11-30 TECH-09):旧实现把异常只存进 last_err,重试与最终失败
+    全程不写日志——错误只落在 tasks.json,运维与用户都看不到「试了几次、
+    每次为什么失败」。
+    """
+    import logging
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    monkeypatch.setattr(downloader, "time", _FakeTime())
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        yt_dlp, "YoutubeDL",
+        _failing_ydl(calls, RuntimeError("模拟下载失败")))
+
+    t = _mk_task("fl1", title="失败视频")
+    try:
+        with caplog.at_level(logging.WARNING, logger="bd.downloader"):
+            downloader._run_download(
+                "fl1", t["url"], "",
+                [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+                  "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("fl1", None)
+
+    assert len(calls) == 3, f"应有 3 次尝试,实际 {len(calls)}"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(warnings) == 3, f"每次尝试都应有 WARNING,实际 {len(warnings)}"
+    assert len(errors) == 1, f"重试耗尽应有 1 条 ERROR,实际 {len(errors)}"
+    # WARNING 里必须带「第几次尝试」与异常类型
+    assert "第 1 次尝试" in warnings[0].getMessage()
+    assert "第 3 次尝试" in warnings[2].getMessage()
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert "模拟下载失败" in warnings[0].getMessage()
+    assert "重试耗尽" in errors[0].getMessage()
+    assert t["status"] == "failed"
+    assert "模拟下载失败" in t["error"]
+
+
+def test_run_download_failure_log_redacts_signed_url(monkeypatch, tmp_path, caplog):
+    """失败原因里的直链/签名不得原样进日志。"""
+    import logging
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    monkeypatch.setattr(downloader, "time", _FakeTime())
+    _reset_dl_config(monkeypatch)
+
+    signed = ("https://cn.bilivideo.com/upgcxcode/test.m4s?sign=abcdef123456"
+              "&token=SECRETTOKENVALUE")
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        yt_dlp, "YoutubeDL",
+        _failing_ydl(calls, RuntimeError(f"HTTP Error 403: {signed}")))
+
+    t = _mk_task("fl2", title="脱敏视频")
+    try:
+        with caplog.at_level(logging.WARNING, logger="bd.downloader"):
+            downloader._run_download(
+                "fl2", t["url"], "",
+                [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+                  "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("fl2", None)
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRETTOKENVALUE" not in text, "签名 token 不得进日志"
+    assert "cn.bilivideo.com" not in text, "直链不得进日志"
+    assert "<url>" in text, "直链应被替换为占位符"
+
+
+def test_run_download_finalize_failure_does_not_retry(monkeypatch, tmp_path, caplog):
+    """收尾(改名对齐)异常不得重试:yt-dlp 只跑一次,任务落 failed。
+
+    回归(2026-11-30 TECH-09):旧实现把「成功后的收尾」和「yt-dlp 执行」
+    放在同一个 try 里,收尾异常被当成可重试的下载错误——已经下好的文件被
+    重下一次,错误文案还是内部异常原文。
+    """
+    import logging
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    monkeypatch.setattr(downloader, "time", _FakeTime())
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+
+    class _OkYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def download(self, urls):
+            calls.append(tuple(urls))
+            return "ok"
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _OkYDL)
+
+    def _boom(task_id):
+        raise RuntimeError("模拟收尾失败")
+
+    monkeypatch.setattr(downloader, "_align_task_file", _boom)
+
+    t = _mk_task("fn1", title="收尾失败视频")
+    try:
+        with caplog.at_level(logging.ERROR, logger="bd.downloader"):
+            downloader._run_download(
+                "fn1", t["url"], "",
+                [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+                  "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("fn1", None)
+
+    assert len(calls) == 1, \
+        f"收尾异常不得触发重试,yt-dlp 应只跑 1 次,实际 {len(calls)} 次"
+    assert t["status"] == "failed", f"收尾异常应落 failed,实际 {t['status']}"
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("下载收尾失败" in r.getMessage() for r in errors), \
+        "收尾异常必须写 ERROR 日志"
+
+
+def test_run_download_rate_limit_error_fails_without_retry(monkeypatch, tmp_path,
+                                                           caplog):
+    """UpstreamRateLimitError 立即失败,不重试(既有分支不得被破坏)。"""
+    import logging
+    from request_governor import UpstreamRateLimitError
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    monkeypatch.setattr(downloader, "time", _FakeTime())
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        yt_dlp, "YoutubeDL",
+        _failing_ydl(calls, UpstreamRateLimitError("风控冷却中")))
+
+    t = _mk_task("rl1", title="风控视频")
+    try:
+        with caplog.at_level(logging.WARNING, logger="bd.downloader"):
+            downloader._run_download(
+                "rl1", t["url"], "",
+                [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+                  "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("rl1", None)
+
+    assert len(calls) == 1, f"风控异常不得重试,实际 {len(calls)} 次"
+    assert t["status"] == "failed"
+
+
+def test_run_download_cancel_still_skips_retry(monkeypatch, tmp_path):
+    """取消仍然立即生效:yt-dlp 抛错后不再重试,任务落 cancelled。"""
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    monkeypatch.setattr(downloader, "time", _FakeTime())
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+
+    class _CancelYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def download(self, urls):
+            calls.append(tuple(urls))
+            downloader._tasks["cx1"]["cancel"] = True
+            raise RuntimeError("任务已取消")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _CancelYDL)
+
+    t = _mk_task("cx1", title="取消视频")
+    try:
+        downloader._run_download(
+            "cx1", t["url"], "",
+            [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+              "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("cx1", None)
+
+    assert len(calls) == 1, f"取消后不得重试,实际 {len(calls)} 次"
+    assert t["status"] == "cancelled", f"应为 cancelled,实际 {t['status']}"

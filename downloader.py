@@ -8,6 +8,7 @@ import importlib.metadata
 import logging
 import math
 import queue
+import re
 import shlex
 import shutil
 import subprocess
@@ -562,6 +563,214 @@ def _finalize_cancelled(task_id: str) -> None:
         _persist_task_state([task_id], "取消终态")
 
 
+# ---------- 下载失败的可观测性(TECH-09) ----------
+
+# 失败原因里可能混着带签名的直链、CDN 参数、账号 cookie。日志只留短原因:
+# 直链整段替换,签名参数值截断,其余长文本按长度截断。
+_MAX_LOGGED_REASON = 160
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+# 常见的凭据/签名参数名。匹配要求左侧是词边界,避免 "design=" 这类普通词
+# 被误判成 "sign="。
+_SECRET_PARAM_RE = re.compile(
+    r"(?i)(?<![\w.-])("
+    r"sign|signature|token|access_key|accesskey|auth|authorization|cookie|"
+    r"session|sessdata|csrf|bili_jct|key|policy|wssig|wstime|wssecret"
+    r")\s*[=:]\s*(\S+)")
+
+
+def _redact_reason(text: str) -> str:
+    """把失败原因压成一条短且脱敏的日志片段。
+
+    直链整体替换为 ``<url>``——B 站的播放地址带签名参数,写进日志等于泄露
+    可直接下载的地址;凭据/签名参数的值截断成前 8 位 + 省略号;其余长文本
+    按长度截断。
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return ""
+    raw = _URL_RE.sub("<url>", raw)
+    raw = _SECRET_PARAM_RE.sub(
+        lambda m: f"{m.group(1)}={m.group(2)[:8]}…", raw)
+    if len(raw) > _MAX_LOGGED_REASON:
+        raw = raw[:_MAX_LOGGED_REASON] + "…"
+    return raw
+
+
+def _log_attempt_failure(task_id: str, attempt: int, exc: BaseException) -> None:
+    """每次失败尝试写一条 WARNING(第几次、异常类型、脱敏短原因)。"""
+    log.warning("下载失败(第 %d 次尝试) task_id=%s 错误类型=%s 原因=%s",
+                attempt, task_id, type(exc).__name__, _redact_reason(str(exc)))
+
+
+def _log_attempts_exhausted(task_id: str, attempts: int,
+                            exc: BaseException | None) -> None:
+    """重试耗尽写一条 ERROR,并把最终原因落到任务上。"""
+    reason = _redact_reason(str(exc)) if exc is not None else "未知错误"
+    log.error("下载重试耗尽 task_id=%s 共尝试 %d 次 错误类型=%s 原因=%s",
+              task_id, attempts,
+              type(exc).__name__ if exc is not None else "None", reason)
+
+
+def _mark_download_failed(task_id: str, error: str) -> None:
+    """把任务落为 failed(不覆盖已取消的任务)并持久化终态。"""
+    changed = False
+    with _tasks_lock:
+        t = _tasks.get(task_id)
+        if t and not t.get("cancel"):
+            t["status"] = "failed"
+            t["error"] = error
+            t["finished_at"] = int(time.time())
+            changed = True
+    if changed:
+        _persist_task_state([task_id], "下载失败终态")
+
+
+def _prepare_download_attempt(task_id: str, url: str,
+                              base_opts: dict) -> tuple[str, dict | None]:
+    """跑一次 yt-dlp 之前的准备与闸门。
+
+    返回 ``(状态, opts)``，状态是：
+
+    - ``"go"``：可以发起本次下载，``opts`` 是本次要用的参数；
+    - ``"cancelled"``：任务已被用户取消，调用方应落 cancelled 终态并返回；
+    - ``"gone"``：任务记录已被删除，调用方直接返回。
+
+    本函数只做「发起下载之前」的事：清掉上一次尝试捕获的路径、重置进度
+    记账、经过媒体启动闸门、复查取消标志。yt-dlp 执行本身在调用方。
+    """
+    # 每次重试都重建 YoutubeDL 实例(避免内部状态污染)，并统一经过媒体启动闸门。
+    with _final_paths_lock:
+        _final_paths.pop(task_id, None)  # 上一次尝试捕获的路径作废
+    # base_opts 在循环外构建,hook 闭包跨 attempt 复用:不清掉上一次尝试的
+    # 流字节与 finished 计数,重试会误判「全部流已完成」而直接报 100%。
+    for hook in base_opts.get("progress_hooks") or ():
+        reset_hook = getattr(hook, "reset", None)
+        if callable(reset_hook):
+            reset_hook()
+    opts = _ydl_opts(base_opts)
+    governor.wait("media", endpoint=url)
+    # governor 等待可能很久(媒体间隔/冷却);期间用户可能已取消。
+    # 不复查就继续创建 YoutubeDL 并发起请求,取消后仍有网络与落盘
+    # 副作用,还要等 yt-dlp 抛 DownloadCancelled 才停(2026-11-23 审查)。
+    with _tasks_lock:
+        t = _tasks.get(task_id)
+        cancelled = bool(t and t.get("cancel"))
+    if not t:
+        return "gone", None
+    if cancelled:
+        return "cancelled", None
+    return "go", opts
+
+
+def _collect_download_artifacts(task_id: str, url: str, page: int,
+                                aligned_media) -> tuple[list[Path], bool, bool]:
+    """下载成功后的产物收集:保存弹幕、刷新 manifest。
+
+    返回 ``(文件列表, 产物是否可确认, 是否中止)``。产物不可确认时任务落
+    failed(「下载命令成功，但无法确认安全落盘媒体」),而不是谎报 done。
+    「中止」表示任务已被删除或已是 failed 终态——调用方直接返回,不再提交。
+    """
+    files: list[Path] = []
+    # 弹幕会新增 sidecar；在同一任务产物锁内保存并再次刷新 manifest，
+    # 终态提交因此包含最终文件集和最终 downloaded_bytes。
+    with artifact_lifecycle(task_id):
+        snapshot = get_task(task_id)
+        if not snapshot or snapshot.get("status") == "failed":
+            return files, False, True
+        try:
+            root = task_download_root(snapshot)
+        except UnsafeDownloadPathError:
+            root = None
+        media = None
+        if aligned_media and root is not None:
+            try:
+                media = resolve_download_path(
+                    aligned_media, must_exist=True, root=root)
+            except (UnsafeDownloadPathError, FileNotFoundError):
+                media = None
+        if media is None:
+            media = manifest_media_path(snapshot)
+        cancelled_before_sidecar = bool(snapshot.get("cancel"))
+        if (not cancelled_before_sidecar and config.SAVE_DANMAKU
+                and media is not None):
+            try:
+                extras.save_danmaku_for(url, media, page)
+            except Exception:
+                log.exception("弹幕保存失败 %s", url)
+        if media is not None:
+            files = refresh_task_manifest(task_id, media)
+        else:
+            latest = get_task(task_id)
+            files = _task_files(latest) if latest else []
+
+    latest_artifacts = get_task(task_id)
+    manifest_required = bool(latest_artifacts and "manifest" in latest_artifacts)
+    authoritative_media = (manifest_media_path(latest_artifacts)
+                           if manifest_required else None)
+    manifest_ok = not manifest_required or authoritative_media is not None
+    return files, manifest_ok, False
+
+
+def _commit_download_terminal(task_id: str, files: list[Path],
+                              manifest_ok: bool) -> tuple[bool, str, str, dict | None]:
+    """提交下载终态。返回 ``(是否 done, 标题, 实际文件名, 终态快照)``。"""
+    downloaded_bytes = 0
+    for path in files:
+        try:
+            downloaded_bytes += path.stat().st_size
+        except OSError:
+            continue
+
+    done_ok = False
+    done_title = ""
+    actual_filename = ""
+    terminal_snapshot = None
+    with _tasks_lock:
+        t = _tasks.get(task_id)
+        if t and t["status"] != "failed":
+            if t.get("cancel"):
+                t["status"] = "cancelled"
+                t["error"] = ""
+            elif not manifest_ok:
+                t["status"] = "failed"
+                t["error"] = "下载命令成功，但无法确认安全落盘媒体"
+            else:
+                t["status"] = "done"
+                t["error"] = ""
+            t["finished_at"] = int(time.time())
+            t["downloaded_bytes"] = downloaded_bytes
+            # done 必然全部流已落盘:进度回写 100。此前 "best" 被 yt-dlp
+            # 解析成单流时 finished(1) < expected(2),进度被聚合逻辑
+            # 封顶 99 且终态不回写,done 卡永远停在 99.x%(2026-11-22 体检)。
+            if t["status"] == "done":
+                t["progress"] = 100
+            done_ok = t["status"] == "done"
+            done_title = str(t.get("title") or "视频")
+            actual_filename = str(t.get("actual_filename") or "")
+            terminal_snapshot = dict(t)
+    if terminal_snapshot is not None:
+        _persist_task_state([task_id], "下载终态与产物清单")
+    return done_ok, done_title, actual_filename, terminal_snapshot
+
+
+def _notify_download_done(task_id: str, done_title: str, actual_filename: str,
+                           files: list[Path],
+                           terminal_snapshot: dict | None) -> None:
+    """下载完成通知。通知失败与任务状态隔离,只记日志。"""
+    media_path = None
+    try:
+        media_path = _notification_media_path(
+            actual_filename, files, terminal_snapshot)
+    except Exception:
+        log.exception("通知媒体路径解析失败 task_id=%s", task_id)
+    if config.NOTIFY:
+        try:
+            _notify_done(task_id, done_title, media_path)
+        except Exception:
+            log.exception("下载完成通知失败 task_id=%s", task_id)
+    log.info("任务完成 %s 《%s》", task_id, done_title)
+
+
 def _run_download(task_id: str, url: str, label: str, formats: list[dict], page: int) -> None:
     # 队列中等待时任务可能已被取消或删除；先检查，避免仍发解析请求。
     with _tasks_lock:
@@ -614,6 +823,7 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
 
     max_retries = 2  # 失败后最多重试 2 次,共尝试 3 次
     last_err = None
+    attempts = 0
     for attempt in range(max_retries + 1):
         # 用户主动取消 → 立刻退出,不算失败也不重试
         # (注意:_persist/_finalize_cancelled 会抢 _tasks_lock,不能在锁内调用)
@@ -645,130 +855,39 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
                 _finalize_cancelled(task_id)
                 return
 
-        # 每次重试都重建 YoutubeDL 实例(避免内部状态污染)，并统一经过媒体启动闸门。
-        with _final_paths_lock:
-            _final_paths.pop(task_id, None)  # 上一次尝试捕获的路径作废
-        # base_opts 在循环外构建,hook 闭包跨 attempt 复用:不清掉上一次尝试的
-        # 流字节与 finished 计数,重试会误判「全部流已完成」而直接报 100%。
-        for hook in base_opts.get("progress_hooks") or ():
-            reset_hook = getattr(hook, "reset", None)
-            if callable(reset_hook):
-                reset_hook()
-        opts = _ydl_opts(base_opts)
+        attempts = attempt + 1
+        # 准备段(清路径 / 重置进度 / 媒体闸门 / 复查取消)也在重试范围内:
+        # 闸门抛出的风控异常同样是「这次尝试没成」。
         try:
-            governor.wait("media", endpoint=url)
-            # governor 等待可能很久(媒体间隔/冷却);期间用户可能已取消。
-            # 不复查就继续创建 YoutubeDL 并发起请求,取消后仍有网络与落盘
-            # 副作用,还要等 yt-dlp 抛 DownloadCancelled 才停(2026-11-23 审查)。
-            with _tasks_lock:
-                t = _tasks.get(task_id)
-                wait_cancelled = bool(t and t.get("cancel"))
-            if not t:
-                return
-            if wait_cancelled:
-                _finalize_cancelled(task_id)
-                return
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            # 成功：先对齐主媒体。align 会安全刷新一次 manifest。
-            aligned_media = _align_task_file(task_id)
-            files: list[Path] = []
-            done_title = ""
-            actual_filename = ""
-
-            # 弹幕会新增 sidecar；在同一任务产物锁内保存并再次刷新 manifest，
-            # 终态提交因此包含最终文件集和最终 downloaded_bytes。
-            with artifact_lifecycle(task_id):
-                snapshot = get_task(task_id)
-                if not snapshot or snapshot.get("status") == "failed":
-                    return
-                try:
-                    root = task_download_root(snapshot)
-                except UnsafeDownloadPathError:
-                    root = None
-                media = None
-                if aligned_media and root is not None:
-                    try:
-                        media = resolve_download_path(
-                            aligned_media, must_exist=True, root=root)
-                    except (UnsafeDownloadPathError, FileNotFoundError):
-                        media = None
-                if media is None:
-                    media = manifest_media_path(snapshot)
-                cancelled_before_sidecar = bool(snapshot.get("cancel"))
-                if (not cancelled_before_sidecar and config.SAVE_DANMAKU
-                        and media is not None):
-                    try:
-                        extras.save_danmaku_for(url, media, page)
-                    except Exception:
-                        log.exception("弹幕保存失败 %s", url)
-                if media is not None:
-                    files = refresh_task_manifest(task_id, media)
-                else:
-                    latest = get_task(task_id)
-                    files = _task_files(latest) if latest else []
-
-            latest_artifacts = get_task(task_id)
-            manifest_required = bool(latest_artifacts and "manifest" in latest_artifacts)
-            authoritative_media = (manifest_media_path(latest_artifacts)
-                                   if manifest_required else None)
-            manifest_ok = not manifest_required or authoritative_media is not None
-
-            downloaded_bytes = 0
-            for path in files:
-                try:
-                    downloaded_bytes += path.stat().st_size
-                except OSError:
-                    continue
-
-            done_ok = False
-            terminal_snapshot = None
-            with _tasks_lock:
-                t = _tasks.get(task_id)
-                if t and t["status"] != "failed":
-                    if t.get("cancel"):
-                        t["status"] = "cancelled"
-                        t["error"] = ""
-                    elif not manifest_ok:
-                        t["status"] = "failed"
-                        t["error"] = "下载命令成功，但无法确认安全落盘媒体"
-                    else:
-                        t["status"] = "done"
-                        t["error"] = ""
-                    t["finished_at"] = int(time.time())
-                    t["downloaded_bytes"] = downloaded_bytes
-                    # done 必然全部流已落盘:进度回写 100。此前 "best" 被 yt-dlp
-                    # 解析成单流时 finished(1) < expected(2),进度被聚合逻辑
-                    # 封顶 99 且终态不回写,done 卡永远停在 99.x%(2026-11-22 体检)。
-                    if t["status"] == "done":
-                        t["progress"] = 100
-                    done_ok = t["status"] == "done"
-                    done_title = str(t.get("title") or "视频")
-                    actual_filename = str(t.get("actual_filename") or "")
-                    terminal_snapshot = dict(t)
-            if terminal_snapshot is not None:
-                _persist_task_state([task_id], "下载终态与产物清单")
-
-            # 通知不再创建产物，放在终态提交之后；失败与任务状态隔离。
-            if done_ok:
-                media_path = None
-                try:
-                    media_path = _notification_media_path(
-                        actual_filename, files, terminal_snapshot)
-                except Exception:
-                    log.exception("通知媒体路径解析失败 task_id=%s", task_id)
-                if config.NOTIFY:
-                    try:
-                        _notify_done(task_id, done_title, media_path)
-                    except Exception:
-                        log.exception("下载完成通知失败 task_id=%s", task_id)
-                log.info("任务完成 %s 《%s》", task_id, done_title)
-            return
+            state, opts = _prepare_download_attempt(task_id, url, base_opts)
         except UpstreamRateLimitError as e:
             # 账号冷却期间快速失败，不能用重试循环继续制造请求。
+            _log_attempt_failure(task_id, attempts, e)
             last_err = e
             break
         except Exception as e:
+            _log_attempt_failure(task_id, attempts, e)
+            last_err = e
+            continue
+        if state == "gone":
+            return
+        if state == "cancelled":
+            _finalize_cancelled(task_id)
+            return
+
+        # 只有 yt-dlp 执行段参与重试。成功后的收尾(改名对齐、弹幕、manifest
+        # 刷新、终态提交)在重试 try 之外:收尾异常不是「下载失败」,重试只会
+        # 把已经下好的文件重下一次,并把内部异常原文当错误文案(2026-11-30)。
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except UpstreamRateLimitError as e:
+            # 账号冷却期间快速失败，不能用重试循环继续制造请求。
+            _log_attempt_failure(task_id, attempts, e)
+            last_err = e
+            break
+        except Exception as e:
+            _log_attempt_failure(task_id, attempts, e)
             last_err = e
             # 取消标志置位 → 不再重试(锁内只读标志,收尾放锁外,避免重入死锁)
             with _tasks_lock:
@@ -777,18 +896,37 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
             if cancelled:
                 _finalize_cancelled(task_id)
                 return
+            continue
+
+        # ---- 下载成功:以下收尾不再重试 ----
+        try:
+            # 先对齐主媒体。align 会安全刷新一次 manifest。
+            aligned_media = _align_task_file(task_id)
+            files, manifest_ok, aborted = _collect_download_artifacts(
+                task_id, url, page, aligned_media)
+            if aborted:
+                return
+            (done_ok, done_title, actual_filename,
+             terminal_snapshot) = _commit_download_terminal(
+                task_id, files, manifest_ok)
+        except Exception as e:
+            # 收尾异常不重试:文件已经下好,重试只会把同一份内容再下一遍。
+            # 任务错误用稳定中文文案(内部异常原文只进日志)——旧实现把收尾
+            # 异常当下载错误重试,顺带把内部异常原文当成了用户可见的错误。
+            log.exception("下载收尾失败 task_id=%s 错误类型=%s 原因=%s",
+                          task_id, type(e).__name__, _redact_reason(str(e)))
+            _mark_download_failed(task_id, "下载完成后的产物处理失败")
+            return
+
+        # 通知不再创建产物，放在终态提交之后；失败与任务状态隔离。
+        if done_ok:
+            _notify_download_done(task_id, done_title, actual_filename,
+                                  files, terminal_snapshot)
+        return
 
     # 全部尝试失败
-    changed = False
-    with _tasks_lock:
-        t = _tasks.get(task_id)
-        if t and not t.get("cancel"):
-            t["status"] = "failed"
-            t["error"] = str(last_err)
-            t["finished_at"] = int(time.time())
-            changed = True
-    if changed:
-        _persist_task_state([task_id], "下载失败终态")
+    _log_attempts_exhausted(task_id, attempts, last_err)
+    _mark_download_failed(task_id, str(last_err) if last_err is not None else "未知错误")
 
 
 def _new_task(url: str, label: str, page: int, *, title: str,
