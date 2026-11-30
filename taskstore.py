@@ -887,6 +887,13 @@ def legacy_dirs(*, root=None) -> list[Path]:
 # 与分片状态文件 `.ytdl`。这类文件按定义不是任何最终产物。
 _PARTIAL_FILE_MARKS = (".part", ".ytdl")
 
+# yt-dlp 合并阶段留下的临时文件:``<stem>.temp.<ext>``。
+# yt_dlp.utils.prepend_extension(filename, 'temp') 把 ``<stem>.mp4`` 变成
+# ``<stem>.temp.mp4``(yt_dlp/postprocessor/ffmpeg.py 的 FFmpegMergerPP /
+# FFmpegFixupPostProcessor)。合并被打断(取消、ffmpeg 失败、进程被杀)时它
+# 不会被删,也不进 manifest,只能靠这里的规则识别为半成品。
+_MERGE_TEMP_MARK = ".temp."
+
 
 def _is_partial_temp_name(name: str, expected_stem: str) -> bool:
     """名字是否为期望 stem 对应的 yt-dlp 半成品临时文件。
@@ -897,14 +904,26 @@ def _is_partial_temp_name(name: str, expected_stem: str) -> bool:
     连字符、下划线):``stem_belongs`` 用它判断「同前缀更长标题」是否属于
     同一任务,照搬到这里会把另一条任务(可能正在下载)的 ``.part`` 一起
     删掉——``直播回放`` 的删除会清掉 ``直播回放 完整版.mp4.part``。
+
+    合并临时文件 ``<stem>.temp.<ext>`` 同样只认「自己的 stem」:别人的
+    ``别的视频.temp.mp4`` 因为 stem 前缀不同而自然不匹配;同 stem 的正片
+    ``<stem>.mp4`` 也不匹配(它不是 ``.temp.`` 结构)。扩展名只放行媒体
+    容器——无法证明归属的文件一律保留。
     """
     if not name.startswith(expected_stem):
         return False
     rest = name[len(expected_stem):]
     if not rest.startswith("."):
         return False
-    return (name.endswith(".part") or ".part-" in name
-            or name.endswith(".ytdl"))
+    if (name.endswith(".part") or ".part-" in name
+            or name.endswith(".ytdl")):
+        return True
+    if not rest.startswith(_MERGE_TEMP_MARK):
+        return False
+    ext = rest[len(_MERGE_TEMP_MARK):]
+    if not ext or "." in ext:
+        return False
+    return f".{ext.lower()}" in MEDIA_EXTS
 
 
 def _partial_download_files(expected_stem: str, *, root=None) -> list[Path]:
@@ -1095,6 +1114,30 @@ def _files_for_destructive_delete(task: dict, *, root=None) -> list[Path]:
     return _file_family(candidates[0], root=safe_root)
 
 
+def _discover_deletable_files(task: dict) -> tuple[list[Path], Optional[Path]]:
+    """发现该任务允许删除的文件,以及它固定的下载根。
+
+    这里做的是文件系统 IO(``resolve`` / ``glob`` / ``iterdir`` / ``is_file``),
+    调用方**必须**在 ``_persist_lock`` / ``_tasks_lock`` 之外调用:下载根落在
+    网络盘或已断开的外置盘上时,这些调用会把整张任务表冻住——SSE、进度钩子、
+    ``/api/tasks`` 全部阻塞(2026-11-30 TECH-09)。
+
+    返回 ``([], None)`` 表示「下载根不安全,一个文件都不许删」。
+    """
+    task_id = task.get("task_id")
+    try:
+        root = task_download_root(task)
+    except UnsafeDownloadPathError:
+        log.warning("任务 %s 的下载根不安全，跳过文件删除", task_id)
+        return [], None
+    try:
+        files = _files_for_destructive_delete(task, root=root)
+    except UnsafeDownloadPathError:
+        log.warning("任务 %s 的下载根不安全，跳过文件删除", task_id)
+        return [], None
+    return files, root
+
+
 def delete_tasks_detailed(task_ids: list, delete_file: bool) -> dict:
     """保守删除终态记录，并返回记录与文件层面的可观察结果。
 
@@ -1102,6 +1145,12 @@ def delete_tasks_detailed(task_ids: list, delete_file: bool) -> dict:
     文件计数全部以「文件」为单位：``file_skipped_count`` 是已不存在的文件数
     (含已被并发删除的 .part 临时文件)；没有任何可安全确认产物的任务不
     重复计数。调用方可据此区分「记录已删」与「本地文件确实已删」。
+
+    锁纪律(2026-11-30 TECH-09)：文件发现(resolve / glob / iterdir / is_file)
+    一律在 ``_persist_lock`` / ``_tasks_lock`` **之外**做。顺序固定为
+    「持全部 artifact 锁 → 短锁取快照 → 锁外发现文件 → 持锁生成移除记录后的
+    全表快照并写盘 → 删内存记录 → 锁外删文件」。写盘失败时既不删内存记录
+    也不删文件。
     """
     wanted = sorted({str(task_id) for task_id in task_ids})
     result = {
@@ -1119,26 +1168,40 @@ def delete_tasks_detailed(task_ids: list, delete_file: bool) -> dict:
         for task_id in wanted:
             stack.enter_context(artifact_lifecycle(task_id))
 
-        removed: list[dict] = []
+        # 1) 短 _tasks_lock：只取待删任务的当前状态(深拷贝)。锁内不做任何
+        #    文件系统 IO——这一步必须快，否则整张任务表会被冻住。
+        with _tasks_lock:
+            candidates: dict[str, dict] = {}
+            for task_id in wanted:
+                task = _tasks.get(task_id)
+                if not task or task.get("status") in ACTIVE:
+                    continue
+                candidates[task_id] = copy.deepcopy(task)
+        if not candidates:
+            result["partial"] = bool(wanted)
+            return result
+
+        # 2) 文件发现：锁外做。发现时已是终态的任务才进入文件删除候选。
         files_by_task: dict[str, list[Path]] = {}
         roots_by_task: dict[str, Path] = {}
+        if delete_file:
+            for task_id, snapshot_task in candidates.items():
+                files, root = _discover_deletable_files(snapshot_task)
+                files_by_task[task_id] = files
+                if root is not None:
+                    roots_by_task[task_id] = root
+
+        # 3) 回到 _persist_lock → _tasks_lock：以当前表校正，生成移除记录后的
+        #    完整快照并写盘。发现与写盘之间被改动/复活的任务不会被删文件，
+        #    也不会因为快照过期而扩大删除范围。
+        removed: list[dict] = []
         with _persist_lock:
             with _tasks_lock:
                 for task_id in wanted:
                     task = _tasks.get(task_id)
                     if not task or task.get("status") in ACTIVE:
                         continue
-                    snapshot_task = copy.deepcopy(task)
-                    removed.append(snapshot_task)
-                    if delete_file:
-                        try:
-                            root = task_download_root(snapshot_task)
-                            files_by_task[task_id] = _files_for_destructive_delete(
-                                snapshot_task, root=root)
-                            roots_by_task[task_id] = root
-                        except UnsafeDownloadPathError:
-                            files_by_task[task_id] = []
-                            log.warning("任务 %s 的下载根不安全，跳过文件删除", task_id)
+                    removed.append(copy.deepcopy(task))
                 if not removed:
                     result["partial"] = bool(wanted)
                     return result
@@ -1160,6 +1223,7 @@ def delete_tasks_detailed(task_ids: list, delete_file: bool) -> dict:
                 for task_id in removed_ids:
                     _final_paths.pop(task_id, None)
 
+        # 4) 锁外删文件。删除顺序的最后一环：记录已落盘移除、内存记录已删。
         if delete_file:
             # 仍**活跃**任务的期望名:同标题任务可能还在下载(其 .part 是进行中
             # 状态),绝不能因为删除另一条同标题记录而误清。终态任务自己的
@@ -1177,6 +1241,13 @@ def delete_tasks_detailed(task_ids: list, delete_file: bool) -> dict:
             claimed_temps: set[str] = set()
             for task in removed:
                 task_id = task["task_id"]
+                if task_id not in files_by_task:
+                    # 发现之后、落盘之前才转入终态的任务：此刻补一次发现，
+                    # 仍然不在任何锁内。
+                    files, root = _discover_deletable_files(task)
+                    files_by_task[task_id] = files
+                    if root is not None:
+                        roots_by_task[task_id] = root
                 paths = list(files_by_task.get(task_id, []))
                 # 从未确认主媒体的任务(取消/失败/中断):manifest 为空,
                 # 但 yt-dlp 可能已留下半成品 .part。删除文件时一并清理;

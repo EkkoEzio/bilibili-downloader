@@ -175,6 +175,14 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S5 运维
 
+### b站下载:删除路径在网络盘上会冻住整张任务表——文件发现必须出锁(2026-11-30 TECH-09)
+
+- 规则:`delete_tasks_detailed` 原先在 `_persist_lock → _tasks_lock` 内做 `resolve / glob / iterdir / is_file`。下载根落在网络盘、SMB 或已断开的外置盘上时,这些调用会把**整张任务表**冻住——SSE、进度钩子、`/api/tasks` 全部阻塞(不只是删除这一个请求卡住)。现在文件发现在锁外做,顺序:持全部 artifact 锁 → 短锁取快照 → 锁外发现 → 持锁写盘 → 删内存 → 锁外删文件。
+- 顺带收紧:发现与写盘之间被**复活成活跃态**的任务,记录与文件都保留(旧实现会照样移除记录)。这是「不得扩大删除范围」的自然结果,不是新功能。
+- 半成品识别:yt-dlp 合并被打断会留下 `<stem>.temp.<ext>`(来自 `yt_dlp.utils.prepend_extension`),它不进 manifest、只能靠文件名规则识别。规则只认「自己的 stem + `.temp.` + 媒体容器扩展名」——同 stem 的正片 `.mp4` 不匹配,别人的 temp 也不匹配。
+- 源码契约测试会被函数拆分打破:用 `inspect.getsource(...)` 断言的用例(本项目在 `tests/test_app.py` 与 `tests/test_downloader.py` 都有)在把逻辑拆进 helper 后必须同步改断言位置,否则测的是旧位置。
+- 适用:任何在表锁内做文件 IO 的路径;任何用 `inspect.getsource` 锁实现细节的测试。
+
 ### b站下载:Flask 模板缓存坑——改模板不重启=版本号白发(2026-11-16 对勾死区排障确认)
 
 - app.py 是 debug=False + use_reloader=False,Jinja 编译缓存不查 mtime:改 index.html(含 ?v= 版本号)后不重启服务器,浏览器永远拿旧 HTML。11-16 对勾死区报障的第二层根源:上一批 pointer-events:none 修复+版本号 o 从未到达用户浏览器(服务器一直发 n)。排查口令:curl 首页 grep 版本号,与磁盘模板不一致=该重启了。

@@ -322,7 +322,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 
 | 锁 | 保护 |
 |---|---|
-| `_tasks_lock` | 内存任务表；慢 IO 不在锁内 |
+| `_tasks_lock` | 内存任务表；慢 IO 不在锁内（删除路径的文件发现已移出，见 INV-TASK-09） |
 | `_persist_lock` | 串行化 `tasks.json` 快照提交 |
 | `_final_paths_lock` | yt-dlp 后处理器交给文件层的运行时路径 |
 | `artifact_lifecycle(task_id)` | 同一任务的改名 / 清单刷新 / 删除串行 |
@@ -358,6 +358,7 @@ queued ──► downloading ──► merging ──► done
 - **INV-TASK-04**：manifest 是文件事实源；`actual_filename` 只用于展示与旧数据兼容。
 - **INV-TASK-05**：`artifact_root` 创建时钉死；切换下载目录不得把旧任务重绑到新目录同名文件。
 - **INV-TASK-06**：删除必须先持久化「移除记录后的完整表」，再删内存，最后删文件；记录写盘失败不得 unlink。
+- **INV-TASK-09**：删除路径的**文件发现**（`resolve` / `glob` / `iterdir` / `is_file`）必须在 `_persist_lock` / `_tasks_lock` **之外**做——下载根落在网络盘或已断开的外置盘上时，这些调用会把整张任务表冻住（SSE、进度钩子、`/api/tasks` 全部阻塞）。顺序固定：持全部 artifact 锁 → 短锁取快照 → 锁外发现文件 → 持锁生成移除快照并写盘 → 删内存 → 锁外删文件。发现与写盘之间被复活成活跃态的任务，其记录与文件都保留，不得扩大删除范围。
 - **INV-TASK-07**：manifest 任务只删清单明确列出的安全路径；legacy 任务只有主媒体候选唯一才允许删文件；根外路径、根内 symlink 指向根外一律拒绝。
 - **INV-TASK-08**：取消是 durable-before-publish：先写 `cancelling` 快照成功，才发布 `cancel=True` 与状态；期间任务已终结则按现表校正磁盘，不复活旧任务。
 
@@ -395,6 +396,7 @@ queued ──► downloading ──► merging ──► done
 
 - **INV-DL-01**：所有单任务、批量、追更共享同一任务表、队列、worker 池、gate；不得按批次另起线程池。
 - **INV-DL-02**：进度只在内存态更新并节流持久化；终态必须与 manifest、`downloaded_bytes`、`finished_at` 一并提交。
+- **INV-DL-06**：只有 **yt-dlp 执行段**（及其之前的准备段）参与重试；改名对齐 / 弹幕 / manifest 刷新 / 终态提交属于**收尾段**，异常直接落 `failed`（错误文案「下载完成后的产物处理失败」）不重试。每次失败尝试写一条 WARNING、重试耗尽写一条 ERROR，原因经脱敏（直链整段替换、凭据参数值截断）。用户可见的 `task["error"]` 仍是原始原因，**脱敏只作用于日志**。
 - **INV-DL-03**：删除活动任务：先持久化取消意图 → 不持任务表锁等 runtime 静默（10s 超时）→ 仍活动则保留记录与文件。
 - **INV-DL-04**：`clear_tasks` 只清终态；`clean_invalid_records` 只清失败与「done 但文件不存在」。
 - **INV-DL-05**：`drain_for_shutdown` 预算 8 秒；退出不得久等。

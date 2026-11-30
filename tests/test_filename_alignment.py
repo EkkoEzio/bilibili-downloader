@@ -1179,3 +1179,195 @@ def test_delete_result_counts_files_not_tasks(monkeypatch, tmp_path):
     assert result["file_skipped_count"] == 0, \
         "没有任何产物的任务不应计入文件级 skipped 计数"
     assert result["partial"] is False
+
+
+# ---------- TECH-09:合并临时文件残留 + 删除路径锁纪律(2026-11-30) ----------
+
+def test_partial_temp_name_matches_merge_temp_only():
+    """yt-dlp 合并临时文件 `<stem>.temp.<ext>` 算半成品;正片与别人的不算。
+
+    回归(2026-11-30 TECH-09):yt_dlp.utils.prepend_extension(filename, 'temp')
+    把 `<stem>.mp4` 变成 `<stem>.temp.mp4`(yt_dlp/postprocessor/ffmpeg.py 的
+    FFmpegMergerPP / FFmpegFixupPostProcessor)。合并被打断(取消、ffmpeg 失败、
+    进程被杀)时它不会被删,也不进 manifest,旧实现永远清不掉。
+    """
+    # 自己的合并临时文件:命中
+    assert taskstore._is_partial_temp_name("直播回放.temp.mp4", "直播回放")
+    assert taskstore._is_partial_temp_name("直播回放.temp.mkv", "直播回放")
+    # 同 stem 的正片不是半成品
+    assert not taskstore._is_partial_temp_name("直播回放.mp4", "直播回放")
+    # 别的任务的临时文件不得被当成自己的
+    assert not taskstore._is_partial_temp_name("别的视频.temp.mp4", "直播回放")
+    # 同前缀但标题更长的邻居:沿用既有 .part 语义,不得命中
+    assert not taskstore._is_partial_temp_name("直播回放 完整版.temp.mp4", "直播回放")
+    # 既有 .part / .ytdl 语义不变
+    assert taskstore._is_partial_temp_name("直播回放.mp4.part", "直播回放")
+    assert taskstore._is_partial_temp_name("直播回放.f303.mp4.part", "直播回放")
+    assert taskstore._is_partial_temp_name("直播回放.mp4.ytdl", "直播回放")
+    assert not taskstore._is_partial_temp_name("直播回放.mp4", "直播回放")
+
+
+def test_delete_file_removes_leftover_merge_temp_files(monkeypatch, tmp_path):
+    """删除取消/失败任务时,合并残留 `<stem>.temp.mp4` 一并清理。"""
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    (tmp_path / "直播回放.temp.mp4").write_bytes(b"t" * 20)
+    (tmp_path / "直播回放.temp.mkv").write_bytes(b"t" * 20)
+    # 别人的合并临时文件:不得被清
+    other = tmp_path / "别人的视频.temp.mp4"
+    other.write_bytes(b"o" * 10)
+    _mk_task("pt8", status="cancelled", title="直播回放")
+    try:
+        taskstore.delete_tasks(["pt8"], delete_file=True)
+    finally:
+        downloader._tasks.pop("pt8", None)
+    assert not (tmp_path / "直播回放.temp.mp4").exists(), \
+        "合并残留临时文件应被清理"
+    assert not (tmp_path / "直播回放.temp.mkv").exists(), \
+        "合并残留临时文件应被清理"
+    assert other.exists(), "别的任务的临时文件不得被误删"
+
+
+def _tasks_lock_held() -> bool:
+    """此刻任务表锁是否被占用(测试单线程,故只可能是本线程持有)。"""
+    probe = taskstore._tasks_lock
+    acquired = probe.acquire(blocking=False)
+    if acquired:
+        probe.release()
+        return False
+    return True
+
+
+def test_delete_path_does_not_hold_tasks_lock_during_file_discovery(
+        monkeypatch, tmp_path):
+    """删除路径的文件发现(resolve / glob / iterdir / is_file)不得在任务表锁内。
+
+    回归(2026-11-30 TECH-09):旧实现把 resolve / glob / iterdir / is_file
+    放在 ``_tasks_lock`` 内。下载根在网络盘或已断开的外置盘上时,这些调用会
+    把整张任务表冻住——SSE、进度钩子、``/api/tasks`` 全部阻塞。
+
+    这里在文件发现的入口挂观测桩:每次进入都记录「任务表锁此刻是否被占」。
+    """
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    _mk_task("lp1", status="cancelled", title="锁纪律视频")
+
+    observed: list[bool] = []
+
+    def _probe(fn):
+        def wrapper(*args, **kwargs):
+            observed.append(_tasks_lock_held())
+            return fn(*args, **kwargs)
+        return wrapper
+
+    monkeypatch.setattr(taskstore, "task_download_root",
+                        _probe(taskstore.task_download_root))
+    monkeypatch.setattr(taskstore, "_files_for_destructive_delete",
+                        _probe(taskstore._files_for_destructive_delete))
+    monkeypatch.setattr(taskstore, "resolve_download_path",
+                        _probe(taskstore.resolve_download_path))
+
+    try:
+        taskstore.delete_tasks(["lp1"], delete_file=True)
+    finally:
+        downloader._tasks.pop("lp1", None)
+
+    assert observed, "删除路径必须真的做过文件发现,否则本用例是空转"
+    assert not any(observed), \
+        f"文件发现时不得持有 _tasks_lock,实际持锁时刻:{observed}"
+
+
+def test_delete_path_frees_task_table_during_slow_file_discovery(
+        monkeypatch, tmp_path):
+    """文件发现很慢(网络盘)时,任务表仍可被其它线程读取。
+
+    与上一条互为佐证:上一条看「发现时不持锁」,本条看「发现期间别的线程
+    真的拿得到锁」——两者都只在发现移出 ``_tasks_lock`` 后成立。
+    """
+    import threading
+
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    _mk_task("lp2", status="cancelled", title="慢发现视频")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_files(task, *, root=None):
+        entered.set()
+        release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(taskstore, "_files_for_destructive_delete", _slow_files)
+
+    outcome: dict = {}
+
+    def _run():
+        outcome["result"] = taskstore.delete_tasks_detailed(
+            ["lp2"], delete_file=True)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    try:
+        assert entered.wait(3), "删除线程应进入文件发现"
+        acquired = taskstore._tasks_lock.acquire(timeout=0.3)
+        if acquired:
+            taskstore._tasks_lock.release()
+        assert acquired, \
+            "文件发现期间任务表锁必须可用(旧实现整段持有它,必然超时)"
+    finally:
+        release.set()
+        worker.join(timeout=10)
+        downloader._tasks.pop("lp2", None)
+
+    assert outcome["result"]["count"] == 1, "慢发现后仍应正常删除记录"
+
+
+def test_delete_path_does_not_delete_files_of_task_revived_before_write(
+        monkeypatch, tmp_path):
+    """发现之后、落盘之前被复活成活跃的任务:不删它的文件。
+
+    语义(2026-11-30 TECH-09):文件发现与写盘之间任务状态可能变。写盘前
+    用「当前表」校正——复活成活跃的任务不进移除集合,因此它的文件一个都
+    不许删(删除范围不得因为重构而扩大)。
+
+    这是把文件发现移出 ``_tasks_lock`` 之后的**更严格**结果:旧实现把
+    发现夹在「状态检查」与「写盘」之间,状态在那段窗口里变了也照样移除;
+    现在写盘前的状态检查发生在发现之后,窗口内复活的记录与文件都保住。
+    """
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    media = tmp_path / "复活视频.mp4"
+    media.write_bytes(b"m" * 10)
+    _mk_task("rv1", status="cancelled", title="复活视频")
+
+    original = taskstore._files_for_destructive_delete
+
+    def _revive_after_discovery(task, *, root=None):
+        # 发现一做完就把任务改回活跃——模拟「删除过程中任务被重新触发」。
+        downloader._tasks["rv1"]["status"] = "downloading"
+        return original(task, root=root)
+
+    monkeypatch.setattr(taskstore, "_files_for_destructive_delete",
+                        _revive_after_discovery)
+    try:
+        result = taskstore.delete_tasks_detailed(["rv1"], delete_file=True)
+    finally:
+        downloader._tasks.pop("rv1", None)
+
+    assert result["count"] == 0, "复活成活跃的任务不应被移除"
+    assert media.exists(), "复活成活跃的任务的文件不得被删除"
+
+
+def test_delete_path_keeps_durable_first_when_write_fails(monkeypatch, tmp_path):
+    """写盘失败:既不移除内存记录,也不删文件(durable-first 红线不变)。"""
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    media = tmp_path / "写盘失败.mp4"
+    media.write_bytes(b"m" * 10)
+    _mk_task("wr1", status="failed", title="写盘失败")
+
+    monkeypatch.setattr(taskstore.storage, "write_json",
+                        lambda path, data, **kwargs: False)
+    try:
+        with pytest.raises(taskstore.TaskStoreWriteError):
+            taskstore.delete_tasks_detailed(["wr1"], delete_file=True)
+        assert "wr1" in downloader._tasks, "写盘失败不得移除内存记录"
+        assert media.exists(), "写盘失败不得删除文件"
+    finally:
+        downloader._tasks.pop("wr1", None)
