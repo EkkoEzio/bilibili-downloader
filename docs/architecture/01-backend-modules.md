@@ -36,6 +36,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 | `auto_refresh.py` | 原子预约、追更扫描、游标、退避 | 调度 |
 | `request_governor.py` | 直接 HTTP 调用的并发/间隔/冷却 | 基础设施 |
 | `desktop.py` | pywebview 壳、托盘、退出编排 | 入口 |
+| `update_check.py` | 检查更新：查 GitHub Releases 最新 tag 并与本地版本比较 | 领域 |
 
 ---
 
@@ -444,7 +445,23 @@ queued ──► downloading ──► merging ──► done
 
 ---
 
-## 20. desktop.py — 桌面壳
+## 20. update_check.py — 检查更新
+
+**职责**：查 GitHub Releases 的最新 tag，与本地 `VERSION` 比较，判断是否有新版。**第二个出站目标**（非 B 站）。
+
+**关键接口**：`check_for_update(force=False)` → 结构化结果；`parse_version(text)` / `compare_versions(left, right)`（语义化版本逐段比数字，**不是字符串比大小**——字符串比较会把 `2.9.0` 判成比 `2.13.0` 新）。
+
+**不变量**
+
+- **INV-UPD-01**：目标主机 `api.github.com` 与仓库坐标都是**写死的常量**，模块不读任何用户输入；请求不带 Cookie / Authorization / 账号标识 / 任务信息 / 本机路径。
+- **INV-UPD-02**：**不经 `request_governor`**——它的冷却是账号级且不区分目标主机，复用会造成双向污染（GitHub 的一次 429 让整个应用进入「B 站限流」冷却）。
+- **INV-UPD-03**：跨主机重定向一律拒绝；同主机最多 3 跳且必须 https + 正确主机 + 标准端口。超时 5 秒。
+- **INV-UPD-04**：所有失败返回 `{ok:false, reason}`，路由回 **200**；`reason` 是稳定机器可读码（`timeout` / `network_error` / `rate_limited` / `redirect_blocked` / `invalid_version` …）。
+- **INV-UPD-05**：成功缓存 1 小时、失败缓存 5 分钟；同一时刻只有一个出站请求（连点不打两次）。**预发布版不提示升级**（对外发布的安装包没有配套的预发布产物），但版本号如实带回。
+
+**失败姿态**：离线 / 超时 / 限流 / GitHub 改版 / 非法版本号，全部结构化返回，不抛异常、不 500。
+
+## 21. desktop.py — 桌面壳
 
 **职责**：pywebview 窗口、托盘、端口选择、ready 探测、退出信号。
 

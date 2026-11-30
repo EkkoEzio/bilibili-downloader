@@ -215,7 +215,8 @@ data: {"code":"task_stream_failed","message":"任务事件流中断"}
 |---|---|---|---|
 | GET | `/api/config` | — | `{ok, download_dir, max_concurrent, ratelimit_mbps, theme, save_danmaku, save_subtitle, save_cover, sort_by_up, notify, auto_refresh_minutes}` |
 | POST | `/api/config` | 任意子集 | `{ok, ...全量配置}`；非法 400 `invalid_config`；写盘失败 500 |
-| GET | `/api/app/info` | — | `{ok, packaged:bool}` | 返回 `app_version` / `yt_dlp_version` / `ffmpeg {ok, version}` / `python_version` / `packaged`；ffmpeg 检测由桌面壳提供（路由层不起子进程），结果不含可执行文件路径 |
+| GET | `/api/app/update-check` | — | `{ok, update_available, current_version, latest_version, latest_is_prerelease, release_url, reason, message, checked_at, from_cache}`。**仅在用户主动触发时出网**；失败也回 200 + `{ok:false, reason}`（`timeout` / `network_error` / `rate_limited` / `redirect_blocked` / `invalid_version` / `unavailable` …）。不经 B 站的请求 governor |
+| GET | `/api/app/info` | — | `{ok, app_version, yt_dlp_version, ffmpeg {ok, version}, python_version, packaged}`；ffmpeg 检测由桌面壳提供（路由层不起子进程），结果不含可执行文件路径 |
 | POST | `/api/app/quit` | — | `{ok}`；仅打包版；写 `quit.request` |
 
 **配置写语义**：未知键忽略；任一字段非法则整体不写；写盘成功后才切换运行时值。
