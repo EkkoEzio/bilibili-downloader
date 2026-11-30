@@ -4,6 +4,12 @@
 qr / cookie_file / browser / none。状态 schema v2 用随机 incarnation 区分每次
 可恢复的认证状态生命期，generation 只在同一 incarnation 内单调；所有运行时
 缓存绑定 (fingerprint, incarnation, generation)，旧请求只能完成，不能回写新身份。
+
+yt-dlp 凭据副本（TECH-07）：yt-dlp 的 YoutubeDL.close() → save_cookies() 会在
+退出时对 cookiefile 做非原子回写，因此任何被交给 yt-dlp 的文件都必须是
+一次性临时副本——QR 导出文件与用户导入的 cookies.txt 原件绝不直接作为
+cookiefile（否则并发实例互踩、登出后在途实例把旧 SESSDATA 写回磁盘）。
+副本由模块级登记表跟踪，按三种时机回收（见 _prune_cookie_copies）。
 """
 import hashlib
 import logging
@@ -50,6 +56,100 @@ _switch_lock = threading.Lock()
 _auth_state_cache = {"path": None, "context": None}
 _cj_cache = {"cj": None, "ts": 0.0, "context": None}
 
+# ---- yt-dlp 凭据副本登记表（TECH-07）----
+# yt-dlp 拥有副本的使用期（解析几秒、下载可长达数小时，且 YoutubeDL 实例
+# 没有 __del__ 兜底 close——bilibili_api 的 WBI signer 持有的实例甚至永不
+# close），无法在「yt-dlp 退出」时刻同步删除，所以改为有界回收：
+# {str(path): creation_monotonic}；登记只增，靠三个回收时机收敛。
+# 命名前缀 _COOKIE_COPY_PREFIX 是副本的磁盘侧标识：logout/save_session/
+# clear_session/启动清理按前缀 glob 兜底，上次进程崩溃留下的未登记副本
+# 也逃不掉。回收阈值 6 小时：下载中的实例可能持句柄数小时，副本在途被删
+# 也无害——yt-dlp close 时 cookiejar.save() 走 open('w') 会重建文件
+# （最坏多一个 0644 残留，下次按前缀清掉），不会让下载失败。
+_COOKIE_COPY_PREFIX = "ytdlp-cookie-"
+_COOKIE_COPY_MAX_AGE = 6 * 3600
+_cookie_copies: dict = {}
+_cookie_copies_lock = threading.Lock()
+
+
+def _register_cookie_copy(path: Path) -> None:
+    with _cookie_copies_lock:
+        _cookie_copies[str(path)] = time.monotonic()
+
+
+def _make_cookie_copy(source: Path, payload: Optional[bytes] = None) -> Optional[Path]:
+    """把凭据内容复制成独立临时副本并登记；失败返回 None（调用方匿名降级）。
+
+    副本放数据目录（同目录原子写 + 随机后缀 + pid），0600；原件永不交给
+    yt-dlp。payload=None 时从 source 读取。"""
+    if payload is None:
+        try:
+            payload = source.read_bytes()
+        except OSError:
+            return None
+    target = SESSION_COOKIE_FILE.with_name(
+        f"{_COOKIE_COPY_PREFIX}{uuid.uuid4().hex}.tmp-{os.getpid()}")
+    if not _atomic_write_bytes(target, payload, mode=0o600):
+        return None
+    _register_cookie_copy(target)
+    return target
+
+
+def _unlink_quietly(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        # PermissionError 等：留到下次回收，不报错。
+        return False
+
+
+def _prune_cookie_copies(max_age: float = _COOKIE_COPY_MAX_AGE) -> None:
+    """删除登记表中创建超过 max_age 的副本（任何 yt-dlp 实例此时早已退出）。
+
+    unlink 失败（PermissionError 等）不报错、登记条目保留，下次回收重试；
+    磁盘上已被外部清掉的条目在此处自然出表。"""
+    now = time.monotonic()
+    with _cookie_copies_lock:
+        expired = [str(p) for p, ts in _cookie_copies.items()
+                   if now - ts >= max_age]
+    for path_str in expired:
+        if _unlink_quietly(Path(path_str)):
+            with _cookie_copies_lock:
+                _cookie_copies.pop(path_str, None)
+
+
+def _purge_cookie_copies_now() -> None:
+    """身份切换/登出时的整体清理：登记表清空 + 磁盘前缀兜底扫。
+
+    本进程内副本创建即登记，登记表 ≈ 磁盘副本；前缀 glob 兜底两类漏网：
+    unlink 失败后仍在登记的条目、上次进程的残留。在途 yt-dlp 实例的副本
+    被删无害——close 时 cookiejar.save() 走 open('w') 重建文件。"""
+    with _cookie_copies_lock:
+        pending = [Path(p) for p in _cookie_copies]
+        _cookie_copies.clear()
+    for p in pending:
+        _unlink_quietly(p)
+    try:
+        leftovers = list(SESSION_COOKIE_FILE.parent.glob(
+            f"{_COOKIE_COPY_PREFIX}*"))
+    except OSError:
+        return
+    for p in leftovers:
+        _unlink_quietly(p)
+
+
+def _prune_cookie_copies_at_startup() -> None:
+    """启动清理：上次进程的登记表已随进程丢失，磁盘前缀是唯一凭证。
+
+    import 期只做轻量 glob + unlink（项目规范允许）；同目录内也可能有
+    yt-dlp close 重建出的 0644 残留副本，一并清掉。"""
+    _purge_cookie_copies_now()
+
+
+# 上次进程残留的 yt-dlp 凭据副本在 import 期兜底清理（轻量 glob+unlink）。
+_prune_cookie_copies_at_startup()
+
 
 class AuthContextChangedError(RuntimeError):
     """请求执行期间认证世代改变；调用方应丢弃旧结果。"""
@@ -65,23 +165,11 @@ def _qr_cookie_file() -> Path:
     return SESSION_COOKIE_FILE.with_name("qr-cookies.txt")
 
 
-def _qr_cookie_export_file(context: dict) -> Path:
-    # 2026-11-23 审查(遗留项 20):按上下文版本命名的专属导出文件。
-    # 重登/换代(_write_state_and_commit_locked 同 incarnation 内 generation+1)
-    # 产生新文件——进行中的旧 yt-dlp 初始化所持有的路径永不被新登录覆盖。
-    # incarnation 在 _make_context 已归一为 32 位 hex,这里仍防御性清洗。
-    inc = re.sub(r"[^0-9a-f]", "", str(context.get("incarnation") or ""))[:32]
-    try:
-        gen = max(0, int(context.get("generation", 0) or 0))
-    except (TypeError, ValueError):
-        gen = 0
-    return SESSION_COOKIE_FILE.with_name(f"qr-cookies-{inc or 'unknown'}-{gen}.txt")
-
-
 def _qr_export_files() -> list:
-    # 全部 QR 导出:共享旧名 + 按上下文命名的新文件。logout/save_session/
+    # 全部 QR 导出:共享旧名 + 按上下文命名的历史文件。logout/save_session/
     # clear_session 据此整体清理;glob 只匹配 qr-cookies*,绝不碰用户导入
-    # 的 COOKIE_FILE。
+    # 的 COOKIE_FILE,也绝不碰 _COOKIE_COPY_PREFIX 副本(后者有自己的登记
+    # 表与前缀清理)。TECH-07 后新导出文件不再产生,存量文件仍要清。
     exports = [SESSION_COOKIE_FILE.with_name("qr-cookies.txt")]
     try:
         exports.extend(sorted(SESSION_COOKIE_FILE.parent.glob("qr-cookies-*.txt")))
@@ -462,6 +550,8 @@ def save_session(sessdata: str, dede_userid: str = "", bili_jct: str = "") -> bo
                 export.unlink(missing_ok=True)
         except OSError:
             log.exception("清理旧 QR cookie 导出失败")
+        # 旧身份名下的 yt-dlp 凭据副本一并回收（副本与导出文件同为凭据沉积）。
+        _purge_cookie_copies_now()
     _reset_identity_data_caches()
     return True
 
@@ -481,6 +571,7 @@ def clear_session() -> None:
             SESSION_COOKIE_FILE.unlink(missing_ok=True)
             for export in _qr_export_files():
                 export.unlink(missing_ok=True)
+            _purge_cookie_copies_now()
         except OSError as exc:
             _restore_file(SESSION_COOKIE_FILE, old_session)
             raise RuntimeError(f"清理扫码凭据失败:{exc}") from exc
@@ -527,7 +618,7 @@ def select_browser() -> bool:
 
 
 def logout() -> bool:
-    """删除 QR/导入/QR 导出凭据并持久化选择 none。"""
+    """删除 QR/导入/QR 导出/yt-dlp 凭据副本并持久化选择 none。"""
     paths = (SESSION_COOKIE_FILE, COOKIE_FILE, *_qr_export_files())
     with _switch_lock:
         current = get_auth_context()
@@ -535,6 +626,7 @@ def logout() -> bool:
         try:
             for path in paths:
                 path.unlink(missing_ok=True)
+            _purge_cookie_copies_now()
         except OSError:
             for path, payload in previous.items():
                 _restore_file(path, payload)
@@ -549,8 +641,12 @@ def logout() -> bool:
 
 
 def write_cookies_txt(sessdata: str, dede_userid: str = "", bili_jct: str = "",
-                      target: Optional[Path] = None) -> None:
-    """把 QR 凭据导出到独立 Netscape 文件，供 yt-dlp 使用。"""
+                      target: Optional[Path] = None,
+                      return_bytes: bool = False):
+    """把 QR 凭据导出成 Netscape 文本。
+
+    target 给定时写入该文件（0600）；return_bytes=True 时不落盘、返回字节串
+    （get_ytdlp_cookie_arg 用它把内容写进一次性副本），两者不同时使用。"""
     lines = [
         "# Netscape HTTP Cookie File",
         "# https://curl.se/docs/http-cookies.html",
@@ -560,13 +656,26 @@ def write_cookies_txt(sessdata: str, dede_userid: str = "", bili_jct: str = "",
         lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t0\tDedeUserID\t{dede_userid}")
     if bili_jct:
         lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t0\tbili_jct\t{bili_jct}")
-    if not _atomic_write_text(target or _qr_cookie_file(), "\n".join(lines) + "\n",
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    if return_bytes:
+        return payload
+    if not _atomic_write_text(target or _qr_cookie_file(), payload.decode("utf-8"),
                               mode=0o600):
         raise RuntimeError("QR Cookie 导出失败")
+    return None
 
 
 def get_ytdlp_cookie_arg(context: Optional[dict] = None) -> dict:
-    """按显式 source 返回 yt-dlp 选项；不会按文件存在顺序猜来源。"""
+    """按显式 source 返回 yt-dlp 选项；不会按文件存在顺序猜来源。
+
+    TECH-07：返回的 cookiefile 永远是一次性 0600 临时副本，绝不把 QR 导出
+    文件或用户导入的 cookies.txt 原件交给 yt-dlp——其 close() 会对
+    cookiefile 做非原子回写（并发实例互踩、登出后旧 SESSDATA 写回磁盘）。
+    每次调用返回独立副本，副本按 _COOKIE_COPY_PREFIX 登记，由
+    save_session/logout/clear_session、调用时超龄回收与启动清理三方收敛。
+    """
+    # 顺带回收超龄副本：登记表有界，不随长时间运行无限增长。
+    _prune_cookie_copies()
     context = dict(context) if isinstance(context, dict) else get_auth_context()
     source = context.get("source")
     if source == "qr":
@@ -574,22 +683,33 @@ def get_ytdlp_cookie_arg(context: Optional[dict] = None) -> dict:
         # 原实现把「当前」session 每次重写进共享固定路径:并发 yt-dlp 初始化
         # 跨身份互写;重登后旧任务的下一次初始化还会拿到新账号的 Cookie。
         # 上下文失效(登出/重登/换代)→ 匿名返回,与 get_cookiejar 对 stale
-        # 上下文返回 None 同一语义;当前上下文 → 导出到专属文件。
+        # 上下文返回 None 同一语义;当前上下文 → 导出一次性副本(不再落到
+        # qr-cookies-<inc>-<gen>.txt,那会被 yt-dlp 回写并与下次调用互踩)。
         if not _context_is_current_without_relock(context):
             return {}
         session = load_session()
         if not _valid_session(session):
             return {}
-        target = _qr_cookie_export_file(context)
-        write_cookies_txt(session["SESSDATA"], session.get("DedeUserID", ""),
-                          session.get("bili_jct", ""), target=target)
+        target = _make_cookie_copy(
+            SESSION_COOKIE_FILE,
+            payload=write_cookies_txt(
+                session["SESSDATA"], session.get("DedeUserID", ""),
+                session.get("bili_jct", ""), return_bytes=True))
+        if target is None:
+            return {}
         if not _context_is_current_without_relock(context):
             # 导出与返回的间隙发生切换:宁可匿名,也不把旧上下文名下的
-            # 新身份 Cookie 交出去。残留文件由 save_session/logout 清理。
+            # 新身份 Cookie 交出去。副本由登记表与身份切换清理收敛。
             return {}
         return {"cookiefile": str(target)}
     if source == "cookie_file":
-        return {"cookiefile": str(COOKIE_FILE)} if _valid_cookie_file(COOKIE_FILE) else {}
+        # 用户导入的 cookies.txt 原件只读:yt-dlp 退出时会把内存 cookie
+        # (可能掺入响应里的新 Set-Cookie)非原子写回 cookiefile,原文件
+        # 一旦被交出去就不再可信。这里返回独立副本,原文件保持只读。
+        if not _valid_cookie_file(COOKIE_FILE):
+            return {}
+        target = _make_cookie_copy(COOKIE_FILE)
+        return {"cookiefile": str(target)} if target is not None else {}
     if source == "browser":
         # 多 profile:把解析到的 profile 一起带上。
         # 不带 profile 时 yt-dlp 只读「Cookies 库 mtime 最新」的那个 profile,
