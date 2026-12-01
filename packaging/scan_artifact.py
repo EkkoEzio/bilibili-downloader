@@ -121,10 +121,13 @@ GENERIC_HOME_NAMES = {
     "nobody", "github", "actions", "home", "tmp", "temp", "usr", "default",
     "_temp", "work", "project", "src", "app", "runneradmin",
 }
-# 上游发行版里烙死的构建者家目录(python.org 的 macOS 通用构建就是 /Users/nad)。
-# 它来自 CPython 官方二进制本身:不可消除、不含开发者信息。红线本意是拦
-# 「开发者自己的家目录路径」,所以放过已知上游构建者,其他 /Users/xxx 照拦。
-UPSTREAM_HOME_NAMES = {"nad"}
+# 上游发行版里烙死的构建者家目录。它们来自上游二进制本身:不可消除、
+# 不含开发者信息。红线本意是拦「开发者自己的家目录路径」,所以放过已知
+# 上游构建者,其他 /Users/xxx、/home/xxx 照拦。
+#   nad     —— CPython 官方 macOS 通用构建(python.org 的发行版)
+#   benedikt —— clr_loader/pythonnet 的上游构建(pywebview 在 Windows 的依赖;
+#               ClrLoader.dll 里烙着 /home/benedikt。2026-12-01 v2.14.0 实测)
+UPSTREAM_HOME_NAMES = {"nad", "benedikt"}
 
 # PyInstaller onedir 里的 CPython 解释器副本(_internal/Python、_internal/python3.x)。
 # macOS 上 python.org 发行版里烙着 /Users/nad 这类上游构建者路径,而 .app 形态
