@@ -104,6 +104,8 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 | POST | `/api/parse-part` | `{url, page}` | `{ok, info}`；多 P 选具体 P 后取格式 |
 | POST | `/api/download` | `{url, label?, page?, uploader_mid?, estimated_mb?}` | `{ok, task_id, disk_warning?}`；重复 409 `duplicate_task`；缓存估算超剩余空间 409 `insufficient_disk`（`needed_mb`/`free_mb`，不建任务） |
 | GET | `/api/disk-space` | — | `{ok, available, free_bytes?, total_bytes?}`；无路径；200 + `available:false` 表示探测失败（前端静默隐藏） |
+| GET | `/api/cleanup/scan` | — | `{ok, files:[{relpath, name, size_bytes}], count, total_bytes, truncated}`；**只含相对路径**（家目录名属身份信息） |
+| POST | `/api/cleanup/apply` | `{names:[relpath]}` | `{ok, deleted, skipped, failed, freed_bytes}`；逐个重新校验（在下载根内 / 仍是残留 / 不属于活跃任务），不满足计 skipped；一次最多 500 个 |
 | POST | `/api/batch/parse` | `{url}` 或 `{urls:[]}` | 单 URL：`{items, title}`；多 URL：`{items}`；单项解析失败以 `{title:"(解析失败…)", url, error}` 占位，不中断整批；累计 >100 → 400 |
 | POST | `/api/batch/download` | `{items:[{url,title?,page?,thumbnail?,uploader?,uploader_mid?,duration?,bvid?,source?,auto_attempt?}], label?}` | `{ok, task_ids, count}`；items 1–100 |
 | POST | `/api/cancel/<task_id>` | — | `{ok}`；持久化取消意图成功才发布 |

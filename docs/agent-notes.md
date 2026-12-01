@@ -262,6 +262,14 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S5 运维
 
+### b站下载:清理残留文件是**永久删除**,不是废纸篓(2026-12-01 PROD-13)
+
+- 口径:仓库没有 `send2trash` 依赖,既有的「删除记录 + 文件」也是 `unlink`。清理残留沿用同一口径,确认框必须写明「永久删除」——不要写成「移到废纸篓」。
+- 识别规则只看文件名:`.part` / `.part-FragN` / `.ytdl` / `<stem>.temp.<媒体扩展名>`。正片与旁挂(`.srt`/`.jpg`)不是残留。
+- 不误删三条:manifest 引用过的文件不算;**活跃任务**正在写的 `.part` 不算;终态任务留下的 `.part` **正是**要清的对象。
+- 路径安全:API 只传相对路径;服务端逐个重新校验(在下载根内、普通文件、仍匹配规则、不属于活跃任务);不跟随符号链接;扫描与删除都不持有任务表锁。
+
+
 ### b站下载:完成通知跨平台 = macOS terminal-notifier / 其余平台常驻托盘(2026-12-01 PROD-17)
 
 - 分发口在 `downloader._notify_done`:`darwin` 走 `_notify_done_macos`(pync 发行包里的 terminal-notifier,支持点击 Finder 显示);其余平台走 `_notify_done_desktop` → `desktop.notify`。

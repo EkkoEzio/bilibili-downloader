@@ -35,6 +35,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 | `downloader.py` | worker/gate、yt-dlp 执行、重试、取消、删除编排 | 执行（核心） |
 | `auto_refresh.py` | 原子预约、追更扫描、游标、退避 | 调度 |
 | `request_governor.py` | 直接 HTTP 调用的并发/间隔/冷却 | 基础设施 |
+| `cleanup.py` | 残留文件扫描与清理（PROD-13） | `cleanup` |
 | `desktop.py` | pywebview 壳、托盘、退出编排 | 入口 |
 | `update_check.py` | 检查更新：查 GitHub Releases 最新 tag 并与本地版本比较 | 领域 |
 

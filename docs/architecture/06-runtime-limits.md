@@ -99,6 +99,8 @@ bilibili_auth:   _switch_lock → _session_lock
 | 合集已见集合 | 500 | 首次基线超限拒绝；任意轮当前条目超限该合集本轮失败；存储按 500 滚动截断 | `up_list.COLLECTION_SEEN_MAX` |
 | 收藏夹内容分页 | 26 页 × 20 = 520 | 页数用尽仍有下一页 → 400 `collection_page_limit`（订阅）/ `page_limit_exceeded`（浏览），不返回不完整列表 | `bilibili_api.fetch_fav_content` |
 | 合集内容分页 | 30 页 × 20 = 600 | 同上 | `bilibili_api.fetch_season_content` |
+| 残留扫描候选 | 2000 个 | 触顶时 `truncated:true` 并提示「先手动清理一部分」，不静默截断 | `cleanup.MAX_CLEANUP_FILES` |
+| 清理删除单次上限 | 500 个 | 400 `invalid_field` | `app` 路由参数校验 |
 | 磁盘空间展示缓存 | 8 秒 | 探测失败 `available:false` 静默隐藏；响应不含路径 | `app._DISK_SPACE_CACHE_SECONDS` |
 | 下载中途磁盘下限 | 200 MB（10 秒节流） | 任务 failed「磁盘空间不足」，不重试；探测异常跳过 | `downloader.DISK_MIN_FREE_BYTES` / `DISK_CHECK_INTERVAL_SECONDS` |
 | 等待队列 `queued` | 500 | 整批 409 `task_capacity_exceeded` | `taskstore.MAX_PENDING_TASKS` |
