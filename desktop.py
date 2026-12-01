@@ -49,6 +49,65 @@ READY_TIMEOUT = 60.0
 # 这里只取 logger:重复 basicConfig 会把 app.py 的轮转文件处理器顶掉。
 log = logging.getLogger("bd.desktop")
 
+# ---------------------------------------------------------------------------
+# 完成通知:托盘图标的 notify(PROD-17)
+# ---------------------------------------------------------------------------
+# 托盘图标在 main() 里创建,而完成通知由下载 worker(另一条线程)触发,
+# 所以这里保留一个模块级引用当「已就绪托盘」的登记处:
+#   * Windows:pystray 的 win32 后端把 notify 映射到 Shell_NotifyIcon 的
+#     气泡/通知,复用常驻托盘,零新增二进制依赖;
+#   * Linux 等:后端实现了 notify 就用,没实现(HAS_NOTIFICATION=False 或
+#     NotImplementedError)就当没有这个能力,安静跳过;
+#   * macOS 不走这里——terminal-notifier 的「点击在 Finder 中显示」是它
+#     独有的,pystray 的 osascript 版做不到,不能替换。
+# 打包态的入口脚本就是本文件,它以 __main__ 身份执行;downloader 查找入口
+# 时必须先看 __main__(见 downloader._desktop_notifier),否则 import
+# desktop 会拿到另一份模块、看不到这里登记过的图标。
+_tray_icon = None
+
+
+def register_tray(icon) -> None:
+    """登记已创建的托盘图标;下载 worker 会从这里取通知通道。"""
+    global _tray_icon
+    _tray_icon = icon
+
+
+def unregister_tray(icon=None) -> None:
+    """注销托盘图标(退出/停止托盘后不再向已死的图标发通知)。
+
+    传 ``icon`` 时只注销同一枚图标,避免晚到的旧图标顶掉新图标。
+    """
+    global _tray_icon
+    if icon is None or _tray_icon is icon:
+        _tray_icon = None
+
+
+def notify(title: str, message: str) -> bool:
+    """用常驻托盘发一条系统通知,返回是否已交给托盘后端;绝不抛异常。
+
+    这是平台无关的完成通知入口(downloader 在非 macOS 分支调用)。
+    通知只是下载完成后的附加能力:没有托盘、后端不支持、Shell_NotifyIcon
+    失败,都只能记日志并返回 False,不能影响下载任务状态或 worker 线程。
+    """
+    icon = _tray_icon
+    if icon is None:
+        log.debug("没有可用的托盘图标,跳过系统通知")
+        return False
+    try:
+        # pystray 用类属性声明后端是否实现通知(xorg 后端显式置 False);
+        # 没实现的后端会抛 NotImplementedError,下面一并兜住。
+        if not getattr(icon, "HAS_NOTIFICATION", True):
+            log.debug("当前托盘后端不支持系统通知")
+            return False
+        icon.notify(message, title)
+        return True
+    except NotImplementedError:
+        log.debug("当前托盘后端不支持系统通知")
+        return False
+    except Exception as exc:  # noqa: BLE001 - 通知失败绝不能影响调用方
+        log.warning("托盘通知发送失败:%s", exc)
+        return False
+
 
 def prepare_environment() -> None:
     """打包后把 bundle 里的可执行目录补进 PATH。
@@ -810,6 +869,10 @@ def main() -> int:
                 tray.stop()
             except Exception as exc:  # noqa: BLE001 - 托盘停不掉也要继续退
                 log.warning("停止托盘失败:%s", exc)
+            finally:
+                # 托盘已停,通知通道随之失效:不清掉会让并发 worker 继续
+                # 往一枚死图标发通知(失败虽被吞掉,但日志会误导)。
+                unregister_tray(tray)
         try:
             server.shutdown()
         except Exception as exc:  # noqa: BLE001 - 同上
@@ -858,6 +921,9 @@ def main() -> int:
             )
             tray = pystray.Icon("bili-download", image, APP_TITLE, menu)
             state["tray"] = tray
+            # 完成通知(Windows 的气泡/通知)复用这枚常驻托盘:登记之后
+            # 下载 worker 才能找到它。见本文件顶部 notify()。
+            register_tray(tray)
             if sys.platform == "darwin":
                 tray.run_detached()
             else:
@@ -875,6 +941,8 @@ def main() -> int:
                 state["tray"].stop()
             except Exception as exc:  # noqa: BLE001 - 退出路径,只记日志
                 log.warning("停止托盘失败:%s", exc)
+            finally:
+                unregister_tray(state["tray"])
         try:
             server.shutdown()
         except Exception as exc:  # noqa: BLE001 - 同上

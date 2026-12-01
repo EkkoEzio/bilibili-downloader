@@ -307,6 +307,18 @@ def _base_opts(fmt_str: str, page: int, task_id: str) -> dict:
     return opts
 
 
+NOTIFICATION_TITLE = "bilibili download"
+
+
+def _safe_notification_title(title: str) -> str:
+    """通知里显示的标题:压平空白、限长,避免撑爆系统通知。
+
+    标题来自上游(bilibili_api / yt-dlp),可能带换行或超长文本;系统通知
+    展示的是单行纯文本,这里统一成与 macOS 分支一致的口径。
+    """
+    return " ".join((title or "视频").split())[:80]
+
+
 def _terminal_notifier_path() -> str | None:
     """返回支持点击动作的 terminal-notifier；优先使用用户安装的新版本。
 
@@ -385,11 +397,45 @@ def _finder_click_action(file_path: str | None) -> str:
     )
 
 
-def _notify_done(task_id: str, title: str, file_path: str | None) -> None:
-    """发送可点击的 macOS 完成通知；任何失败都不得影响下载状态。"""
-    if not config.NOTIFY or sys.platform != "darwin":
-        return
+def _desktop_notifier():
+    """平台无关的桌面通知入口(desktop.notify);找不到返回 None。
 
+    打包态的入口脚本是 desktop.py,它以 ``__main__`` 身份执行;此时再
+    ``import desktop`` 会得到另一份模块,里面没有 main() 登记过的托盘
+    图标。因此与 ``_ffmpeg_detector`` 一样先看 ``__main__``,源码/测试态
+    再走 ``import desktop``。
+    """
+    candidate = getattr(sys.modules.get("__main__"), "notify", None)
+    if callable(candidate):
+        return candidate
+    try:
+        import desktop
+
+        candidate = getattr(desktop, "notify", None)
+    except Exception as exc:  # noqa: BLE001 - 通知能力缺失不该让下载崩掉
+        log.debug("拿不到桌面通知入口:%s", exc)
+        return None
+    return candidate if callable(candidate) else None
+
+
+def _notify_done(task_id: str, title: str, file_path: str | None) -> None:
+    """发送下载完成通知;任何失败都不得影响下载状态。
+
+    macOS 走 terminal-notifier(pync 发行包,支持点击在 Finder 中显示);
+    其余平台复用桌面壳的常驻托盘(Windows 上 pystray 的 notify 映射到
+    Shell_NotifyIcon 的气泡/通知)。没有可用通道时安静跳过——通知是下载
+    完成后的附加能力,绝不能影响任务终态或 worker 线程。
+    """
+    if not config.NOTIFY:
+        return
+    if sys.platform == "darwin":
+        _notify_done_macos(task_id, title, file_path)
+        return
+    _notify_done_desktop(task_id, title)
+
+
+def _notify_done_macos(task_id: str, title: str, file_path: str | None) -> None:
+    """发送可点击的 macOS 完成通知；任何失败都不得影响下载状态。"""
     try:
         notifier = _terminal_notifier_path()
         if not notifier:
@@ -398,10 +444,10 @@ def _notify_done(task_id: str, title: str, file_path: str | None) -> None:
             )
             return
 
-        safe_title = " ".join((title or "视频").split())[:80]
+        safe_title = _safe_notification_title(title)
         argv = [
             notifier,
-            "-title", "bilibili download",
+            "-title", NOTIFICATION_TITLE,
             "-subtitle", "点击在 Finder 中显示",
             "-message", f"《{safe_title}》下载完成",
             "-group", f"bilibili-download-{task_id}",
@@ -425,6 +471,22 @@ def _notify_done(task_id: str, title: str, file_path: str | None) -> None:
             )
     except Exception as exc:
         # 通知是下载完成后的附加能力；二进制发现、命令构造或执行失败时只记日志。
+        log.warning("发送下载完成通知失败 task_id=%s: %s", task_id, exc)
+
+
+def _notify_done_desktop(task_id: str, title: str) -> None:
+    """非 macOS:用桌面壳的托盘图标发系统通知(Windows 气泡/通知)。"""
+    try:
+        notifier = _desktop_notifier()
+        if notifier is None:
+            log.debug("当前平台没有可用的桌面通知入口 task_id=%s", task_id)
+            return
+        message = f"《{_safe_notification_title(title)}》下载完成"
+        delivered = notifier(NOTIFICATION_TITLE, message)
+        if delivered is False:
+            # 没有托盘 / 后端不支持(如 Linux xorg):这是能力缺失,不是错误。
+            log.debug("桌面通知未送达(托盘不可用或不支持) task_id=%s", task_id)
+    except Exception as exc:  # noqa: BLE001 - 通知失败只记日志
         log.warning("发送下载完成通知失败 task_id=%s: %s", task_id, exc)
 
 
