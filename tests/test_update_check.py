@@ -200,13 +200,16 @@ def client():
 
 
 def test_route_returns_structured_result(client, recorder):
-    recorder._response = _FakeResponse(payload={"tag_name": "v2.14.0"})
+    # 样本用 v99.0.0 而不是「当前版本 + 1」:后者会与真实仓库版本耦合——
+    # 发版时 VERSION 一变,「有新版」的断言就悄悄失效(2026-12-01 发版实测:
+    # v2.14.0 发布后这条立刻红,把三个平台的出包全挡住了)。
+    recorder._response = _FakeResponse(payload={"tag_name": "v99.0.0"})
     response = client.get("/api/app/update-check")
     assert response.status_code == 200
     body = response.get_json()
     assert body["ok"] is True
     assert body["update_available"] is True
-    assert body["latest_version"] == "v2.14.0"
+    assert body["latest_version"] == "v99.0.0"
     assert body["current_version"]
     assert body["release_url"].startswith("https://github.com/")
     assert recorder.count == 1

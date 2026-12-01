@@ -34,7 +34,7 @@ def _usable_bash():
     """找一个能真正执行的 bash;没有就返回 None(调用方 skip)。
 
     为什么要探测而不是直接 ``shutil.which("bash")``:Windows runner 上
-    PATH 里的 ``bash`` 可能解析到 ``C:\Windows\System32\bash.exe``
+    PATH 里的 ``bash`` 可能解析到 WSL 的启动器(System32 下的 bash.exe)
     ——那是 **WSL 的启动器**,未装 WSL 时它返回 1 且输出 UTF-16 乱码,
     看起来像「脚本语法错误」(2026-12-01 CI 实测)。发版脚本本就只在
     维护者的 macOS 上运行,CI 的 Windows/macOS job 只负责出包——所以
