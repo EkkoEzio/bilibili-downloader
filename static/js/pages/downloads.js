@@ -934,6 +934,69 @@ export async function clearInvalidRecords() {
   }
 }
 
+/* ---------- 残留文件清理(PROD-13) ----------
+   合并/下载被打断留下的 .part / .ytdl / .temp.<ext> 不进 manifest,
+   「删除记录 + 文件」那条路径也清不掉它们,只能靠这里显式清理。
+
+   口径:**永久删除**。仓库没有废纸篓依赖(既有的「删除记录 + 文件」也是
+   unlink),所以确认框必须写明「永久删除」,不假装能撤销。
+   服务端只接受相对路径,每个名字都会重新校验(在下载根内、仍是残留、
+   不属于活跃任务);取消则什么都不删。 */
+export async function cleanupResidualFiles() {
+  const button = document.getElementById('cleanup-residual-btn');
+  let scan;
+  try {
+    await withPending(button, '扫描中…', async () => {
+      scan = await getJSON('/api/cleanup/scan');
+      if (!scan || !scan.ok) throw new Error('扫描失败');
+    });
+  } catch (error) {
+    const message = error.message || '扫描失败';
+    announce(message, true);
+    toast(message);
+    return;
+  }
+  const files = Array.isArray(scan.files) ? scan.files : [];
+  if (!files.length) {
+    const message = scan.truncated
+      ? '残留文件太多（超过 2000 个），请先手动清理一部分再试'
+      : '没有残留文件';
+    announce(message);
+    toast(message);
+    return;
+  }
+  const total = formatBytes(Number(scan.total_bytes) || 0);
+  const list = files.slice(0, 20).map((item) => item.name).join('、');
+  const more = files.length > 20 ? ` 等 ${files.length} 个文件` : '';
+  const accepted = await confirmAction({
+    title: '清理残留文件？',
+    message: `将永久删除 ${files.length} 个残留文件（${total}）：${list}${more}。`
+      + '这些是下载或合并中断留下的中间文件，不包含任何已完成的视频。',
+    detail: '删除后无法恢复；已完成的视频与下载记录都不受影响。',
+    confirmLabel: '永久删除',
+  });
+  if (!accepted) return;
+  try {
+    let result;
+    await withPending(button, '清理中…', async () => {
+      result = await postJSON('/api/cleanup/apply',
+                              { names: files.map((item) => item.relpath) });
+      if (!result || !result.ok) throw new Error(result.error || '清理失败');
+    });
+    const message = result.deleted
+      ? `已清理 ${result.deleted} 个残留文件（${formatBytes(Number(result.freed_bytes) || 0)}）`
+        + (result.skipped ? `，跳过 ${result.skipped} 个` : '')
+        + (result.failed ? `，${result.failed} 个删除失败` : '')
+      : '没有可清理的残留文件';
+    announce(message, !!(result.failed));
+    toast(message);
+  } catch (error) {
+    const message = error.message || '清理失败';
+    announce(message, true);
+    toast(message);
+  }
+}
+
 export async function revealTask(taskId) {
   if (!taskId) return;
   try {

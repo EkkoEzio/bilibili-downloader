@@ -95,6 +95,7 @@ Object.assign(window, {
   delSelected: downloads.delSelected,
   clearAllRecords: downloads.clearAllRecords,
   clearInvalidRecords: downloads.clearInvalidRecords,
+  cleanupResidualFiles: downloads.cleanupResidualFiles,
   dismissFfmpegWarn: downloads.dismissFfmpegWarn,
   cancelTask: downloads.cancelTask,
   redownloadTask: downloads.redownloadTask,

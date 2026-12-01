@@ -87,6 +87,7 @@ try:
     import bilibili_api as bapi
     import downloader
     import taskstore
+    import cleanup
 except Exception as exc:  # noqa: BLE001 - 只翻译一种已知失败,其余原样上抛
     if type(exc).__name__ != "TaskStoreLoadError":
         raise
@@ -972,6 +973,46 @@ def tasks_clean_invalid():
     """删除失败/失效记录:下载失败的任务 + 已完成但本地文件已不存在(被删/改名)的任务。
     只删记录,不碰文件(失效的本就没有文件)。"""
     return jsonify({"ok": True, **downloader.clean_invalid_records()})
+
+
+# ---------- 残留文件清理(PROD-13) ----------
+#
+# 合并/下载被打断留下的 ``.part`` / ``.ytdl`` / ``.temp.<ext>`` 不进 manifest,
+# 不被任何任务清单追踪,「删除记录 + 文件」那条路径也清不掉它们。
+# 两个接口:scan 只读、apply 删。**都不接受绝对路径**——前端只传相对路径
+# (relpath),服务端解析后再校验是否仍在下载根内。
+
+@app.route("/api/cleanup/scan", methods=["GET"])
+@api_errors
+def cleanup_scan():
+    """扫描下载目录里的残留文件(只读,不删任何东西)。
+
+    响应里的 ``files`` 只含相对路径、文件名与大小——**不含绝对路径**
+    (家目录名属于身份信息)。
+    """
+    result = cleanup.scan_residual_files()
+    return jsonify({"ok": True, **result})
+
+
+@app.route("/api/cleanup/apply", methods=["POST"])
+@api_errors
+def cleanup_apply():
+    """永久删除指定的残留文件(用户已在原生 dialog 里确认)。
+
+    服务端逐个重新校验:在下载根内、是普通文件、仍命中残留规则、仍不被
+    活跃任务占用;不满足的计入 skipped,不算失败。**删除是永久的**——
+    没有废纸篓可回退,确认框必须写明这一点。
+    """
+    body = _json_object()
+    names = body.get("names")
+    if not isinstance(names, list):
+        raise ApiError(400, "invalid_field", "names 必须是数组", field="names")
+    if len(names) > 500:
+        raise ApiError(400, "invalid_field", "一次最多清理 500 个文件",
+                       field="names")
+    relpaths = [str(item) for item in names if isinstance(item, str)]
+    result = cleanup.delete_residual_files(relpaths)
+    return jsonify({"ok": True, **result})
 
 
 # ---------- 批量 ----------

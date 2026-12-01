@@ -108,6 +108,9 @@
               </button>
               <button class="ghost" id="clear-terminal-btn" onclick="clearAllRecords()">清除已结束记录</button>
               <button class="ghost" id="clean-invalid-btn" onclick="clearInvalidRecords()">清除失败/失效记录</button>
+              <!-- 残留清理(PROD-13):合并/下载中断留下的 .part/.ytdl/.temp 文件,
+                   不进 manifest,「删除记录 + 文件」清不掉,只能在这里显式清理。 -->
+              <button class="ghost" id="cleanup-residual-btn" onclick="cleanupResidualFiles()">清理残留文件</button>
             </span>
           </div>
         </div>
