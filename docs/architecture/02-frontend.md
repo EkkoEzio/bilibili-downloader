@@ -23,7 +23,7 @@ static/js/
 ├── util.js         纯工具：时间/字节/转义/URL/业务 ID 片段
 ├── icons.js        SVG 图标表
 ├── quality.js      档位定义：订阅分段与后端 up_list.QUALITY_CHOICES 绑定；手动精确标签 QUALITY_OPTIONS 独立
-├── theme.js        明暗主题
+├── theme.js        明暗主题（light / dark / auto；auto 通过 matchMedia 的 change 跟随系统）
 ├── drawer.js       侧边抽屉
 ├── settings.js     配置读写、退出应用、诊断（版本行 / 复制 / 导出）与检查更新
 ├── login.js        登录（扫码/Edge/Cookie）、账号代际守卫
@@ -48,14 +48,16 @@ index.html 加载 app.js
   → import 基础模块（lib/net/theme/settings/drawer/login）
   → import 8 个页面模块（各自 registerPage）
   → import newdl / player / follow / search（副作用）
+  → theme.primeTheme()        ← 模块顶层同步应用 localStorage 的 bd_theme（默认 auto），首帧不等网络
   → Object.assign(window, {...})  ← 内联事件桥
   → 绑定 Cmd/Ctrl+R：拦截并 refreshCurrentPage()（Shift 不拦，保留硬刷新）
   → init():
-      settings.loadConfig()
+      cfg = await getJSON('/api/config')      ← 启动期唯一一次（下载目录 + 主题共用）
+      settings.setDlDir(cfg.download_dir)     ← 原 settings.loadConfig() 的职责
       settings.refreshAppExitRow()（仅打包版显示「退出应用」）
-      theme.applyTheme(localStorage.bd_theme || config.theme)
+      theme.applyTheme(localStorage.bd_theme || cfg.theme || 'auto')  ← 配置回来校正
       lib.updateLibViewBtn()
-      login.refreshLogin()
+      await login.refreshLogin()
       lib.goPage('home')
       downloads.startTaskUpdates()  ← 全应用唯一 SSE
       绑定 resize（重算每页条数）与 .content 滚动（回顶 + 无限流）
@@ -210,6 +212,8 @@ startTaskUpdates()
 - **INV-FE-12**：在线续播只在本次会话首次 metadata 应用一次；用户拖动/按键定位（`onlineUserSeeked`）后不得再抢。进度保存是旁路，失败不得影响播放；前端复算 1%/95% 阈值，不信任缓存里 `resume` 的新鲜度。
 
 ## 9. 搜索与关注
+
+- 站内搜索 0 结果：空态动作是「清空搜索」（`data-search-exit`：清空输入并 `exitSearch`，页面 exit 还原列表），不再给会重载推荐流的「重试」；非搜索空态仍是 `data-lib-retry` 的「重试」，`emptyRetry:false` 的页面无按钮。动作复用既有 `.ghost` 按钮，不新增样式。
 
 - `search.js`：顶栏唯一搜索框。`home` / `subs` 回车走全站搜索（`/api/search`）；其余页是本地过滤。搜索响应带页面归属，切页后不得铺进目标页。
 - `follow.js`：批量查 `/api/relation/status?mids=...`；点击关注/取关调 `/api/relation/modify`，成功后就地同步所有同 mid 胶囊（`syncFollowState`）。卡片渲染完必须 `refreshFollowChips()`。
