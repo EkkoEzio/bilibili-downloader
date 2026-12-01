@@ -88,7 +88,7 @@ for item in app.py desktop.py runtime_paths.py config.py storage.py instance_loc
             browser_cookies.py \
             bilibili_api.py bilibili_auth.py parsing.py downloader.py online.py \
             up_list.py auto_refresh.py extras.py quality.py request_governor.py \
-            pagecache.py files.py taskstore.py update_check.py \
+            pagecache.py files.py taskstore.py update_check.py cleanup.py \
             requirements.txt requirements-build.txt \
             VERSION; do
   [[ -f "$ROOT/$item" ]] && cp "$ROOT/$item" "$STAGE/"

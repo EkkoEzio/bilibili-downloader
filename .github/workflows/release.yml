@@ -144,6 +144,10 @@ jobs:
       # 打包成 GUI 后没有终端,自检用退出码汇报(0 = 就绪)。
       - name: 冒烟自检(冻结后的包能不能启动)
         shell: bash
+        # 自检必须自己结束:冻结产物若卡在启动/退出,没有超时就会一直占着
+        # runner(2026-12-01 v2.15.0 实测卡了 50 分钟才发现)。给它一个上限,
+        # 卡住就按失败处理。
+        timeout-minutes: 4
         run: |
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             BIN="dist/BiliDownloader.app/Contents/MacOS/BiliDownloader"

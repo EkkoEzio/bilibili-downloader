@@ -184,6 +184,8 @@ jobs:
       # 数据目录被外置——这是打包链路唯一能自动判定的端到端检查。
       - name: 冒烟自检(冻结后的包能不能启动)
         shell: bash
+        # 卡住要按失败处理,不能一直占着 runner(2026-12-01 实测过 50 分钟挂起)
+        timeout-minutes: 4
         run: |
           BIN="dist/BiliDownloader.app/Contents/MacOS/BiliDownloader"
           chmod +x "$BIN" 2>/dev/null || true
