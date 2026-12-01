@@ -6,12 +6,11 @@
 import { registerPage, state, libDom, cachedLoad, getLibSearchQuery,
          upCardChunk, dismissFresh, refreshLib, maybeFillScreen, replaceItems,
          cancelCachedLoads, renderFilterQuery } from '../lib.js';
-import { postJSON, postEmpty } from '../net.js';
+import { getJSON, isAbortError, postJSON, postEmpty } from '../net.js';
 import { emptyStateHtml, loadingStateHtml } from '../lib.js';
 import { icon } from '../icons.js';
 import { escapeHtml, escapeAttr, safeDecimalId, safeHttpUrl, nonNegativeInt,
          formatDay } from '../util.js';
-import { loadAutoRefreshStatus } from '../settings.js';
 import { AUTO_QUALITY_SEGMENTS as UP_QUALITY_SEGMENTS,
          normAutoQuality as _normQuality } from '../quality.js';
 import { announce, toast, withPending } from '../confirm.js';
@@ -74,7 +73,7 @@ function sortUps(list = _mergedUps) {
 }
 
 export async function loadSubscriptions(force = false) {
-  loadAutoRefreshStatus();
+  startStatusPolling();
   const forced = !!force;
   await cachedLoad({
     page: 'subs',
@@ -366,7 +365,7 @@ export async function upCheckNow(btn) {
       announce(message);
       toast(message);
     });
-    window.setTimeout(loadAutoRefreshStatus, 300);
+    window.setTimeout(refreshStatusNow, 300);
   } catch (error) {
     announce(error.message || '检查启动失败', true);
     toast(error.message);
@@ -377,8 +376,215 @@ export function refreshSubs() {
   return loadSubscriptions(true);
 }
 
+/* ---------- 追更状态条(PROD-01) ---------- */
+/* 关注 UP 页头下方的常驻状态条:上次检查(相对时间 + 入队数)、下次检查
+   倒计时、上轮失败数,以及 TECH-05 暴露的风控冷却(last_rate_limited /
+   cooldown_until)。数据只来自本地只读接口 /api/auto-refresh/status,
+   不新增任何 B 站请求。
+
+   三条硬约束(改动时别绕开):
+   - 只在当前页是 UP 页时轮询:切页 deactivate 立刻 clearInterval + abort,
+     在途响应还有 generation 守卫,离页后不可能再改 DOM;
+   - 轮询失败静默:一次网络抖动不该让诊断信息消失,更不该弹 toast——
+     失败时保留上一份快照,从不把 _statusSnapshot 清空;
+   - 状态条常驻(不切 hidden):只换文字,不出现/消失,列表不会被顶动。
+     风控/运行态用一枚 7px 的 .dot 变色表达,行高不变。
+   逐 UP 结果要后端扩展 get_status(当前没有该字段),本轮不做展开。 */
+const REFRESH_POLL_MS = 5000;
+
+let _statusTimer = null;      // setInterval 句柄
+let _statusAbort = null;      // 在途请求;切页/重载时 abort
+let _statusSeq = 0;           // generation:迟到响应无权落地
+let _statusSnapshot = null;   // 最近一次成功快照(轮询失败时保留)
+let _statusEls = null;        // { bar, dot, text }
+let _statusBaseline = false;  // 首个快照只建立播报基线,不播报
+let _statusSeen = { finishedAt: 0, throttled: false };
+
+function formatRelativeTime(seconds, nowMs = Date.now()) {
+  const ts = Number(seconds);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diff = Math.floor(nowMs / 1000 - ts);
+  if (diff < 60) return '刚刚';
+  const minutes = Math.floor(diff / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days} 天前`;
+  return formatDay(ts);
+}
+
+/* 剩余时间向上取整到分钟:剩 5 秒也报「约 1 分钟」,不报 0(0 会让用户
+   以为马上就好);截止时间已过返回 0。 */
+function minutesUntil(deadlineSeconds, nowMs = Date.now()) {
+  const deadline = Number(deadlineSeconds);
+  if (!Number.isFinite(deadline) || deadline <= 0) return 0;
+  const remainMs = deadline * 1000 - nowMs;
+  return remainMs > 0 ? Math.ceil(remainMs / 60000) : 0;
+}
+
+function throttleMinutes(status, nowMs = Date.now()) {
+  const s = status && typeof status === 'object' ? status : {};
+  return s.last_rate_limited ? minutesUntil(s.cooldown_until, nowMs) : 0;
+}
+
+/* 状态条文案(纯函数,now 显式传入好让契约测试锁定冷却倒计时)。
+   风控优先:冷却中先说「约 N 分钟后自动重试」——用户看到「没有新视频」
+   时最需要知道的正是「还在风控里,不是没更新」。 */
+function statusText(status, nowMs = Date.now()) {
+  const s = status && typeof status === 'object' ? status : {};
+  // 后端 get_status 已把过期冷却翻回 False/None;前端再按 now 判一次,
+  // 防止缓存里的旧快照把「已解除」显示成「仍在风控」。
+  const cooldown = throttleMinutes(s, nowMs);
+  const throttled = cooldown > 0;
+  const parts = [];
+  if (throttled) parts.push(`B 站风控中，约 ${cooldown} 分钟后自动重试`);
+  else if (s.running) parts.push('正在检查新视频…');
+
+  const finishedAt = Number(s.last_finished_at) || Number(s.last_success_at) || 0;
+  if (finishedAt > 0) {
+    const enqueued = nonNegativeInt(s.last_enqueued);
+    parts.push(`上次检查：${formatRelativeTime(finishedAt, nowMs)}，入队 ${enqueued} 条`);
+  } else if (!throttled) {
+    parts.push('还没有完成过一轮检查');
+  }
+  const failed = nonNegativeInt(s.last_partial_errors);
+  // 这个计数同时包含 UP 与合集/收藏夹订阅的失败,文案不写死「UP」。
+  if (failed > 0) parts.push(`上轮 ${failed} 项失败`);
+  const nextIn = minutesUntil(s.next_run_at, nowMs);
+  if (!throttled && nextIn > 0) parts.push(`下次检查：约 ${nextIn} 分钟后`);
+  else if (!throttled && !s.running && !s.scheduler_running) parts.push('后台定时检查未启动');
+  return parts.join(' · ');
+}
+
+function statusDotClass(status, nowMs = Date.now()) {
+  if (throttleMinutes(status, nowMs) > 0) return 'dot warn';
+  if (status && status.running) return 'dot ok';
+  return 'dot';
+}
+
+/* 状态条只建一次(插在页头之后、列表之前),文案只用 textContent 写,
+   不拼 innerHTML。类名全部复用既有样式:page-warn(页内条)、hint(小字灰)、
+   dot(7px 状态点)。 */
+function statusBarEls() {
+  if (_statusEls && _statusEls.bar.isConnected) return _statusEls;
+  const pageEl = document.querySelector('.page[data-page="subs"]');
+  const head = pageEl ? pageEl.querySelector('.page-head') : null;
+  if (!head) return null;
+  let bar = pageEl.querySelector('#subs-refresh-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'page-warn';
+    bar.id = 'subs-refresh-bar';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.id = 'subs-refresh-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.className = 'hint';
+    text.id = 'subs-refresh-text';
+    text.textContent = '正在读取追更状态…';
+    bar.append(dot, text);
+    head.insertAdjacentElement('afterend', bar);
+  }
+  // settings.js 的一行旧状态(#auto-refresh-subs-status,绝对时间)与本条
+  // 内容重复;PROD-01 起由状态条接管展示。hidden 不占布局,settings 模块
+  // 的写入落到隐藏元素上无副作用(不改模板,也不改 settings.js)。
+  const legacy = document.getElementById('auto-refresh-subs-status');
+  if (legacy) legacy.hidden = true;
+  _statusEls = {
+    bar,
+    dot: bar.querySelector('#subs-refresh-dot'),
+    text: bar.querySelector('#subs-refresh-text'),
+  };
+  return _statusEls;
+}
+
+function renderStatusBar(nowMs = Date.now()) {
+  const els = statusBarEls();
+  if (!els || !els.text) return;
+  if (!_statusSnapshot) return;   // 没读到过:保留占位,失败也不清
+  els.text.textContent = statusText(_statusSnapshot, nowMs);
+  const dotClass = statusDotClass(_statusSnapshot, nowMs);
+  if (els.dot && els.dot.className !== dotClass) els.dot.className = dotClass;
+}
+
+/* 只有「状态发生变化」才播报:live region 不播报每 5 秒都会变的倒计时。
+   首个快照只建立基线。风控开始/解除优先于「检查完成」。 */
+function announceStatusChange(status, nowMs) {
+  const cooldown = throttleMinutes(status, nowMs);
+  const throttled = cooldown > 0;
+  const finishedAt = Number(status.last_finished_at) || 0;
+  const previous = _statusSeen;
+  _statusSeen = { finishedAt, throttled };
+  if (!_statusBaseline) { _statusBaseline = true; return; }
+  if (throttled && !previous.throttled) {
+    announce(`B 站风控中，约 ${cooldown} 分钟后自动重试`);
+    return;
+  }
+  if (!throttled && previous.throttled) {
+    announce('B 站风控已解除，追更恢复正常');
+    return;
+  }
+  if (finishedAt > previous.finishedAt) {
+    const enqueued = nonNegativeInt(status.last_enqueued);
+    announce(enqueued > 0 ? `检查完成，新入队 ${enqueued} 条下载` : '检查完成，暂无新视频');
+  }
+}
+
+function stopStatusPolling() {
+  if (_statusTimer) {
+    window.clearInterval(_statusTimer);
+    _statusTimer = null;
+  }
+  if (_statusAbort) {
+    _statusAbort.abort();
+    _statusAbort = null;
+  }
+  _statusSeq += 1;
+}
+
+async function pollStatus() {
+  // 切页兜底:即使 deactivate 没跑到,也绝不继续打本地接口。
+  if (state.mode !== 'subs') { stopStatusPolling(); return; }
+  const sequence = ++_statusSeq;
+  if (_statusAbort) _statusAbort.abort();
+  const controller = new AbortController();
+  _statusAbort = controller;
+  try {
+    const status = await getJSON('/api/auto-refresh/status', { signal: controller.signal });
+    if (sequence !== _statusSeq || state.mode !== 'subs') return;
+    if (!status || status.ok === false) return;
+    _statusSnapshot = status;
+    const nowMs = Date.now();
+    renderStatusBar(nowMs);
+    announceStatusChange(status, nowMs);
+  } catch (error) {
+    // 静默分支:诊断信息不因一次抖动消失,也不弹轻提示(这不是用户的写操作)。
+    if (isAbortError(error)) return;
+  } finally {
+    if (_statusAbort === controller) _statusAbort = null;
+  }
+}
+
+function startStatusPolling() {
+  stopStatusPolling();            // 幂等:重复进页/刷新不叠加 interval
+  _statusBaseline = false;        // 每次进页重新建基线,不播报上次离开期间的变化
+  if (!statusBarEls()) return;
+  renderStatusBar();              // 缓存优先:先用上一份快照立刻出字
+  if (state.mode !== 'subs') return;
+  pollStatus();
+  _statusTimer = window.setInterval(pollStatus, REFRESH_POLL_MS);
+}
+
+function refreshStatusNow() {
+  if (state.mode !== 'subs') return;
+  pollStatus();
+}
+
 function deactivateSubs() {
   cancelCachedLoads('subs');
+  stopStatusPolling();
 }
 
 /* 搜索栏:回车搜全站 UP 主,点卡片上的「关注」即可直接关注(走同一套写接口)。 */
