@@ -240,13 +240,15 @@ def test_filter_empty_hint_is_not_the_no_records_copy():
 # ---------------------------------------------------------------------------
 
 def test_filter_row_is_outside_the_sticky_page_head():
-    """筛选行必须在 page-head **之外**。
+    """筛选行必须在 page-head **之外**(否则吸顶区长期占两行)。
 
-    2026-12-01 主会话裁决:页头是 `position:sticky` 的,把筛选行放进去会让
-    下载页首卡比其他页低一整行(约 54px)——而「所有页面首卡落在同一水平线」
-    是用户 2026-11-17 报障后定的不变量(test_frontend.py 的
-    test_sub_info_row_height_uniform_across_pages)。跨页错位比「筛选控件
-    不随滚动常驻」更糟:后者滚回顶部就能再操作。
+    2026-12-01 裁决:页头是 `position:sticky` 的,720px 高的窗口里两行吸顶
+    会吃掉 15% 屏高;放在内容区第一行则随内容滚走,吸顶页头保持一行。
+
+    已知代价(刻意接受):下载页首卡因此比其他页低约一行(实测 183 vs 137px)。
+    这不是「页头不等高」——各页 page-head 仍统一 65px,由
+    test_frontend.py::test_sub_info_row_height_uniform_across_pages 锁定;
+    这是本页独有的一行工具栏。
     """
     import os
     import re

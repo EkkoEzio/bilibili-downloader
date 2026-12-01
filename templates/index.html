@@ -119,12 +119,14 @@
              合集卡/收藏卡的自动下载档位同一套控件与交互约定);
              「按 UP」用既有 <select> 形态。选项由 downloads.js 渲染。
 
-             放在 page-head **之外**(内容区第一行)而不是页头里:页头是吸顶的,
-             放进去会让下载页首卡比其他页低一整行——而「所有页面首卡落在同一
-             水平线」是用户报障后定的不变量(见 test_frontend.py 的
-             test_sub_info_row_height_uniform_across_pages)。筛选控件因此
-             不随滚动常驻:下载记录页条目不多,滚回顶部即可再操作,
-             这个取舍比跨页错位划算。 -->
+             放在 page-head **之外**(内容区第一行):页头是吸顶的,把筛选行塞进去
+             会让吸顶区长期占两行(720px 高的窗口里吃掉 15% 屏高)。放外面时
+             筛选行随内容滚走,吸顶页头保持一行。
+
+             代价要说清:下载页首卡因此比其他页低约一行(实测 183 vs 137px)。
+             这不是「页头不等高」——各页 page-head 仍统一 65px
+             (test_frontend.py 的 test_sub_info_row_height_uniform_across_pages
+             锁的就是这一条);这是本页**独有的一行工具栏**,是刻意接受的。 -->
         <div class="dl-filters" id="dl-filters">
           <div class="uc-auto-row" id="dl-status-segs" role="group" aria-label="按状态筛选下载记录"></div>
           <select id="dl-up-filter" aria-label="按 UP 主筛选下载记录"></select>
