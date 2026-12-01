@@ -60,8 +60,14 @@ datas = [
 # collect_data_files 收非文本数据文件;copy_metadata 不能省:没有 dist-info,
 # importlib.metadata.distribution("pync") 会抛 PackageNotFoundError,
 # downloader._terminal_notifier_path 就找不到它、通知静默失效。
-datas += collect_data_files("pync")
-datas += copy_metadata("pync")
+# 只在 macOS 收集:pync 在 requirements.txt 里带环境标记
+# (``sys_platform == "darwin"``),Windows/Linux 根本没装它——
+# 无条件收集会在 Windows 上抛 PackageNotFoundError 把构建打崩
+# (2026-12-01 v2.14.0 实测:win-x64 死在 PyInstaller 启动那一步)。
+# mac 的通知才用 terminal-notifier,其它平台本来也不需要它。
+if sys.platform == "darwin":
+    datas += collect_data_files("pync")
+    datas += copy_metadata("pync")
 
 # 内置 ffmpeg:packaging/bin/ 下放由 scripts/fetch_ffmpeg.py 取来的静态
 # 构建版(见 packaging/THIRD_PARTY_LICENSES.md)。用户机器不用自己装
