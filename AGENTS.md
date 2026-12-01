@@ -3,13 +3,14 @@
 B 站视频本地保存工具：Flask + 原生 ES module 前端，默认端口 5050。
 README.md 是功能、登录、打包与发布的权威说明；本文件只放 agent 上手要点与硬规则。
 项目知识库：docs/agent-notes.md。版本流水：CHANGELOG.md。待办与需求：docs/BACKLOG.md、docs/REQUIREMENTS.md。
+完整文档体系（架构 / 产品 / 规范 / 决策）从 docs/README.md 进入；接任务先读 docs/AGENT-PLAYBOOK.md。
 
 ## 运行与验证
 
     ./启动.command                        # BD_PORT 可覆盖；单实例锁，换端口不绕过
     ./.venv/bin/python -m pytest tests/ -q
     ARCH=arm64 scripts/build_local.sh     # 本机构建，产物在 dist/
-    scripts/release.sh [版本号]            # 发版：bump 三处 → 提交 → tag → 推，CI 出五个包
+    scripts/release.sh [版本号]            # 发版：同步 VERSION/CHANGELOG/README/iss → 提交 → tag → 推，CI 出五个包
 
 - 解释器一律 .venv/bin/python，系统 python3 没 requests。
 - 重启：lsof -ti:5050 拿 PID 后 kill，再用 .venv/bin/python app.py 拉起。不要用 pkill -f 'python app.py' —— 实际进程名首字母大写（Python），静默匹配不到，旧实例继续服务旧模板。
@@ -48,6 +49,22 @@ README.md 是功能、登录、打包与发布的权威说明；本文件只放 
 - 顶栏只留跨页工具，同一目标只留一个入口；主 CTA 放其语义归属页的页头。
 - 打包隐私红线：白名单进包 + 暂存目录编译 + 产物扫描；安装包不得含开发者个人信息、家目录路径、账号指纹。
 - yt-dlp 解析是进程级 CPU 大户，后台预热必须限并发。
+
+## 文档地图（完整索引见 docs/README.md）
+
+| 要做什么 | 先读 |
+|---|---|
+| 接开发任务 / 查验证命令 / 查常见坑 | docs/AGENT-PLAYBOOK.md |
+| 改后端模块 / 查接口与不变量 | docs/architecture/01-backend-modules.md |
+| 改前端 / 卡片 / 样式 | docs/architecture/02-frontend.md + docs/product/02-ux-spec.md |
+| 改数据 / 任务状态 / manifest | docs/architecture/03-data-and-state.md |
+| 加改 API / 错误码 | docs/architecture/04-api.md |
+| 改下载 / 播放 / 追更 / 登录流程 | docs/architecture/05-flows.md |
+| 并发 / 容量 / 锁 / 限流 | docs/architecture/06-runtime-limits.md |
+| 安全 / 白名单 / 打包隐私 | docs/architecture/07-security-privacy.md |
+| 需求与验收 / 产品边界 | docs/product/01-requirements.md、docs/product/03-boundaries.md |
+| 文件放哪 / 命名 / 生命周期 | docs/standards/01-files.md |
+| 为什么这样设计 | docs/decisions/README.md |
 
 ## 改动前必读（docs/agent-notes.md）
 
