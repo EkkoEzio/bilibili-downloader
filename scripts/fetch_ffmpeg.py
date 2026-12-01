@@ -33,10 +33,19 @@ import argparse
 import hashlib
 import os
 import shutil
+import platform
 import subprocess
 import sys
-import platform
 import sysconfig
+
+# Windows 控制台默认是 charmap(chcp 437/1252),print 中文会 UnicodeEncodeError
+# 把脚本打崩 —— 2026-11-22 扫描脚本死过一次,2026-12-01 这个脚本又死在
+# 同一个坑上(win-x64 出包在「取内置 ffmpeg」这一步直接 Traceback)。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 import tempfile
 import zipfile
 from pathlib import Path

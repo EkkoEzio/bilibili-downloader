@@ -196,6 +196,33 @@ def is_probably_text(path: Path) -> bool:
     return printable / len(chunk) > 0.85
 
 
+def _public_repo_names(project: Path) -> set[str]:
+    """从 .git/config 的 remote URL 里取仓库名(公开标识)。
+
+    仓库名是**公开信息**(GitHub 上的 repo 名),写进源码是正常的:
+    比如 update_check.py 要访问 Releases 接口就必须带仓库坐标。
+    它不属于开发者隐私,不能当泄露关键词——否则每次发版都会在
+    「源码树扫描」这一步红(2026-12-01 实测:CI 的工作目录就叫
+    bilibili-downloader,update_check.py 里的 REPO_NAME 直接命中)。
+
+    只取 URL 的最后一段并去掉 .git 后缀;取不到就返回空集合。
+    """
+    config = project / ".git" / "config"
+    if not config.is_file():
+        return set()
+    try:
+        text = config.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    names: set[str] = set()
+    for matched in re.finditer(
+            r"^\s*url\s*=\s*\S*?/([^/\s]+?)(?:\.git)?\s*$", text, re.M):
+        name = matched.group(1).strip()
+        if name:
+            names.add(name)
+    return names
+
+
 def collect_keywords(extra: list[str], data_dir: Path | None,
                      project_dir: Path | None = None) -> list[str]:
     """汇总关键词。开发者标识从构建机环境推导,不写死在仓库里。"""
@@ -217,7 +244,12 @@ def collect_keywords(extra: list[str], data_dir: Path | None,
     # 「仓库名硬编码在源码里」这类泄露才拦得住。
     project = project_dir or Path.cwd()
     project_name = project.name
-    if project_name and project_name.lower() not in GENERIC_HOME_NAMES:
+    # 公开仓库名不算泄露:那是 GitHub 上的 repo 名,写进源码是正常的
+    # (update_check.py 就要带它访问 Releases)。见 _public_repo_names。
+    public_names = _public_repo_names(project)
+    if (project_name
+            and project_name.lower() not in GENERIC_HOME_NAMES
+            and project_name not in public_names):
         keywords.add(project_name)
 
     # data/ 里的真实标识:账号指纹、UP UID、真实文件名
