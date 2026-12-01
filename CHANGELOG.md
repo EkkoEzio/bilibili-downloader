@@ -6,6 +6,7 @@
 
 <!-- 下一版的改动写在这一段;发版脚本会把它转成「## [vX.Y.Z] - 日期」。 -->
 
+## [v2.15.0] - 2026-12-01
 ### ✨ 变更
 
 - **播放有快捷键了**：空格/K 播放暂停、←→ 快退快进、J/L 大跳、↑↓ 音量、M 静音、F 全屏、数字键跳到对应百分比、逗号句号逐帧、`?` 打开键位说明。输入框里打字时不会误触发，带 Ctrl/⌘ 的组合键也不碰播放器。
@@ -1096,6 +1097,7 @@
 详见 `docs/BACKLOG.md` 与 git 历史。本版本之前的项目使用「订阅追更 + 待确认」
 的旧交互范式。
 
+[v2.15.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.15.0
 [v2.14.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.14.0
 [v2.13.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.13.0
 [v2.12.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.12.0
