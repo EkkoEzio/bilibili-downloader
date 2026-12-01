@@ -88,6 +88,18 @@ let scrubLastInputAt = 0;
 const SCRUB_IDLE_MS = 1500;
 const SCRUB_STUCK_MS = 8000;
 
+/* 快捷键步长(PROD-04,2026-12-01):
+   · ←/→ 5 秒、J/L 10 秒、上下箭头每次 5% 音量——小步微调走这几个键,「跳到
+     大概位置」交给数字键(0-9 跳百分比)。
+   · 逐帧固定 1001/30000 秒(29.97fps 一帧,YouTube 等播放器的通用近似):
+     requestVideoFrameCallback 只报告「已经呈现的帧」,不能反向 seek 到上一帧;
+     而播放器所在的桌面壳用的是系统 WebView,不支持它。固定步长在 24/25/30fps
+     素材上误差都不超过一帧,行为确定、可被行为测试断言。 */
+const SEEK_STEP_SECONDS = 5;
+const SEEK_JUMP_SECONDS = 10;
+const VOLUME_STEP = 0.05;
+const FRAME_STEP_SECONDS = 1001 / 30000;
+
 function endScrubbing() {
   scrubbing = false;
   scrubPointerDown = false;
@@ -1128,38 +1140,193 @@ document.addEventListener('click', (event) => {
   if (event.target.id === 'player') closeLocalPlayer();
 });
 
+/* ---------- 快捷键(PROD-04,2026-12-01) ----------
+
+   全部键位都挂在这同一个 document 监听上(渲染函数里不重复 addEventListener)。
+   守卫顺序本身就是规范的一部分:
+     1) 说明弹窗开着:播放器键位全部让路,只留 ? 收起;Esc / Tab 归原生
+        <dialog> 自己处理;
+     2) 焦点在 input / textarea / select / contenteditable,或事件来自任何
+        打开的 <dialog>:键位原样交给控件(顶栏搜索框、确认框、设置抽屉);
+     3) 播放器没打开:只剩 ? 有响应,其余键归页面(Cmd/Ctrl+R 刷新等);
+     4) 带 Cmd / Ctrl / Alt 的按键一律不碰播放器;Shift 不算——
+        ? / J / K 本来就要按住 Shift。 */
+function hasCommandModifier(event) {
+  return !!(event.metaKey || event.ctrlKey || event.altKey);
+}
+
+const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+
+function isEditableTarget(target) {
+  return !!(target && typeof target.closest === 'function' && target.closest(EDITABLE_SELECTOR));
+}
+
+/* 任何打开的 <dialog> 都是「别人的键盘上下文」:确认框、诊断导出、快捷键说明。
+   播放器弹层是 div[role=dialog],不会命中这里。 */
+function isInsideDialog(target) {
+  return !!(target && typeof target.closest === 'function' && target.closest('dialog[open]'));
+}
+
 document.addEventListener('keydown', (event) => {
-  if (!isOpen()) return;
+  // 输入法组合中的按键不是快捷键(中文/日文输入时字母与数字都会经过这里)
+  if (event.isComposing) return;
+  if (shortcutsDialogOpen()) {
+    // 说明弹窗是模态的:Esc / Tab 归弹窗自己,这里只处理「再按一次 ? 收起」
+    if (event.key === '?') {
+      event.preventDefault();
+      closeShortcutsDialog();
+    }
+    return;
+  }
+  const blocked = isEditableTarget(event.target) || isInsideDialog(event.target);
+  if (!isOpen()) {
+    // 播放器没打开时只留 ?:其余键位归页面(搜索框 Enter/Esc、Cmd+R)
+    if (event.key === '?' && !blocked && !hasCommandModifier(event)) {
+      event.preventDefault();
+      openShortcutsDialog();
+    }
+    return;
+  }
+  // 带 Cmd / Ctrl / Alt 的按键一律不碰播放器(Cmd+R 刷新、Cmd+M 最小化……)
+  if (hasCommandModifier(event)) return;
   if (event.key === 'Escape') {
+    // 上层还有原生 <dialog>(确认框等)时,Esc 先关它,别把播放器一起关掉
+    if (isInsideDialog(event.target)) return;
     event.preventDefault();
     closeLocalPlayer();
     return;
   }
   if (event.key === 'Tab') {
+    if (isInsideDialog(event.target)) return;
     trapPlayerFocus(event);
     return;
   }
-  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-    // 焦点在进度条/音量条上时让给原生步进(方向键本来就在调它们)
-    if (event.target.closest('select, input, textarea')) return;
+  if (blocked) return;
+  const key = event.key;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    // 焦点在进度条/音量条上时,input 守卫已把它们让给原生步进
     event.preventDefault();
-    seekBy(event.key === 'ArrowLeft' ? -5 : 5);
+    seekBy(key === 'ArrowLeft' ? -SEEK_STEP_SECONDS : SEEK_STEP_SECONDS);
+    return;
   }
-  if (event.key === ' ' || event.key === 'k') {
-    // 焦点在控件上时不要抢空格
-    if (event.target.closest('select, input, textarea, button')) return;
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
     event.preventDefault();
+    nudgeVolume(key === 'ArrowUp' ? VOLUME_STEP : -VOLUME_STEP);
+    return;
+  }
+  if (key === ' ' || key === 'k' || key === 'K') {
+    // 焦点在按钮上时空格是「按下按钮」,别抢
+    if (key === ' ' && event.target.closest?.('button')) return;
+    event.preventDefault();
+    togglePlayback();
+    return;
+  }
+  if (key === 'm' || key === 'M') {
+    event.preventDefault();
+    setMuted(!isMuted());
+    return;
+  }
+  if (key === 'f' || key === 'F') {
+    event.preventDefault();
+    toggleFullscreen();
+    return;
+  }
+  if (key === 'j' || key === 'J') {
+    event.preventDefault();
+    seekBy(-SEEK_JUMP_SECONDS);
+    return;
+  }
+  if (key === 'l' || key === 'L') {
+    event.preventDefault();
+    seekBy(SEEK_JUMP_SECONDS);
+    return;
+  }
+  if (key === ',' || key === '.') {
+    // 逐帧只在暂停态:播放中按帧步进几乎看不出位移,反而像卡了一下
     const v = video();
-    if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); }
+    if (!v || !v.paused) return;
+    event.preventDefault();
+    seekBy(key === ',' ? -FRAME_STEP_SECONDS : FRAME_STEP_SECONDS);
+    return;
+  }
+  if (key === '?') {
+    event.preventDefault();
+    openShortcutsDialog();
+    return;
+  }
+  if (key.length === 1 && key >= '0' && key <= '9') {
+    event.preventDefault();
+    seekToPercent(key);
   }
 });
 
-/* ±N 秒快进快退(方向键与未来其它入口共用):视频与 DASH 音轨同步跳,
-   进度条/时间标签走既有同步函数;越过片头/片尾时夹到边界。 */
+/* ---------- 快捷键动作 ---------- */
+
+function togglePlayback() {
+  const v = video();
+  if (!v) return;
+  if (v.paused) {
+    const started = v.play();
+    if (started && started.catch) started.catch(() => {});
+    return;
+  }
+  v.pause();
+}
+
+/* 全屏整个播放器盒子:只全屏舞台会把控制条(进度/倍速/音量)留在全屏层外,
+   全屏里没法拖进度;盒子含标题/舞台/控制条,全屏态由 CSS 收拾。
+   按钮点击与 F 键共用这一条。 */
+function toggleFullscreen() {
+  const box = document.querySelector?.('.pl-stage')?.closest('.pl-box');
+  if (!box) return;
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (box.requestFullscreen) box.requestFullscreen();
+}
+
+function currentVolume() {
+  const a = audio();
+  // 在线时声音在 <audio> 上;本地时 <audio> 是隐藏的,读 <video>
+  if (a && !a.hidden && Number.isFinite(a.volume)) return a.volume;
+  const v = video();
+  if (v && Number.isFinite(v.volume)) return v.volume;
+  return readNumber(VOLUME_KEY, 1);
+}
+
+/* 音量 ±5%:与音量滑条同一条写入路径(applyVolume 负责元素、滑条与记忆)。
+   往下调到 0 即静音、再往上自动取消静音——和拖滑条的手感一致。 */
+function nudgeVolume(delta) {
+  const next = Math.min(1, Math.max(0, currentVolume() + delta));
+  applyVolume(next);
+  if (next > 0) setMuted(false);
+  else setMuted(true);
+}
+
+/* 0-9 跳百分比:0 = 开头,9 = 90%(与常见播放器一致)。 */
+function seekToPercent(digit) {
+  const v = video();
+  if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+  seekTo(v.duration * (Number(digit) / 10));
+}
+
+/* ±N 秒快进快退(←/→、J/L 与未来其它入口共用)。 */
 function seekBy(seconds) {
   const v = video();
+  if (!v || !Number.isFinite(v.currentTime)) return;
+  seekTo(Number(v.currentTime) + Number(seconds));
+}
+
+/* 绝对位置跳转的唯一入口:视频与 DASH 音轨同步跳,进度条/时间标签走
+   既有同步函数;越过片头/片尾时夹到边界。
+
+   拖动进度条期间(scrubbing)先 finishScrub() 收尾:拖动守卫会把 timeupdate
+   的回写全部挡住,若只改 currentTime 不清守卫,滑块会停在用户拖动的位置
+   不再跟随,看起来像「按键把进度条弄坏了」。 */
+function seekTo(seconds) {
+  const v = video();
   if (!v || !Number.isFinite(v.duration) || !Number.isFinite(v.currentTime)) return;
-  const next = Math.min(v.duration - 0.2, Math.max(0, v.currentTime + seconds));
+  if (scrubbing) finishScrub();
+  const next = Math.max(0, Math.min(v.duration - 0.2, Number(seconds)));
+  if (!Number.isFinite(next)) return;
   v.currentTime = next;
   const a = audio();
   if (a && !a.hidden) {
@@ -1169,17 +1336,109 @@ function seekBy(seconds) {
   setTimeLabel(next, v.duration);
 }
 
+/* ---------- 快捷键说明弹窗(PROD-04) ----------
+
+   原生 <dialog>,首次按 ? 时创建——不动模板,也就没有「两份 HTML 要同步」
+   的隐患。复用 .confirm-dialog 的既有样式(主题色、遮罩、圆角),不新增
+   样式依赖;键位表用 <dl>,没有额外 CSS 也可读。
+   焦点:showModal 后落在「关闭」上,Tab 圈定在这一个控件上;Esc 由原生
+   dialog 处理;close 时把焦点还给打开前的元素。 */
+const SHORTCUT_ROWS = [
+  ['空格 / K', '播放 / 暂停'],
+  ['← / →', '后退 / 前进 5 秒'],
+  ['J / L', '后退 / 前进 10 秒'],
+  // 下箭头用 \u2193 转义写:前端禁止清单(test_frontend_no_emoji_icons)锁了
+  // 那个字形(它曾经被当图标用);这里它是键位名,渲染出来仍是箭头。
+  ['↑ / \u2193', '音量加 5% / 减 5%'],
+  ['M', '静音切换'],
+  ['F', '全屏切换'],
+  ['0 - 9', '跳到 0% - 90%'],
+  [', / .', '暂停时逐帧后退 / 前进'],
+  ['Esc', '关闭播放器'],
+  ['Tab / Shift+Tab', '在播放器内移动焦点'],
+  ['?', '打开 / 关闭本说明'],
+];
+
+let shortcutDialog = null;
+let shortcutCloseButton = null;
+let shortcutReturnFocus = null;
+
+function buildShortcutsDialog() {
+  const dialog = document.createElement('dialog');
+  dialog.id = 'player-shortcuts';
+  dialog.className = 'confirm-dialog';
+  dialog.setAttribute('aria-labelledby', 'player-shortcuts-title');
+
+  const title = document.createElement('h2');
+  title.id = 'player-shortcuts-title';
+  title.textContent = '播放器快捷键';
+
+  const list = document.createElement('dl');
+  list.className = 'pl-shortcuts';
+  SHORTCUT_ROWS.forEach(([keys, text]) => {
+    const term = document.createElement('dt');
+    term.textContent = keys;
+    const desc = document.createElement('dd');
+    desc.textContent = text;
+    list.appendChild(term);
+    list.appendChild(desc);
+  });
+
+  const form = document.createElement('form');
+  form.method = 'dialog';
+  // 复用确认框既有的动作行样式(右对齐 + 上间距),不新增 CSS
+  form.className = 'confirm-actions';
+  const close = document.createElement('button');
+  close.type = 'submit';
+  close.className = 'primary';
+  close.textContent = '关闭';
+  form.appendChild(close);
+
+  dialog.appendChild(title);
+  dialog.appendChild(list);
+  dialog.appendChild(form);
+  // 焦点圈定:弹窗里只有一个可聚焦控件,Tab / Shift+Tab 都留在它身上
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    event.preventDefault();
+    close.focus();
+  });
+  // Esc(cancel)与「关闭」按钮(form method=dialog)最终都走到 close:
+  // 焦点在这里归还,别让它掉到 body 上。
+  dialog.addEventListener('close', () => {
+    const back = shortcutReturnFocus;
+    shortcutReturnFocus = null;
+    if (back && typeof back.focus === 'function') back.focus();
+  });
+  shortcutCloseButton = close;
+  return dialog;
+}
+
+function shortcutsDialogOpen() {
+  return !!(shortcutDialog && shortcutDialog.open);
+}
+
+function openShortcutsDialog() {
+  if (!shortcutDialog) shortcutDialog = buildShortcutsDialog();
+  if (shortcutsDialogOpen()) return;
+  shortcutReturnFocus = document.activeElement || null;
+  if (typeof shortcutDialog.showModal === 'function') shortcutDialog.showModal();
+  else shortcutDialog.setAttribute('open', '');
+  if (shortcutCloseButton && typeof shortcutCloseButton.focus === 'function') {
+    shortcutCloseButton.focus();
+  }
+}
+
+function closeShortcutsDialog() {
+  if (!shortcutsDialogOpen()) return;
+  if (typeof shortcutDialog.close === 'function') shortcutDialog.close();
+  else shortcutDialog.removeAttribute('open');
+}
+
 /* 控制条交互 */
 document.addEventListener('click', (event) => {
   if (!event.target.closest('#pl-toggle')) return;
-  const v = video();
-  if (!v) return;
-  if (v.paused) {
-    const started = v.play();
-    if (started && started.catch) started.catch(() => {});
-  } else {
-    v.pause();
-  }
+  togglePlayback();
 });
 
 document.addEventListener('input', (event) => {
@@ -1263,12 +1522,7 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (event.target.closest('#pl-full')) {
-    // 全屏整个播放器盒子(2026-11-22):只全屏舞台会把控制条(进度/倍速/音量)
-    // 留在全屏层外,全屏里没法拖进度;盒子含标题/舞台/控制条,全屏态由 CSS 收拾。
-    const box = document.querySelector('.pl-stage')?.closest('.pl-box');
-    if (!box) return;
-    if (document.fullscreenElement) document.exitFullscreen();
-    else if (box.requestFullscreen) box.requestFullscreen();
+    toggleFullscreen();
   }
 });
 

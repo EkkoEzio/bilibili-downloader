@@ -819,6 +819,12 @@ body.drawer-open{overflow:hidden}
 .player{position:fixed;inset:0;z-index:90;display:none;align-items:center;justify-content:center;
   padding:22px;background:rgba(9,10,12,.88);backdrop-filter:blur(6px)}
 .player.open{display:flex}
+/* 播放器快捷键说明弹窗的键位表(PROD-04):两列网格,左键位右说明。
+   只用令牌,不改 .confirm-dialog 的既有外观。 */
+.pl-shortcuts{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin-top:12px;
+  font-size:13.5px;color:var(--text-soft);max-height:52vh;overflow:auto}
+.pl-shortcuts dt{font-family:var(--mono);color:var(--text-main);white-space:nowrap}
+.pl-shortcuts dd{margin:0}
 .pl-box{width:min(1180px,100%);display:flex;flex-direction:column;gap:10px;min-height:0}
 .pl-head{display:flex;align-items:flex-start;gap:14px;color:#fff}
 .pl-titles{flex:1;min-width:0}
