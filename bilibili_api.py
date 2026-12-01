@@ -374,6 +374,11 @@ def fetch_video_view(bvid: str, *, context=None) -> Optional[dict]:
         view = data.get("data") or None
         _ensure_context_current(context)
         return view
+    except UpstreamRateLimitError:
+        # 风控不是「这次解析没拿到」的普通失败:吞掉会让追更把 412 当成
+        # 「该稿 view 失败、下一轮再试」,既不短路账号级冷却也不落 rate_limited
+        # 状态。与 _safe_json / parsing 轻路径的既有语义一致,原样上抛。
+        raise
     except Exception:
         return None
 

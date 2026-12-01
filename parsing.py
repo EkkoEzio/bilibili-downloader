@@ -465,6 +465,15 @@ def _view_parts(view: dict) -> list[dict]:
     return parts
 
 
+def view_parts(view: dict) -> list[dict]:
+    """公开入口:view → [{page, title, duration}],口径由 ``_view_parts`` 唯一决定。
+
+    自动追更的多 P 新分 P 发现(PROD-02)要复用同一套标题拼接,不能另造
+    一份格式;这里只做转正,不复制实现。
+    """
+    return _view_parts(view)
+
+
 def _resolve_video_items_light(url: str,
                                context: Optional[dict] = None) -> Optional[dict]:
     """轻路径:纯视频链接(BV)用 view 接口取标题/封面/UP/时长/分 P。

@@ -930,13 +930,16 @@ def test_auto_download_ignores_non_done_tasks(monkeypatch):
 
 
 def test_auto_download_known_gap_new_page_of_same_bv(monkeypatch):
-    """【已知缺口 · 表征测试】同 BV 新增分 P 时自动检查察觉不到,会跳过。
+    """【表征测试】单轮直连路径看不到同 BV 的新增分 P(由限量抽查兜底)。
 
-    Property 3 的**残余缺口**,不是 Property 3 的实现。
+    2026-12-01 PROD-02 上线后,**不再**是「永久错过」:自动追更会在后续轮次
+    按 LRU 轮转任务史里的稿件,每轮每 UP 至多 1 次 view,发现 pages 变大后
+    只入队新增分 P(见 tests/test_multipart_discovery.py)。本条锁的是**单轮
+    直连路径**的既有语义:arc/search 不带分 P 信息,这一轮仍构造不出 ?p=2,
+    因此不会立即入队;抽查候选依赖任务上的 uploader_mid,而本用例的种子任务
+    没有该字段,所以抽查在此环境不动作。
 
-    ⚠️ 这条断言的**不是期望行为**,而是 2026-08 全站修复轮的既定决策:
-    「明确不实现」清单第 1 条,「B3 → 7. 需求 2.8 的可达性」。需求 2.8
-    因此只是**部分成立**:
+    历史背景(2026-08 全站修复轮):
       - 已完成任务是该 BV 的**非 1 分 P** → 键不等 → 入队,2.8 成立
         (即上一条 test_auto_download_enqueues_when_done_page_differs);
       - 已完成任务是该 BV 的 **P1**、而「新分 P」是同 BV 下新增的 P2 → 2.8 不成立,
@@ -952,14 +955,13 @@ def test_auto_download_known_gap_new_page_of_same_bv(monkeypatch):
     检查增加「1 次接口调用 / 视频」—— 直接冲撞 B4 刚收紧的风控边界与
     `docs/COMPLIANCE.md` 的对外承诺,属于扩范围,列入待决策项。
 
-    最刺痛的一点由最后一条断言锁住:这一轮仍被算作「处理成功」,last_seen 照常
-    推进到 BV1 —— 缺口不是「这轮漏了、下轮会补」,而是**永久错过**:下一轮
-    fetch_new 会因 ts 不大于 last_seen 而把 BV1 整条过滤掉,连再判一次的机会都没有。
+    最后一条断言锁的是「单轮直连路径」的终态:这一轮仍算处理成功、last_seen
+    照常推进到 BV1。新增分 P 由 PROD-02 的限量抽查在后续轮次发现,不再是
+    「永久错过」——但抽查首次见到稿件只建基线,所以上线前已经漏掉的分 P
+    不会被补下,这是刻意的「宁可漏、绝不多下」取舍。
 
-    本条的作用是把缺口变成可执行的知识。将来真去补齐(加 pagelist 枚举)时,它会
-    以「预期失败」的形式拦住改动者,提醒同步更新这里与上述 spec 记录。
-
-    Validates: Requirements 2.8(记录不成立的那一半)
+    Validates: Requirements 2.8(直连路径的那一半);PROD-02 抽查路径见
+    tests/test_multipart_discovery.py。
     """
     _seed_task("auto_done_p1", _BV1, page=1)          # 已下过 P1
     ups = [{"mid": 1, "uname": "UP名"}]
@@ -981,12 +983,12 @@ def test_auto_download_known_gap_new_page_of_same_bv(monkeypatch):
 
     # 缺口的后半句:自动下载路径构造不出 `?p=2` 的 url,于是问不出那个问题。
     assert n == 0, (
-        f"【已知缺口】arc/search 不带分 P 信息 → 解析为 P1 → 命中已完成的 P1 → 跳过,"
-        f"新增的 P2 抓不到。实际 {n};若变成 1,说明有人加了分 P 枚举(见 docstring)")
-    assert batches == [], "【已知缺口】不入队,P2 就此漏下"
+        f"单轮直连路径:arc/search 不带分 P 信息 → 解析为 P1 → 命中已完成的 P1 → 跳过。"
+        f"实际 {n};若变成 1,说明直连路径也构造出了 ?p=2(应同步改写本说明与 PROD-02 边界)")
+    assert batches == [], "直连路径不入队;新增分 P 由 PROD-02 的限量抽查在后续轮次发现"
     assert marked[0][:3] == (1, _BV1, 999), (
-        "【已知缺口】这一轮仍算处理成功,last_seen 推进到 BV1 —— 下一轮 BV1 会被"
-        "「已见」过滤掉,P2 是永久错过而非延后重试")
+        "这一轮仍算处理成功,last_seen 推进到 BV1;抽查路径不依赖 last_seen,"
+        "所以不再等于「永久错过」")
 
 
 # ---------- 合集 / 收藏夹订阅(自动下载新入库视频) ----------

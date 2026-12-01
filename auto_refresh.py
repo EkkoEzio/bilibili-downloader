@@ -18,6 +18,7 @@ from typing import Optional
 import bilibili_api as bapi
 import config
 import downloader
+import parsing
 import up_list
 from extras import page_from_url
 from request_governor import UpstreamRateLimitError, governor
@@ -25,6 +26,20 @@ from request_governor import UpstreamRateLimitError, governor
 log = logging.getLogger("bd.auto_refresh")
 
 UP_INTERVAL = 5.0  # UP 之间的请求间隔(秒),防账号级风控
+
+# 多 P 新增分 P 发现(PROD-02,2026-12-01 改版)。
+#
+# 事实前提:`x/space/wbi/arc/search` 的 vlist 条目不含分 P 数(2026-12-01 探针
+# 实测连零值都全量返回,是 schema 不提供),所以新增分 P 只能逐稿查
+# `x/web-interface/view`。为了不冲撞风控边界,候选集刻意很小:
+#   - 只查「这个 UP 下、任务史里真的有记录」的稿件(用户确实下过 P1 或某些 P),
+#     不扫整个投稿列表;
+#   - 每轮每个 UP 至多 1 次 view,按上次检查时间 LRU 轮转;
+#   - 候选上限与保留期见 up_list.PART_PROBE_MAX / PART_PROBE_TTL;
+#   - 首次检查只记 pages 不入队(无法区分「用户没要的旧 P」与「新增 P」)。
+# 状态在 up_list 的 last_seen[mid]["part_probe"],游标之外,不改 committed 游标。
+PART_PROBE_CANDIDATES = up_list.PART_PROBE_MAX
+PART_PROBE_TTL = up_list.PART_PROBE_TTL
 
 # 增量拉取参数:B 站 arc/search 不支持按时间过滤,只能按 pubdate 倒序分页。
 # 依据「上次拉取时间」自适应页大小:刚拉过(24h 内)只拉小页,降低单次响应量;
@@ -443,6 +458,164 @@ def _retry_items(mid: int, now: Optional[int] = None,
     return retries
 
 
+def _part_probe_candidates(mid: int,
+                           tasks_snapshot: Optional[list[dict]]) -> list[str]:
+    """该 UP 下任务史里真的下过/下着的 bvid,按任务时间新→旧去重并截断。
+
+    候选集刻意只取任务史而不是 arc/search 全量投稿:抽查的代价是「每个稿件
+    一次 view」,只有用户确实下过的稿件才值得盯;新订阅、从没下过的 UP
+    候选为空,本功能不动作(预期行为)。
+    """
+    entries: list[tuple[int, str]] = []
+    for task in tasks_snapshot or []:
+        if not isinstance(task, dict):
+            continue
+        try:
+            task_mid = int(task.get("uploader_mid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if task_mid != int(mid):
+            continue
+        bvid = str(task.get("bvid") or "")
+        if not bvid:
+            bvid = downloader.bvid_from_url(str(task.get("url") or "")) or ""
+        if bvid:
+            entries.append((_as_ts(task.get("created_at")), bvid))
+    # 同一个稿件会有多条任务(失败重试/多分 P),按时间倒序后去重保留最新那条。
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return list(dict.fromkeys(bvid for _, bvid in entries))[:PART_PROBE_CANDIDATES]
+
+
+def _prune_part_probes(probes: dict, candidates: list[str],
+                       now: int) -> dict:
+    """丢弃滑出候选集、超过保留期或形状损坏的抽查记录。"""
+    allowed = set(candidates)
+    kept = {}
+    for bvid, item in (probes or {}).items():
+        if bvid not in allowed or not isinstance(item, dict):
+            continue
+        if now - _as_ts(item.get("checked_at")) > PART_PROBE_TTL:
+            continue
+        kept[bvid] = dict(item)
+    return kept
+
+
+def _pick_part_probe_target(candidates: list[str], probes: dict) -> str:
+    """LRU:从未检查(0)优先,其余挑上次检查最久远的,保证轮转覆盖。"""
+    return min(candidates,
+               key=lambda bvid: _as_ts((probes.get(bvid) or {}).get("checked_at")))
+
+
+def _active_part_keys(tasks_snapshot: Optional[list[dict]]
+                      ) -> set[tuple[str, int]]:
+    """活跃任务的 (bvid, page) 集合:同一分 P 已有任务在跑就不再起一条。"""
+    keys = set()
+    for task in tasks_snapshot or []:
+        if not isinstance(task, dict) or task.get("status") not in downloader.ACTIVE:
+            continue
+        bvid = str(task.get("bvid") or "")
+        if not bvid:
+            bvid = downloader.bvid_from_url(str(task.get("url") or "")) or ""
+        if not bvid:
+            continue
+        try:
+            page = int(task.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        keys.add((bvid, page))
+    return keys
+
+
+def _probe_parts(mid: int, tasks_snapshot: Optional[list[dict]],
+                 label: str = "", now: Optional[int] = None) -> int:
+    """抽查一个稿件当前的分 P 数,变大时只入队新增分 P;返回入队条数。
+
+    每轮每个 UP 至多一次 view。首次检查(没有记录)只记 pages 不入队:
+    无法区分「用户本来就不要的旧分 P」与「这次新增的分 P」,多下就是错。
+    记录过期(PART_PROBE_TTL)或稿件滑出候选集后清掉,下次同样按首次检查
+    处理——宁可漏一次,也绝不多下。
+
+    view 失败/返回空只记日志、不更新 checked_at:该稿件仍是最久未检查,
+    下一轮会被 LRU 再次选中。UpstreamRateLimitError 原样上抛,由
+    refresh_once 的账号级风控短路统一处理(不吞、不继续打其余 UP)。
+    """
+    candidates = _part_probe_candidates(mid, tasks_snapshot)
+    if not candidates:
+        return 0
+    now = int(time.time()) if now is None else int(now)
+    probes = up_list.get_part_probe(mid)
+    kept = _prune_part_probes(probes, candidates, now)
+    target = _pick_part_probe_target(candidates, kept)
+
+    try:
+        view = bapi.fetch_video_view(target)
+    except UpstreamRateLimitError:
+        raise
+    except Exception:
+        log.warning("自动下载 %s:分 P 抽查 %s 异常,本轮跳过",
+                    mid, target, exc_info=True)
+        return 0
+    parts = parsing.view_parts(view) if isinstance(view, dict) else []
+    if not parts:
+        log.info("自动下载 %s:分 P 抽查 %s 未拿到数据,下一轮重试", mid, target)
+        if kept != probes:
+            up_list.save_part_probe(mid, kept)
+        return 0
+
+    pages = len(parts)
+    previous = kept.get(target) or {}
+    old_pages = _as_ts(previous.get("pages"))
+    entry = {
+        "pages": pages,
+        "title": str(view.get("title") or ""),
+        "checked_at": now,
+    }
+    if not previous or pages <= old_pages:
+        # 首次检查只建基线;pages 变少(删分 P)同样只更新基线、不动任务。
+        kept[target] = entry
+        up_list.save_part_probe(mid, kept)
+        return 0
+
+    active = _active_part_keys(tasks_snapshot)
+    owner = view.get("owner") if isinstance(view.get("owner"), dict) else {}
+    thumbnail = str(view.get("pic") or "")
+    uploader = str(owner.get("name") or "")
+    base_url = f"https://www.bilibili.com/video/{target}"
+    items = []
+    for part in parts:
+        page = _as_ts(part.get("page"))
+        if not old_pages < page <= pages:
+            continue
+        if (target, page) in active:
+            continue
+        url = f"{base_url}?p={page}"
+        if downloader.is_downloaded(url):
+            continue
+        items.append({
+            "bvid": target,
+            # 标题用 parsing.view_parts 的归一结果,与 yt-dlp / 轻路径同一口径。
+            "title": part.get("title") or "",
+            "url": url,
+            "page": page,
+            "thumbnail": thumbnail,
+            "uploader": uploader,
+            "uploader_mid": int(mid),
+            "duration": part.get("duration") or 0,
+            "source": "auto_refresh",
+            "auto_attempt": 0,
+        })
+    tids = (downloader.start_batch(items, label=label, max_concurrent=1)
+            if items else [])
+    # 基线在入队成功之后才推进:start_batch 抛错(容量/落盘)时保持旧 pages,
+    # 下一轮同一稿件仍是最久未检查、会被重新发现,新分 P 不会永久丢失。
+    kept[target] = entry
+    up_list.save_part_probe(mid, kept)
+    if tids:
+        log.info("自动下载 %s:%s 新增分 P %d 条入队(原 %d P,现 %d P)",
+                 mid, target, len(tids), old_pages, pages)
+    return len(tids)
+
+
 def _commit_complete_cursor(mid: int, newest: dict, new: list[dict]) -> None:
     """提交头部秒边界，并把该秒本轮发现的所有 BVID 合并进复合游标。"""
     fetched_at = int(time.time())
@@ -732,6 +905,11 @@ def refresh_once() -> int:
                         log.info("自动下载 %s:本轮达到 %d 页预算，已保存续扫点 pn=%s",
                                  up.get("uname") or mid, MAX_PAGES,
                                  newest["_scan_state"].get("next_pn"))
+                # PROD-02:分 P 抽查排在游标处理之后——它不推进/回退游标,
+                # 本轮新稿的游标提交不因这次额外请求失败而回滚。每轮每 UP
+                # 至多 1 次 view;失败只记日志,412/429 仍由下面的风控短路
+                # 上抛并终止本轮剩余 UP。
+                enqueued += _probe_parts(mid, tasks_snapshot, label=label)
             except UpstreamRateLimitError as exc:
                 rate_limited = True
                 cooldown_until = _cooldown_deadline(exc)

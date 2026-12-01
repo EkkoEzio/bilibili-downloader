@@ -64,6 +64,9 @@ class UpListCapacityError(RuntimeError):
         elif self.capacity == "collections":
             detail = (f"合集/收藏夹订阅数已达上限（当前 {self.current}，"
                       f"上限 {self.limit}）")
+        elif self.capacity == "part_probe":
+            detail = (f"分 P 抽查记录含 {self.current} 项，"
+                      f"超过安全上限 {self.limit}")
         else:
             detail = f"续扫状态含 {self.current} 项，超过安全上限 {self.limit}"
         super().__init__(f"{detail}；请先清理后重试")
@@ -288,6 +291,77 @@ def save_scan_state(mid: int, state: dict) -> None:
         entry = dict(data["last_seen"].get(str(mid), {}) or {})
         entry["scan"] = scan
         data["last_seen"][str(mid)] = entry
+        _commit(data)
+
+
+# ---------- 多 P 新增分 P 抽查(PROD-02,2026-12-01) ----------
+#
+# 状态嵌在 last_seen[mid]["part_probe"] 里,不新增文件:
+#   {bvid: {"pages": 3, "title": "...", "checked_at": 1764…}}
+# 它只服务「这个 UP 下任务史里真的下过的稿件」的分 P 数变化检测,与
+# committed 游标(ts/bvid/same_ts_bvids/scan)完全独立:抽查不推进、不回退
+# 游标。mark_seen / save_scan_state 都是 read-modify-write 且只动自己的键,
+# 会原样保留 part_probe。
+#
+# 上限:每 UP 最多记录 PART_PROBE_MAX 个稿件(与 auto_refresh 的候选截断同源),
+# 超过 PART_PROBE_TTL 未检查的记录丢弃。丢弃后该稿件下次变回「首次检查」
+# (只记 pages、不入队)——宁可漏一次,也绝不多下用户没要的分 P。
+PART_PROBE_MAX = 100
+PART_PROBE_TTL = 30 * 24 * 3600
+
+
+def _nonneg_int(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_part_probe(mid: int) -> dict:
+    """返回该 UP 的分 P 抽查记录(条目已拷贝,调用方可安全修改)。"""
+    with _lock:
+        entry = _read().get("last_seen", {}).get(str(mid)) or {}
+    raw = entry.get("part_probe") if isinstance(entry, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(bvid): dict(item) for bvid, item in raw.items()
+            if bvid and isinstance(item, dict)}
+
+
+def save_part_probe(mid: int, probes: dict) -> None:
+    """整表替换该 UP 的分 P 抽查记录(清理/轮转都在调用方算好)。
+
+    超限明确失败而不是静默截断:截断会丢掉旧稿件的记录,让它下一轮变回
+    「首次检查」,期间新增的分 P 就再也不会被发现。
+    """
+    if not isinstance(probes, dict):
+        raise ValueError("part_probe 必须是 dict")
+    clean = {}
+    for bvid, item in probes.items():
+        bvid = str(bvid or "")
+        if not bvid or not isinstance(item, dict):
+            continue
+        clean[bvid] = {
+            "pages": _nonneg_int(item.get("pages")),
+            "title": str(item.get("title") or ""),
+            "checked_at": _nonneg_int(item.get("checked_at")),
+        }
+    if len(clean) > PART_PROBE_MAX:
+        raise UpListCapacityError("part_probe", PART_PROBE_MAX, len(clean))
+    with _lock:
+        data = _read()
+        last_seen = data.setdefault("last_seen", {})
+        entry = dict(last_seen.get(str(mid), {}) or {})
+        if clean:
+            entry["part_probe"] = clean
+        else:
+            entry.pop("part_probe", None)
+        if entry:
+            last_seen[str(mid)] = entry
+        else:
+            # 不留下只有空壳的条目;真正没有游标时 fetch_new 看到 None 与 {}
+            # 等价(两处都走 `last = last or {}`)。
+            last_seen.pop(str(mid), None)
         _commit(data)
 
 
