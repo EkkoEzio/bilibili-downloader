@@ -194,6 +194,7 @@ startTaskUpdates()
 | 记忆 | 倍速 `bd_play_speed`、音量 `bd_play_volume`、本地位置按 task_id |
 | 续播 | `qualities` 响应里的 `resume`（playurl 的 `last_play_time` 与本机记录取较新者）在 metadata 后经 `seekTo` 跳一次；`onlineUserSeeked` 置位后不再抢。播放中 5 秒节流、暂停与关闭（keepalive）保存到 `POST /api/online/progress`；关闭/换台时丢弃该 URL 的预热条目 |
 | 诊断 | `waiting/stalled/resume` 节流 POST `/api/client-log` |
+| 自动连播 | `v.onended` + `bd_play_autonext`（默认关）。打开时 `capturePlayQueue()` 把点击卡所在列表容器里的 `.video-item` 按 DOM 顺序快照（连同各自 `data-play-*`），`playQueueIndex` 记录位置；下一张复用 `openLocalPlayer` / `openOnlinePlayer`（`options.queueMode='keep'`），不重抓列表、不关闭播放器（全屏容器不变）；走完提示「已是最后一个」，打开失败清空快照并停手；跨片/跨模式先摘上一片挂起的 `loadedmetadata` 与本地 error 监听 |
 | 快捷键 | 单一 `document` keydown（渲染函数里不重复挂）。守卫顺序：`isComposing` → 说明弹窗开着 → 输入框/`dialog[open]` 内 → `!isOpen()` → Cmd/Ctrl/Alt → 键位分支。`seekTo` 是唯一绝对跳转入口，`scrubbing` 时先 `finishScrub()` 再跳；逐帧固定 `1001/30000`（≈33.37ms，`requestVideoFrameCallback` 不能反向 seek 且桌面壳不支持）；`?` 弹窗按需创建、复用 `.confirm-dialog` |
 | 关闭 | Esc / 点空白 / 关闭按钮；关闭时 abort 在途请求、摘监听、video 与 audio 都 `load()` 释放连接、本地 error 监听成对摘除 |
 | 无障碍 | 焦点圈定（`trapPlayerFocus`）、按钮 aria-label、播放状态图标 |
