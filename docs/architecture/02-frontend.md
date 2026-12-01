@@ -25,7 +25,7 @@ static/js/
 ├── quality.js      档位定义：订阅分段与后端 up_list.QUALITY_CHOICES 绑定；手动精确标签 QUALITY_OPTIONS 独立
 ├── theme.js        明暗主题
 ├── drawer.js       侧边抽屉
-├── settings.js     配置读写、退出应用
+├── settings.js     配置读写、退出应用、诊断（版本行 / 复制 / 导出）与检查更新
 ├── login.js        登录（扫码/Edge/Cookie）、账号代际守卫
 ├── confirm.js      原生 <dialog> 确认、忙碌态、aria-live 播报
 ├── follow.js       关注状态批量查询与就地更新
@@ -189,6 +189,7 @@ startTaskUpdates()
 | 预热 | `prefetched` 条目带时间戳，`PREFETCH_TTL_MS=20min` 过期即重新预热；切页清空预热队列（`cancelWarmQueue()` + MutationObserver 监听 `.page` 的 class 变化） |
 | 记忆 | 倍速 `bd_play_speed`、音量 `bd_play_volume`、本地位置按 task_id |
 | 诊断 | `waiting/stalled/resume` 节流 POST `/api/client-log` |
+| 快捷键 | 单一 `document` keydown（渲染函数里不重复挂）。守卫顺序：`isComposing` → 说明弹窗开着 → 输入框/`dialog[open]` 内 → `!isOpen()` → Cmd/Ctrl/Alt → 键位分支。`seekTo` 是唯一绝对跳转入口，`scrubbing` 时先 `finishScrub()` 再跳；逐帧固定 `1001/30000`（≈33.37ms，`requestVideoFrameCallback` 不能反向 seek 且桌面壳不支持）；`?` 弹窗按需创建、复用 `.confirm-dialog` |
 | 关闭 | Esc / 点空白 / 关闭按钮；关闭时 abort 在途请求、摘监听、video 与 audio 都 `load()` 释放连接、本地 error 监听成对摘除 |
 | 无障碍 | 焦点圈定（`trapPlayerFocus`）、按钮 aria-label、播放状态图标 |
 
@@ -199,6 +200,7 @@ startTaskUpdates()
 - **INV-FE-08**：在线模式**两条轨**都必须有 error 处理（video 与 audio）；否则音轨 token 过期会让画面继续、声音消失，且不会恢复。
 - **INV-FE-09**：拖动进度条期间不得由 `timeupdate` 回写滑块值（用户与程序抢滑块）；拖动结束或空闲兜底后同步一次。
 - **INV-FE-10**：防死循环的额度必须再叠一层时间窗冷却；额度回满（如 `onplay`）**不得**清空冷却窗口计数。
+- **INV-FE-11**：播放器按键只能有**一个** `document` keydown 监听；输入框/`dialog[open]`/修饰键必须**早退**；拖动中做 seek 必须先 `finishScrub()` 收尾，不能把用户的拖动冻住。
 
 ## 9. 搜索与关注
 

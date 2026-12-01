@@ -218,6 +218,8 @@ data: {"code":"task_stream_failed","message":"任务事件流中断"}
 | GET | `/api/app/update-check` | — | `{ok, update_available, current_version, latest_version, latest_is_prerelease, release_url, reason, message, checked_at, from_cache}`。**仅在用户主动触发时出网**；失败也回 200 + `{ok:false, reason}`（`timeout` / `network_error` / `rate_limited` / `redirect_blocked` / `invalid_version` / `unavailable` …）。不经 B 站的请求 governor |
 | GET | `/api/app/info` | — | `{ok, app_version, yt_dlp_version, ffmpeg {ok, version}, python_version, packaged}`；ffmpeg 检测由桌面壳提供（路由层不起子进程），结果不含可执行文件路径 |
 | POST | `/api/app/quit` | — | `{ok}`；仅打包版；写 `quit.request` |
+| GET | `/api/health` | — | `{ok, version, packaged, notices[], notice_count, ffmpeg}`；启动自检（损坏备份 / 容量超限 / schema 迁移 / fsync 失败）只进内存、不落盘，由本接口暴露 |
+| GET | `/api/diagnostics` | — | 诊断快照（纯聚合层）：应用/yt-dlp/ffmpeg/Python 版本、启动告警、认证来源与是否登录（**不含 fingerprint/incarnation/generation**）、governor 冷却与计数、追更最近一轮、任务统计、下载目录可写性与剩余空间、最近若干条**脱敏**错误。**零上游请求、零出站**；家目录折叠为 `~`；凭据参数、16 位以上 hex、9 位以上数字在错误文本里一律替换 |
 
 **配置写语义**：未知键忽略；任一字段非法则整体不写；写盘成功后才切换运行时值。
 
