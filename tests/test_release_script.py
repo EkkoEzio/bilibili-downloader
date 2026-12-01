@@ -493,11 +493,14 @@ def test_release_script_dry_run_does_not_touch_real_repo():
         [BASH, str(RELEASE_SH), "--dry-run", "9.9.9"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(BASE))
-    # 真实仓库当前没有「## [未发布]」段,切版本会失败——这是对的:
-    # 演练必须暴露「发版物料没准备好」,而不是假装成功。
     for path, blob in before.items():
         assert path.read_bytes() == blob, f"{path} 被 --dry-run 改了"
-    assert proc.returncode != 0 or "未发布" in proc.stdout
+    # 演练要么暴露「发版物料没准备好」(非零退出),要么完整演练一遍并说清
+    # 版本号怎么变。**不要依赖仓库当前有没有「## [未发布]」段**——那是
+    # 仓库状态,不是发版脚本的行为;仓库里有未发布段时演练本就该成功。
+    assert proc.returncode != 0 or "9.9.9" in proc.stdout, (
+        "演练成功时必须给出计划中的版本号(9.9.9);既没失败也没说清要做什么,"
+        f"演练是空的:\n{proc.stdout[-1500:]}")
 
 
 # ---------------------------------------------------------------------------
