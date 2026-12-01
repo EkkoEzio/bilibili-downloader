@@ -4,6 +4,9 @@
 
 ## [未发布]
 
+<!-- 下一版的改动写在这一段;发版脚本会把它转成「## [vX.Y.Z] - 日期」。 -->
+
+## [v2.14.0] - 2026-12-01
 ### ✨ 变更
 
 - **安装包自带 ffmpeg 了**：以前装完应用还需要自己装 ffmpeg（合并音视频要用），且没有它会失败得很难懂——只会看到一句英文报错，里面给的参数在图形界面里根本没地方填。现在安装包自带一份，装上就能下。顺带：真的缺 ffmpeg 时（比如源码运行没装），任务会直接失败并告诉你缺什么、影响什么、怎么装，不再重试三次再报同一句英文。
@@ -1067,6 +1070,7 @@
 详见 `docs/BACKLOG.md` 与 git 历史。本版本之前的项目使用「订阅追更 + 待确认」
 的旧交互范式。
 
+[v2.14.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.14.0
 [v2.13.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.13.0
 [v2.12.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.12.0
 [v2.11.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.11.0
