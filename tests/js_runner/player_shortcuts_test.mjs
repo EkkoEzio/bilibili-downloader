@@ -133,8 +133,16 @@ function makeDocumentStub() {
     createElement(tag) {
       const el = makeElement('created-' + tag, state);
       if (tag === 'dialog') {
-        // 原生 <dialog> 的最小等价物:open 状态 + close 事件
-        el.showModal = () => { el.props.open = true; };
+        // 原生 <dialog> 的最小等价物:open 状态 + close 事件。
+        // showModal 只对**在文档里**的 dialog 有效:游离元素在真实浏览器抛
+        // InvalidStateError,弹窗永远打不开(2026-12-01 浏览器实测抓到的 bug)。
+        // 桩里照实校验,否则「没挂进 body」会被静默放过。
+        el.showModal = () => {
+          if (!doc.body.children.includes(el)) {
+            throw new Error('InvalidStateError: dialog is not attached to the document');
+          }
+          el.props.open = true;
+        };
         el.close = () => {
           el.props.open = false;
           (el.listeners.close || []).slice().forEach(handler => handler({ type: 'close' }));

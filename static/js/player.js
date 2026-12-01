@@ -1913,6 +1913,11 @@ function buildShortcutsDialog() {
     if (back && typeof back.focus === 'function') back.focus();
   });
   shortcutCloseButton = close;
+  // showModal() 只对**在文档里**的 <dialog> 有效:游离元素会抛
+  // InvalidStateError,弹窗永远打不开。Node 桩不校验这一条,所以测试是绿的
+  // 而真实浏览器按 ? 没反应(2026-12-01 浏览器实测发现)。
+  // 建好就挂进 body,之后 close() 只关不卸载,复用同一个元素。
+  if (document.body) document.body.appendChild(dialog);
   return dialog;
 }
 
