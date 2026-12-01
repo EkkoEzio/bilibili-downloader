@@ -240,8 +240,11 @@ def _isolate_browser_cookies(monkeypatch, tmp_path):
     monkeypatch.setattr(browser_cookies, "_extract", _isolated_extract)
     # profile 缓存也别指向真实探测结果(它只是 profile 名,不是凭据,
     # 但留着会让「已解析到 profile」这个假状态跨用例串味)。
+    # ts 用「明确的过去」而不是 0.0:resolved_profile 判的是
+    # `time.monotonic() - ts < _PROFILE_TTL`,monotonic 基准是开机时间,
+    # CI runner 刚开机时它可能小于 TTL,0.0 会被误判成「刚解析过」。
     monkeypatch.setattr(browser_cookies, "_profile_cache",
-                        {"profile": "", "ts": 0.0})
+                        {"profile": "", "ts": float("-inf")})
     # 认证上下文的模块级缓存同样按用例清一次:缓存里的 context 绑定着
     # 真实路径下的 auth-context.json,不重置会跨用例串味。
     with bilibili_auth._session_lock:

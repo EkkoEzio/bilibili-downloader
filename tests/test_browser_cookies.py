@@ -9,6 +9,7 @@ Profile 2「工作」),B 站的 SESSDATA 只落在其中一个——读错 profi
 这里锁住的行为:遍历所有 profile,取真的带 B 站 SESSDATA 的那个。
 """
 import json
+import time
 from collections import namedtuple
 
 import browser_cookies
@@ -117,7 +118,13 @@ def test_resolved_profile_is_cached_and_reused(tmp_path, monkeypatch):
         return _jar(("SESSDATA", ".bilibili.com"))
 
     monkeypatch.setattr(browser_cookies, "_extract", fake_extract)
-    browser_cookies._profile_cache.update(profile="", ts=0.0)
+    # 过期标记必须用「明确早于 TTL 的时间」,不能用 0.0:
+    # resolved_profile 判的是 `time.monotonic() - ts < _PROFILE_TTL`,
+    # 而 monotonic 的基准是开机时间——CI runner 刚开机时它可能小于
+    # 300 秒,于是 ts=0.0 会被误判成「刚解析过」而直接返回空缓存
+    # (2026-12-01 CI 首轮实测:本地通过、runner 上必红)。
+    browser_cookies._profile_cache.update(
+        profile="", ts=time.monotonic() - browser_cookies._PROFILE_TTL - 1)
 
     assert browser_cookies.resolved_profile() == "Default"
     assert browser_cookies.resolved_profile() == "Default"

@@ -189,6 +189,10 @@ def test_download_task_same_account_new_generation_still_downloads(
 
     monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", "/tmp/bd-tech15")
     monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    # 本用例测的是「认证上下文不匹配才失败」,与 ffmpeg 无关:显式声明
+    # 本用例假设 ffmpeg 可用,免得在没装 ffmpeg 的 CI 上被下载前置检查拦下
+    # (2026-12-01 CI 首轮实测:ubuntu/macos runner 都没有 ffmpeg)。
+    monkeypatch.setattr(downloader, "ffmpeg_available", lambda: True)
 
     class _YDL:
         def __init__(self, opts):
@@ -263,6 +267,8 @@ def test_download_task_without_context_key_still_downloads(
             return "ok"
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", _YDL)
+    # 同上:本用例测「旧任务不被判失败」,与 ffmpeg 无关。
+    monkeypatch.setattr(downloader, "ffmpeg_available", lambda: True)
     task = _mk_task(downloader, "legacy1", status="downloading")
     assert "auth_context_key" not in task, "旧任务本来就没有这个字段"
 
