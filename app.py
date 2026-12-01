@@ -663,6 +663,152 @@ def login_logout():
     return jsonify({"ok": True})
 
 
+# ---------- 下载目录磁盘空间(PROD-12) ----------
+#
+# 展示(设置 / 下载页页头)与创建任务前的预检共用同一份探测。短缓存 8 秒
+# 足够覆盖「打开抽屉 + 进下载页」这种连查,又不会让空间数字明显过期。
+# 预检走 max_age=0 现场重读:拒绝任务必须基于当下的事实。
+_MB = 1024 * 1024
+_DISK_SPACE_CACHE_SECONDS = 8.0
+_disk_space_lock = threading.Lock()
+_disk_space_cache = {"key": "", "at": 0.0, "usage": None}
+
+
+def _download_dir_probe() -> tuple[Optional[str], str]:
+    """返回 (探测路径, 规范化键)。
+
+    下载目录可能还没被创建(第一次下载前):向上找最近的已存在祖先,
+    这样仍能说清「这块盘还剩多少」。键用原始目标路径,改目录后缓存失效。
+    """
+    target = os.path.expanduser(str(config.DOWNLOAD_DIR or ""))
+    if not target:
+        return None, ""
+    key = os.path.abspath(target)
+    probe = key
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return probe, key
+
+
+def _read_disk_usage(probe: str) -> Optional[dict]:
+    """``shutil.disk_usage`` 的安全包装:任何异常都返回 None。
+
+    磁盘探测失败只能让提示/预检失效,不能把正常请求带崩(记 debug,
+    不上报 500)。返回**不含路径**,防止家目录名进响应。
+    """
+    try:
+        usage = shutil.disk_usage(probe)
+    except Exception as exc:  # noqa: BLE001 - 探测失败一律降级为「拿不到」
+        log.debug("读取下载目录剩余空间失败 path=%s: %s", probe, exc)
+        return None
+    return {"free_bytes": int(usage.free), "total_bytes": int(usage.total)}
+
+
+def _download_disk_usage(*, max_age: float = _DISK_SPACE_CACHE_SECONDS) -> Optional[dict]:
+    """下载目录所在磁盘的 (free_bytes, total_bytes),带短缓存。"""
+    probe, key = _download_dir_probe()
+    if not probe or not key:
+        return None
+    if max_age > 0:
+        with _disk_space_lock:
+            cached = dict(_disk_space_cache)
+        if (cached["usage"] is not None and cached["key"] == key
+                and time.monotonic() - float(cached["at"] or 0.0) < max_age):
+            return dict(cached["usage"])
+    usage = _read_disk_usage(probe)
+    if usage is None:
+        return None
+    with _disk_space_lock:
+        _disk_space_cache.update(key=key, at=time.monotonic(),
+                                 usage=dict(usage))
+    return usage
+
+
+def _human_size_mb(mb: float) -> str:
+    """MB → 「800 MB」/「12.3 GB」;只用于文案。"""
+    value = float(mb)
+    if value >= 1024:
+        text = f"{value / 1024:.1f}".rstrip("0").rstrip(".")
+        return f"{text} GB"
+    return f"{value:.0f} MB"
+
+
+def _disk_space_error(needed_mb: float):
+    """预检:空间不足返回 409 响应,否则 None。拿不到空间信息一律放行。"""
+    usage = _download_disk_usage(max_age=0.0)
+    if usage is None:
+        return None
+    needed = round(float(needed_mb), 1)
+    if needed * _MB <= usage["free_bytes"]:
+        return None
+    free_mb = round(usage["free_bytes"] / _MB, 1)
+    message = (f"磁盘空间不足：需要约 {_human_size_mb(needed)}，"
+               f"剩余 {_human_size_mb(free_mb)}；请清理空间或更换下载目录")
+    return _json_error(message, 409, "insufficient_disk",
+                       needed_mb=needed, free_mb=free_mb)
+
+
+def _disk_space_warning(needed_mb: float) -> Optional[dict]:
+    """前端估算值的提示性判断:只产警告,绝不据此拒绝任务。"""
+    usage = _download_disk_usage(max_age=0.0)
+    if usage is None:
+        return None
+    needed = round(float(needed_mb), 1)
+    if needed * _MB <= usage["free_bytes"]:
+        return None
+    return {"needed_mb": needed,
+            "free_mb": round(usage["free_bytes"] / _MB, 1)}
+
+
+def _cached_download_estimate(url: str, label: str, page: int):
+    """单条下载的服务端估算(只读解析缓存);拿不到/出错返回 None。
+
+    **任何意外都返回 None**:预检是提示性保护,绝不能把正常下载变成 500。
+    """
+    try:
+        return downloader.cached_estimated_size_mb(
+            url, label, page, context=_request_auth_context())
+    except Exception as exc:  # noqa: BLE001 - 预检失败不影响正常提交
+        log.debug("单条磁盘预检跳过: %s", exc)
+        return None
+
+
+def _batch_disk_precheck(items: list[dict], label: str):
+    """批量预检:每一项都能从缓存拿到估算才比较,否则跳过;意外一律跳过。"""
+    try:
+        needed_mb = downloader.cached_batch_estimated_size_mb(
+            items, label, context=_request_auth_context())
+        if needed_mb is None:
+            return None
+        return _disk_space_error(needed_mb)
+    except Exception as exc:  # noqa: BLE001 - 预检失败不影响正常提交
+        log.debug("批量磁盘预检跳过: %s", exc)
+        return None
+
+
+@app.route("/api/disk-space")
+@api_errors
+def disk_space():
+    """下载目录剩余空间(展示用,零上游请求)。
+
+    设置抽屉与下载页页头各查一次,``shutil.disk_usage`` 结果短缓存 8 秒。
+    响应**不含路径**(家目录名属于身份信息,展示只需要数字);探测失败返回
+    ``available=false`` 而不是报错——前端静默隐藏整行。
+    """
+    usage = _download_disk_usage()
+    response = jsonify({"ok": True, "available": False} if usage is None else {
+        "ok": True,
+        "available": True,
+        "free_bytes": usage["free_bytes"],
+        "total_bytes": usage["total_bytes"],
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # ---------- 解析/下载 ----------
 @app.route("/api/parse", methods=["POST"])
 @api_errors
@@ -702,16 +848,36 @@ def download():
                     minimum=1, maximum=1_000_000)
     uploader_mid = _integer(body.get("uploader_mid"), "uploader_mid", default=0,
                             minimum=0, maximum=10 ** 20)
+    # 前端手上有解析结果时可以带一份提示性估算(PROD-12)。它**不参与拒绝**
+    # ——缓存没有服务端可核对的尺寸时,宁可放行也不拿前端数字当安全依据。
+    estimated_mb = None
+    if body.get("estimated_mb") is not None:
+        estimated_mb = _number(body.get("estimated_mb"), "estimated_mb",
+                               minimum=0, maximum=1_000_000)
     existing = downloader.find_active_by_url(url, label, page)
     if existing:
         return _json_error("该视频相同清晰度正在下载中", 409,
                            "duplicate_task", task_id=existing)
+    # PROD-12 预检:只读 TECH-06 的解析缓存,**不为预检新增上游解析**。
+    # 缓存未命中就跳过(正常提交),这点与「前端估算只给警告」是同一条
+    # 原则的两面:预检缺失绝不拦正常下载。缓存命中时以服务端估算为准。
+    cached_mb = _cached_download_estimate(url, label, page)
+    if cached_mb is not None:
+        disk_error = _disk_space_error(cached_mb)
+        if disk_error is not None:
+            return disk_error
+    disk_warning = None
+    if cached_mb is None and estimated_mb:
+        disk_warning = _disk_space_warning(estimated_mb)
     try:
         task_id = downloader.start_download(
             url, label, page, uploader_mid=uploader_mid)
     except downloader.DuplicateActiveTask as exc:
         return _json_error(str(exc), 409, "duplicate_task", task_id=exc.task_id)
-    return jsonify({"ok": True, "task_id": task_id})
+    payload = {"ok": True, "task_id": task_id}
+    if disk_warning:
+        payload["disk_warning"] = disk_warning
+    return jsonify(payload)
 
 
 @app.route("/api/cancel/<task_id>", methods=["POST"])
@@ -911,6 +1077,12 @@ def batch_download():
                                      minimum=0, maximum=100),
         }
         items.append(item)
+    # PROD-12:批量条目通常没有逐条 size;**不为预检逐条解析**。只有每一项
+    # 都能从 TECH-06 解析缓存拿到统一估算时才预检;缺任何一项就跳过——
+    # 预检缺失绝不拦正常提交。
+    disk_error = _batch_disk_precheck(items, label)
+    if disk_error is not None:
+        return disk_error
     task_ids = downloader.start_batch(items, label)
     return jsonify({"ok": True, "task_ids": task_ids, "count": len(task_ids)})
 

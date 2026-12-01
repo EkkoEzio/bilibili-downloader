@@ -100,7 +100,7 @@
         <div class="page-head">
           <h1 class="sr-only">下载</h1>
           <div class="sub-info">
-            <span id="dl-stats-line"></span><span id="meta-downloads"></span>
+            <span id="dl-stats-line"></span><span id="dl-disk-line" hidden></span><span id="meta-downloads"></span>
             <span class="si-actions">
               <button class="primary" onclick="openDrawer('newdl')">
                 <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -301,6 +301,15 @@
           <input type="text" id="config-dir-input" aria-label="下载目录" class="set-dir-input" onchange="saveDir()">
           <button class="ghost" onclick="resetConfigDir()">默认</button>
         </div>
+      </div>
+      <!-- 下载目录剩余空间(PROD-12):探测失败时整行隐藏,不报错。
+           .set-row 是 flex,[hidden] 需要 main.css 里显式归零。 -->
+      <div class="set-row" id="config-disk-row" hidden>
+        <div class="set-main">
+          <div class="set-name">剩余空间</div>
+          <div class="set-desc">下载目录所在磁盘的可用空间</div>
+        </div>
+        <div class="set-ctl"><span id="config-disk-space"></span></div>
       </div>
       <div class="set-row">
         <div class="set-main"><div class="set-name">同时下载数</div></div>

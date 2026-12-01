@@ -50,7 +50,7 @@ from taskstore import (_tasks, _tasks_lock, _persist, _final_paths,
                        mark_persistence_success, mark_persistence_failure,
                        new_artifact_set_id, MEDIA_EXTS,
                        TASK_SCHEMA_VERSION, MANIFEST_VERSION)
-from parsing import parse_video, parse_part, _ydl_opts
+from parsing import cache_get, parse_video, parse_part, _ydl_opts
 from parsing import resolve_playlist  # noqa: F401 tests/test_app.py:1778 批量下载挂桩
 from files import (build_filename, tmpl_literal,
                    align_task_file as _align_task_file,
@@ -73,6 +73,172 @@ class DuplicateActiveTask(RuntimeError):
     def __init__(self, task_id: str) -> None:
         super().__init__("该视频相同清晰度正在下载中")
         self.task_id = task_id
+
+
+# ---------- 磁盘空间保护(PROD-12) ----------
+#
+# 阈值刻意很低:创建任务前的预检负责把「明显装不下」挡在开始之前;中途
+# 检查只是最后一道保险——该失败的是「盘真的写满了」,不是保守阈值误伤
+# 正常下载。200 MB 足够让 yt-dlp 收尾写出已下好的分片,不再继续吃盘。
+DISK_MIN_FREE_BYTES = 200 * 1024 * 1024
+# 进度回调是高频的(每块一次);磁盘探测按 10 秒节流,避免每块一次 statvfs。
+DISK_CHECK_INTERVAL_SECONDS = 10.0
+
+
+class DiskSpaceAborted(yt_dlp.utils.DownloadCancelled):
+    """下载中途磁盘空间低于安全阈值:中止本条下载。
+
+    继承 ``DownloadCancelled`` 是为了复用 yt-dlp 既有的「进度回调抛异常
+    →立即中止本次下载」通道(它在最外层捕获该类并原样重抛);``_run_download``
+    用具体类型把它与用户取消区分开:**不重试**,落 failed 而不是 cancelled。
+    """
+
+    def __init__(self, free_bytes: int) -> None:
+        self.free_bytes = int(free_bytes)
+        self.message = disk_space_failure_message(self.free_bytes)
+        super().__init__(self.message)
+
+
+def disk_space_failure_message(free_bytes: int) -> str:
+    """中途磁盘不足的用户可见文案(MB 取整,不带内部路径)。"""
+    free_mb = max(0, int(free_bytes) // (1024 * 1024))
+    return f"磁盘空间不足（剩余 {free_mb} MB），已停止下载"
+
+
+def _free_disk_bytes(path) -> int | None:
+    """探测 ``path`` 所在磁盘的剩余字节;任何异常都返回 None(跳过检查)。
+
+    PROD-12 的硬约束:磁盘探测只能让「检查」失效,不能让正常下载失败。
+    """
+    try:
+        return int(shutil.disk_usage(path).free)
+    except Exception as exc:  # noqa: BLE001 - 探测失败一律跳过,见上
+        log.debug("磁盘空间探测失败 path=%s: %s", path, exc)
+        return None
+
+
+def _abort_when_disk_low(task_id: str) -> None:
+    """进度回调里的磁盘下限检查:低于阈值抛 DiskSpaceAborted 立即中止。
+
+    只影响当前这条任务的 yt-dlp 实例,不影响其它 worker。
+    """
+    task = get_task(task_id)
+    if not task:
+        return
+    # 量的是「文件实际写到哪」:任务创建时锚定的 artifact_root 可能已与当前
+    # 配置不同(用户中途换了下载目录),这里只做 statvfs,不碰文件,所以直接
+    # 用锚定根而不走 task_download_root 的「必须等于当前配置」校验。
+    try:
+        raw_root = str(task.get("artifact_root") or "")
+        root = Path(raw_root).expanduser() if raw_root else task_download_root(task)
+    except Exception as exc:  # noqa: BLE001 - 路径解析失败不该中止下载
+        log.debug("磁盘检查跳过:无法解析任务产物目录 task_id=%s: %s",
+                  task_id, exc)
+        return
+    free = _free_disk_bytes(root)
+    if free is None:
+        return
+    if free < DISK_MIN_FREE_BYTES:
+        log.error("磁盘空间不足,中止下载 task_id=%s 剩余=%d 字节", task_id, free)
+        raise DiskSpaceAborted(free)
+
+
+def _find_disk_abort(exc: BaseException) -> DiskSpaceAborted | None:
+    """沿异常链找 DiskSpaceAborted。
+
+    当前 yt-dlp 会把进度回调抛出的 DownloadCancelled 原样重抛;这里沿
+    ``__cause__``/``__context__`` 再找一层,防止未来版本把回调异常包成
+    DownloadError 后,磁盘不足被当成可重试的普通失败。
+    """
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, DiskSpaceAborted):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _positive_float(value) -> float | None:
+    """把解析结果里的 size_mb 转成正有限数;0/None/脏数据一律 None。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def estimate_download_size_mb(formats: list[dict], label: str = "") -> float | None:
+    """按清晰度档位估算一次下载需要的磁盘 MB(视频流 + 独立音轨)。
+
+    数据源是 ``parsing._summarize`` 写进每个 option 的 ``size_mb``
+    (filesize / filesize_approx / tbr×duration 折算)。任何被选中的流
+    没有大小就返回 None —— 「不知道」必须让调用方跳过预检,不能当 0 MB
+    放行或当无穷大误拒。
+    """
+    options = [o for o in (formats or []) if isinstance(o, dict)]
+    if not options:
+        return None
+    fmt_str = best_video_audio_choice(
+        options, resolve_quality_label(options, label or ""))
+    # "best" 是没法估算的兜底格式(还可能被 yt-dlp 解析成组合轨)。
+    if not fmt_str or fmt_str == "best":
+        return None
+    by_id = {str(o.get("format_id")): o for o in options
+             if o.get("format_id") is not None}
+    total = 0.0
+    for format_id in str(fmt_str).split("+"):
+        option = by_id.get(format_id.strip())
+        if option is None:
+            return None
+        size = _positive_float(option.get("size_mb"))
+        if size is None:
+            return None
+        total += size
+    return round(total, 1)
+
+
+def cached_estimated_size_mb(url: str, label: str = "", page: int = 1,
+                             context=None) -> float | None:
+    """只读 TECH-06 解析缓存估算大小;**绝不为预检再发一次上游解析**。
+
+    缓存未命中返回 None(调用方跳过预检)。先看「整条视频」缓存(单 P 的
+    formats 在这里),再看「第 N 分 P」缓存——多 P 视频的整条解析不返回
+    formats,前端是走 /api/parse-part 拿到的,那份结果单独一个键。
+    """
+    summary = cache_get(url, context, kind="video")
+    estimate = estimate_download_size_mb((summary or {}).get("formats"), label)
+    if estimate is not None:
+        return estimate
+    try:
+        page_number = int(page)
+    except (TypeError, ValueError):
+        return None
+    part_url = f"{str(url).split('?')[0]}?p={page_number}"
+    summary = cache_get(part_url, context, kind="part")
+    return estimate_download_size_mb((summary or {}).get("formats"), label)
+
+
+def cached_batch_estimated_size_mb(items: list[dict], label: str = "",
+                                   context=None) -> float | None:
+    """批量预检的「统一估算」:每一项都能从缓存拿到大小时才返回总和。
+
+    批量条目(收藏夹/合集)本身不带 size,逐条解析会烧掉 N 次 yt-dlp,
+    绝不能做。任何一项拿不到就返回 None —— 用残缺总和去拒绝正常提交
+    是错的,缺预检数据时必须放行。
+    """
+    total = 0.0
+    for item in items or []:
+        url = str(item.get("url") or "")
+        if not url:
+            return None
+        estimate = cached_estimated_size_mb(
+            url, label, item.get("page") or 1, context=context)
+        if estimate is None:
+            return None
+        total += estimate
+    return round(total, 1) if total > 0 else None
 
 
 def _persist_task_state(task_ids, context: str, *, raise_on_failure: bool = False) -> bool:
@@ -288,7 +454,8 @@ def _base_opts(fmt_str: str, page: int, task_id: str) -> dict:
         "format": fmt_str,
         "outtmpl": str(download_root / (sub + name_tmpl)),
         # DASH 组合轨会按流依次触发进度回调,聚合进度需要知道流数。
-        "progress_hooks": [_progress_hook(task_id, stream_count)],
+        "progress_hooks": [_progress_hook(task_id, stream_count,
+                                          disk_guard=True)],
         "postprocessor_hooks": [_pp_hook(task_id)],
     }
     if "+" in fmt_str or fmt_str == "best":
@@ -509,7 +676,8 @@ def _pp_hook(task_id: str):
     return hook
 
 
-def _progress_hook(task_id: str, expected_streams: int = 1):
+def _progress_hook(task_id: str, expected_streams: int = 1, *,
+                   disk_guard: bool = False):
     """聚合多流进度:任务进度 = 各流已下载字节总和 / 各流总字节总和。
 
     DASH 组合轨(如 1080P = 纯视频流 + 独立音轨)按流依次下载。旧实现直接
@@ -524,8 +692,13 @@ def _progress_hook(task_id: str, expected_streams: int = 1):
     1. 全部流完成前进度封顶 99%。第一条流下完时它独自占满分母会先到
        100%,第二条流一出现分母变大就掉回 80% 之类的值;
     2. 进度取历史最大值。回调乱序、分母变化都不得让已显示的进度回退。
+
+    ``disk_guard``(PROD-12):为真时在下载态按 ``DISK_CHECK_INTERVAL_SECONDS``
+    节流探测剩余空间,低于 ``DISK_MIN_FREE_BYTES`` 抛 ``DiskSpaceAborted``
+    立即中止本条下载。只有真实下载(``_base_opts``)开启;直接构造 hook 的
+    单元测试默认关闭,避免把磁盘状态带进进度断言。
     """
-    state = {"bucket": None, "streams": {}, "finished": 0}
+    state = {"bucket": None, "streams": {}, "finished": 0, "last_disk_check": 0.0}
 
     def reset():
         """丢弃上一次尝试的记账。
@@ -541,6 +714,7 @@ def _progress_hook(task_id: str, expected_streams: int = 1):
         state["bucket"] = None
         state["streams"].clear()
         state["finished"] = 0
+        state["last_disk_check"] = 0.0
         with _tasks_lock:
             task = _tasks.get(task_id)
             if task is not None:
@@ -551,6 +725,7 @@ def _progress_hook(task_id: str, expected_streams: int = 1):
 
     def hook(d):
         persist = False
+        check_disk = False
         with _tasks_lock:
             t = _tasks.get(task_id)
             # 取消或任务记录已删:抛异常让 yt-dlp 立即中止,
@@ -587,6 +762,13 @@ def _progress_hook(task_id: str, expected_streams: int = 1):
                 if bucket != state["bucket"]:
                     state["bucket"] = bucket
                     persist = True
+                if disk_guard:
+                    # 只置标志、不在锁内探测:statvfs 慢 IO 不能拖住任务表。
+                    now = time.monotonic()
+                    if (now - state["last_disk_check"]
+                            >= DISK_CHECK_INTERVAL_SECONDS):
+                        state["last_disk_check"] = now
+                        check_disk = True
             elif status == "finished":
                 state["finished"] += 1
                 # 该流完成:按当前已知量满额计入聚合,其余流继续推进。
@@ -615,6 +797,10 @@ def _progress_hook(task_id: str, expected_streams: int = 1):
         if persist:
             # 高频进度失败只标记健康，不把异常抛回 yt-dlp 下载线程。
             _persist_task_state([task_id], "下载进度")
+        if check_disk:
+            # 慢 IO 放在锁外;低于阈值抛 DiskSpaceAborted,由 _run_download
+            # 落 failed 且不重试(重试只会再撞同一块盘)。
+            _abort_when_disk_low(task_id)
     hook.reset = reset
     return hook
 
@@ -1135,6 +1321,13 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
+        except DiskSpaceAborted as e:
+            # 磁盘写满不是瞬时故障:重试只会再撞同一块盘。直接落 failed,
+            # 文案是稳定的中文(MB 取整),不再进重试循环。
+            log.error("磁盘空间不足,任务失败(不重试) task_id=%s 剩余=%d 字节",
+                      task_id, e.free_bytes)
+            _mark_download_failed(task_id, str(e))
+            return
         except UpstreamRateLimitError as e:
             # 账号冷却期间快速失败，不能用重试循环继续制造请求。
             _log_attempt_failure(task_id, attempts, e)
@@ -1142,6 +1335,13 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
             break
         except Exception as e:
             _log_attempt_failure(task_id, attempts, e)
+            wrapped_disk_abort = _find_disk_abort(e)
+            if wrapped_disk_abort is not None:
+                # 上游把磁盘不足包了一层:仍是确定性失败,不重试。
+                log.error("磁盘空间不足,任务失败(不重试) task_id=%s 剩余=%d 字节",
+                          task_id, wrapped_disk_abort.free_bytes)
+                _mark_download_failed(task_id, str(wrapped_disk_abort))
+                return
             # 缺 ffmpeg:确定性失败,不重试(重试的结果完全一样),并且把
             # yt-dlp 的英文原文换成稳定的中文文案(TECH-01)。
             if _is_ffmpeg_missing_error(e):

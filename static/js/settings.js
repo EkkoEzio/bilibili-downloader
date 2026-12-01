@@ -3,6 +3,7 @@ import { getJSON, postJSON, postEmpty } from './net.js';
 import { applyTheme } from './theme.js';
 import { toast, confirmAction, withPending } from './confirm.js';
 import { safeHttpUrl } from './util.js';
+import { formatDiskSpace, loadDiskSpaceNotice } from './pages/downloads.js';
 
 export let DL_DIR = '~/Downloads/bilibili';
 let _statusTimer = null;
@@ -84,8 +85,24 @@ export async function loadAutoRefreshStatus() {
   }
 }
 
+/* 下载目录剩余空间(PROD-12):本地只读接口,零上游请求;拿不到就整行隐藏。 */
+export async function loadDiskSpace() {
+  const row = document.getElementById('config-disk-row');
+  const text = document.getElementById('config-disk-space');
+  if (!row || !text) return;
+  try {
+    const usage = await getJSON('/api/disk-space');
+    if (!usage.ok || !usage.available) { row.hidden = true; return; }
+    text.textContent = `剩余 ${formatDiskSpace(usage.free_bytes)} / 共 ${formatDiskSpace(usage.total_bytes)}`;
+    row.hidden = false;
+  } catch (error) {
+    row.hidden = true;
+  }
+}
+
 export function loadConfigIntoUI() {
   loadAutoRefreshStatus();
+  loadDiskSpace();
   return getJSON('/api/config').then(r => {
     if (!r.ok) return;
     document.getElementById('config-dir-input').value = r.download_dir || DL_DIR;
@@ -125,7 +142,12 @@ export async function saveConfigField(patch) {
   try {
     const r = await postJSON('/api/config', patch);
     if (!r.ok) throw new Error(r.error || '保存失败');
-    if ('download_dir' in patch) setDlDir(r.download_dir);
+    if ('download_dir' in patch) {
+      setDlDir(r.download_dir);
+      // 换目录可能换了盘:设置行与下载页页头都要按新目录重查。
+      loadDiskSpace();
+      loadDiskSpaceNotice();
+    }
     flashSaved();
     if ('auto_refresh_minutes' in patch) loadAutoRefreshStatus();
     return r;

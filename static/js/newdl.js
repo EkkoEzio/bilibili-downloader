@@ -7,7 +7,7 @@ import { goPage, isUrlDownloaded, itemBusinessId, submitBatched, batchPreflight,
          batchProgressText } from './lib.js';
 import { closeDrawer } from './drawer.js';
 import { announce, setBusy, toast, withPending } from './confirm.js';
-import { subscribeProgress } from './pages/downloads.js';
+import { subscribeProgress, formatDiskSpaceMb } from './pages/downloads.js';
 import { QUALITY_OPTIONS } from './quality.js';
 
 let _singleUrl = '';
@@ -226,6 +226,52 @@ function qualitySelectHtml(formats, bestLabel) {
   return `<div class="btn-row mt-8"><select id="quality-select" aria-label="下载清晰度">${options}</select></div>`;
 }
 
+/* 按当前所选档位估算需要多少 MB(视频流 + 独立音轨),作为**提示性**数据
+   传给 /api/download:后端优先用自己的解析缓存,前端数字不参与拒绝。
+   缺 size_mb 就返回 null(不拿 0 当估算)。 */
+function estimateSelectedMb(formats, label) {
+  const list = Array.isArray(formats) ? formats : [];
+  if (!list.length || !label) return null;
+  const chosen = list.find(f => String(f.label ?? '') === label);
+  if (!chosen) return null;
+  const size = Number(chosen.size_mb);
+  if (!Number.isFinite(size) || size <= 0) return null;
+  let total = size;
+  if (chosen.kind === 'video') {
+    const audio = list.find(f => f.kind === 'audio');
+    const audioSize = audio ? Number(audio.size_mb) : 0;
+    if (Number.isFinite(audioSize) && audioSize > 0) total += audioSize;
+  }
+  return Math.round(total * 10) / 10;
+}
+
+/* 磁盘不足的两段式文案:优先用后端给的 needed_mb / free_mb;
+   拿不到就退回后端 error.message(它本身已含「需要约 X，剩余 Y」)。 */
+function diskShortageText(payload, fallback = '磁盘空间不足') {
+  const needed = Number(payload && payload.needed_mb);
+  const free = Number(payload && payload.free_mb);
+  if (Number.isFinite(needed) && needed > 0 && Number.isFinite(free) && free >= 0) {
+    return `需要约 ${formatDiskSpaceMb(needed)}，剩余 ${formatDiskSpaceMb(free)}`;
+  }
+  return fallback || '磁盘空间不足';
+}
+
+/* 单条下载被预检拦下时,在解析结果上方留一条常驻警示(复用 .warn 形态),
+   而不是只闪 3 秒 toast——用户需要看着这条去清理空间后重试。 */
+function showDiskShortageNotice(text) {
+  const box = document.getElementById('parse-result');
+  if (!box) return;
+  let el = document.getElementById('dl-disk-shortage');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'dl-disk-shortage';
+    el.className = 'warn';
+    el.setAttribute('role', 'status');
+    box.insertBefore(el, box.firstChild);
+  }
+  el.textContent = `磁盘空间不足：${text}`;
+}
+
 export async function startDownload(button = null) {
   const url = _singleUrl;
   const label = document.getElementById('quality-select')?.value || '';
@@ -233,12 +279,15 @@ export async function startDownload(button = null) {
   const page = partSel ? parseInt(partSel.value) : 1;
   if (!url || !label) return;
   const submitButton = button || document.getElementById('single-download-btn');
+  const estimatedMb = estimateSelectedMb(_singleInfo && _singleInfo.formats, label);
   try {
     await withPending(submitButton, '提交中…', async () => {
-      const r = await postJSON('/api/download', {
+      const body = {
         url, label, page,
         uploader_mid: (_singleInfo && _singleInfo.uploader_mid) || 0,
-      });
+      };
+      if (estimatedMb) body.estimated_mb = estimatedMb;
+      const r = await postJSON('/api/download', body);
       if (!r.ok) {
         const message = r.task_id
           ? `${r.error || '启动下载失败'}，请在「下载」查看该任务`
@@ -248,6 +297,10 @@ export async function startDownload(button = null) {
       subscribeProgress(r.task_id);
       closeDrawer();
       goPage('downloads');
+      // 缓存未命中时后端只能用前端估算给警告(不影响任务创建)。
+      if (r.disk_warning) {
+        toast(`磁盘空间可能不足：${diskShortageText(r.disk_warning, '')}`);
+      }
     });
     announce('下载任务已加入队列');
   } catch (error) {
@@ -257,6 +310,10 @@ export async function startDownload(button = null) {
     const dupTaskId = error && error.payload && error.payload.task_id;
     if (dupTaskId && error.code === 'duplicate_task') {
       message += '，请在「下载」查看该任务';
+    }
+    if (error.code === 'insufficient_disk') {
+      message = `磁盘空间不足：${diskShortageText(error.payload, error.message)}`;
+      showDiskShortageNotice(diskShortageText(error.payload, error.message));
     }
     announce(message, true);
     toast(message);
@@ -479,7 +536,10 @@ export async function batchDownload(button = null) {
     announce(message, true);
     toast(message);
   } catch (error) {
-    const message = error.message || '启动失败';
+    let message = error.message || '启动失败';
+    if (error.code === 'insufficient_disk') {
+      message = `磁盘空间不足：${diskShortageText(error.payload, error.message)}`;
+    }
     setBatchNotice(message);
     announce(message, true);
     toast(message);

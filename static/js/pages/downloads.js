@@ -176,6 +176,8 @@ function commitTaskCollection(tasks, options = {}) {
   }
   if (forceRender || (options.changedTasks || []).some(t => TASK_TERMINAL.includes(t.status))) {
     loadStats();
+    // 任务结束时盘上占用变了:跟着刷新页头的剩余空间(后端 8 秒缓存,便宜)。
+    loadDiskSpaceNotice();
   }
 }
 
@@ -240,10 +242,51 @@ export function dismissFfmpegWarn() {
   if (warn) warn.hidden = true;
 }
 
+/* ---------- 下载目录剩余空间(PROD-12) ----------
+   数据源是本机只读的 /api/disk-space(shutil.disk_usage,8 秒短缓存);
+   零上游请求。文案两段式「剩余 12.3 GB / 共 460 GB」;拿不到就静默隐藏
+   整行/整段,不报错。两个模块共用这里的格式化,避免两处各写一套进位规则。 */
+export function formatDiskSpace(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = n;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i += 1; }
+  // 大数不要「460.0 GB」的假精度;小数保留一位(「12.3 GB」)。
+  const text = value >= 100 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, '');
+  return `${text} ${units[i]}`;
+}
+
+export function formatDiskSpaceMb(mb) {
+  const n = Number(mb);
+  return Number.isFinite(n) && n >= 0 ? formatDiskSpace(n * 1024 * 1024) : '';
+}
+
+function diskSpaceText(usage) {
+  return `剩余 ${formatDiskSpace(usage.free_bytes)} / 共 ${formatDiskSpace(usage.total_bytes)}`;
+}
+
+export async function loadDiskSpaceNotice() {
+  const el = document.getElementById('dl-disk-line');
+  if (!el) return;
+  try {
+    const usage = await getJSON('/api/disk-space');
+    if (!usage.ok || !usage.available) { el.hidden = true; el.textContent = ''; return; }
+    el.textContent = diskSpaceText(usage);
+    el.hidden = false;
+  } catch (error) {
+    // 拿不到就别添乱:隐藏整段,不显示「读取失败」。
+    el.hidden = true;
+    el.textContent = '';
+  }
+}
+
 export async function loadDownloads(prefetchedTasks) {
-  // 进页面时查一次 ffmpeg 可用性(本地接口,不产生上游请求)。
-  // 不 await:提示条晚到不影响列表渲染。
+  // 进页面时查一次 ffmpeg 可用性与下载目录剩余空间(都是本地接口,
+  // 不产生上游请求)。不 await:提示条/空间行晚到不影响列表渲染。
   checkFfmpegNotice();
+  loadDiskSpaceNotice();
   cancelDownloadLoad();
   const generation = _loadGeneration;
   const controller = new AbortController();

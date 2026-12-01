@@ -756,6 +756,9 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 .set-group{font-family:var(--mono);font-size:11px;color:var(--faint);letter-spacing:.08em;font-weight:500;margin:20px 0 4px}
 .set-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;
   border-bottom:1px solid var(--line-soft)}
+/* display:flex 的优先级盖掉浏览器默认的 [hidden] 规则(同 .app-exit-row /
+   .page-warn):剩余空间拿不到时这一行要真的消失。 */
+.set-row[hidden]{display:none}
 .set-row:last-of-type{border-bottom:none}
 .set-main{min-width:0}
 .set-name{font-size:13px;font-weight:500}
