@@ -297,7 +297,13 @@ function renderOverview() {
       : (all.length ? `共 ${all.length} 个追更中的合集` : '');
   }
   if (list.length === 0) {
-    box.innerHTML = emptyStateHtml(q ? '没有匹配结果（试试其他关键词）' : '还没有追的合集。在 B 站视频页点「追合集」后，会出现在这里。');
+    // 空态按文案规范给「为什么空 + 下一步」(与收藏夹页同一口径):
+    // 没订阅任何合集时说清去哪里订阅,动作复用既有的加载重试按钮,
+    // 不新造控件。本地过滤 0 结果保持原语义(不给重试)。
+    box.innerHTML = q
+      ? emptyStateHtml('没有匹配结果（试试其他关键词）')
+      : emptyStateHtml('还没有订阅合集。在 B 站网页端把视频加入合集后，合集会出现在这里，点卡片上的档位即可开启「新入库自动下载」；也可以先去「收藏」页看看',
+                       { retry: 'loadSeasons()' });
     return;
   }
   box.innerHTML = state.view === 'grid'
@@ -388,5 +394,6 @@ registerPage('seasons', {
   actionBarVisible: () => !!_seasonsCurrent,
   reset: () => { cancelSeasonContent(); _seasonsCurrent = null; showOverview(); },
   deactivate: cancelSeasonContent,
-  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）' : '这个合集还没有视频',
+  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）'
+    : '这个合集还没有视频。可返回总览看看其它合集，或点「重试」重新加载',
 });

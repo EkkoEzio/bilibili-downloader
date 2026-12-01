@@ -104,5 +104,10 @@ registerPage('history', {
     return _histHasMore ? `已加载 ${loaded} 条 · 继续下滑加载更早` : `已加载 ${loaded} 条`;
   },
   fetchMore: maybeLoadMoreHistory,
+  // 空态按文案规范给「为什么空 + 下一步」(与其它页同一口径):
+  // 观看历史来自 B 站账号,为空通常是还没看过或没登录,
+  // 下一步给「去 B 站看点什么」与「重试重新拉取」。
+  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）'
+    : '还没有观看记录。可能是账号无数据或未登录，可点「重试」重新加载；也可以先在 B 站看点什么再来这里看进度',
   deactivate: cancelHistoryLoad,
 });

@@ -41,6 +41,9 @@ registerPage('feed', {
   render: (d) => renderDefaultList(d),
   infinite: 'items',
   actionBar: 'download',
-  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）' : '暂无内容（可能 B 站限流或账号无数据）',
+  // 空态按文案规范给「为什么空 + 下一步」:说清可能限流/未登录,
+  // 并给一条能走的路(点「重试」重拉,或先去「UP」页关注 UP 主)。
+  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）'
+    : '关注动态里还没有内容。可能是 B 站限流或账号无数据，可点「重试」重新加载；也可以先去「UP」页关注喜欢的 UP 主',
   deactivate: deactivateFeed,
 });

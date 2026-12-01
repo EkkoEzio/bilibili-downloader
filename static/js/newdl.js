@@ -407,7 +407,13 @@ async function batchParse(lines) {
 function renderBatchList(title, notice = '') {
   const box = document.getElementById('batch-result');
   if (_batchItems.length === 0) {
-    box.innerHTML = '<div class="empty">未解析出任何视频</div>';
+    /* 空态按文案规范给「为什么空 + 下一步」:说清多半是链接形态不对
+       (不是 B 站视频页/合集页),并给一条能走的路(只贴一条视频页地址)。
+       沿用既有 .empty 形态,不新造控件;上方若有失败说明(notice),
+       由 batchParse 的错误占位承担,这里不重复。 */
+    box.innerHTML = '<div class="empty">没有解析出可下载的视频。'
+      + '请检查链接是否为 B 站视频页 / 合集页地址；'
+      + '也可以只粘贴一条视频页地址试试</div>';
     return;
   }
   const itemRows = _batchItems.map((it) => {

@@ -31,5 +31,8 @@ export async function loadWatchlater() {
 registerPage('later', {
   load: loadWatchlater,
   retry: loadWatchlater,
-  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）' : '暂无内容（可能 B 站限流或账号无数据）',
+  // 空态按文案规范给「为什么空 + 下一步」:说清可能限流/未登录,
+  // 并给一条能走的路(点「重试」重拉,或先去 B 站把视频加入稍后再看)。
+  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）'
+    : '稍后再看里还没有内容。可能是 B 站限流或账号无数据，可点「重试」重新加载；也可以先在 B 站网页端把视频加入「稍后再看」',
 });
