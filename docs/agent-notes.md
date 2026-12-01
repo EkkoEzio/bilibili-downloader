@@ -193,6 +193,14 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S3 发版与打包
 
+### b站下载:新增根目录模块必须同步打包白名单(2026-12-01 v2.15.0 实测)
+
+- **坑**:`build_local.sh` 用一份**显式白名单**把运行时 .py 复制进暂存目录(PROD-13 新增了 `cleanup.py`,没加进去)。源码跑 `selftest` 一切正常(目录里当然有那个文件),但冻结产物 `import app` 时直接 `ModuleNotFoundError: cleanup`。
+- **为什么难发现**:单测、源码冒烟、ruff 全绿;只有「打包 → 跑冻结产物」这一条路能暴露。而 v2.15.0 的 CI 在冒烟步骤**挂起 50 分钟**才被发现(冻结包启动失败后没有如期退出)。
+- **两道防线**(都已落地):① `tests/test_packaging_whitelist.py` 断言「根目录每个 .py 都在白名单里」与「白名单条目都存在」;② `ci.yml` / `release.yml` 的冒烟步骤加 `timeout-minutes: 4`,卡住按失败处理。
+- **排查手法**:本地 `ARCH=arm64 bash scripts/build_local.sh` → 挂载 dmg → 直接跑 `BiliDownloader.app/Contents/MacOS/BiliDownloader --selftest`,比等 CI 快两个数量级。
+- **适用**:任何「白名单进包」的打包链路;新增模块时先看打包脚本,别只看 import 能不能过。
+
 ### b站下载:发版链路的四道闸与 Release 物料自动生成(2026-12-01 TECH-13)
 
 - **发版前跑全量测试**:闸门放在 **bump 之前**——此时仓库还是上一版状态,红的用例说明改动本身有问题,不是版本号落地导致的漂移。切完版本另有一次 `tests/test_docs.py` 复核(针对后者)。**两道闸分工不同,别合并。**
