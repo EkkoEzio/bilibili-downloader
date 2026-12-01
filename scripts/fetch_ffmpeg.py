@@ -35,6 +35,7 @@ import os
 import shutil
 import subprocess
 import sys
+import platform
 import sysconfig
 import tempfile
 import zipfile
@@ -118,6 +119,18 @@ def current_platform() -> str:
         return ""
     if "aarch64" in machine or "arm64" in machine:
         arch = "arm64" if os_key == "macos" else "aarch64"
+    elif "universal2" in machine:
+        # GitHub Actions 的 macOS Python 构建报 ``macosx-*-universal2``
+        # (wheel 里同时含两种架构):它既不含 arm64 也不含 x86_64 字样,
+        # 只看这个字符串会判成「不支持的平台」,打包演练直接红。
+        # 用 platform.machine() 判实际运行架构(2026-12-01 CI 实测)。
+        real = platform.machine().lower()
+        if real == "arm64":
+            arch = "arm64" if os_key == "macos" else "aarch64"
+        elif real in ("x86_64", "amd64"):
+            arch = "x86_64" if os_key != "windows" else "amd64"
+        else:
+            return ""
     elif "x86_64" in machine or "amd64" in machine:
         arch = "x86_64" if os_key != "windows" else "amd64"
     elif "i386" in machine or "i686" in machine or "x86" in machine:

@@ -1,0 +1,9 @@
+# 换行符统一：shell 脚本在 Windows 上必须是 LF。
+# 没有这条时 Windows 的 git checkout 会把 *.sh 转成 CRLF，bash 直接报
+# 语法错误（2026-12-01 CI 首轮：windows job 的 bash -n release.sh 返回 1）。
+* text=auto
+*.sh            text eol=lf
+*.command       text eol=lf
+启动.command     text eol=lf
+*.py            text eol=lf
+*.mjs           text eol=lf

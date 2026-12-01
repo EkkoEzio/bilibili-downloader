@@ -406,7 +406,8 @@ def _release_sh_text():
 def test_release_sh_is_syntactically_valid():
     """bash 3.2 语法检查(系统 bash 就是 3.2)。"""
     proc = subprocess.run(["bash", "-n", str(RELEASE_SH)],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     assert proc.returncode == 0, proc.stderr
 
 
@@ -446,7 +447,8 @@ def test_release_script_rejects_skip_tests_without_no_git():
     """--skip-tests 只允许演练模式用。"""
     proc = subprocess.run(
         ["bash", str(RELEASE_SH), "--skip-tests"],
-        capture_output=True, text=True, cwd=str(BASE))
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(BASE))
     assert proc.returncode != 0
     assert "skip-tests" in proc.stderr
 
@@ -456,7 +458,8 @@ def test_release_script_dry_run_does_not_touch_real_repo():
     before = {p: p.read_bytes() for p in REAL_FILES}
     proc = subprocess.run(
         ["bash", str(RELEASE_SH), "--dry-run", "9.9.9"],
-        capture_output=True, text=True, cwd=str(BASE))
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(BASE))
     # 真实仓库当前没有「## [未发布]」段,切版本会失败——这是对的:
     # 演练必须暴露「发版物料没准备好」,而不是假装成功。
     for path, blob in before.items():
@@ -491,7 +494,8 @@ def test_release_sh_no_git_rehearsal_in_temp_repo(tmp_path):
     root = _make_shell_repo(tmp_path)
     proc = subprocess.run(
         ["bash", str(root / "scripts" / "release.sh"), "--no-git", "--skip-tests", "2.14.0"],
-        capture_output=True, text=True, cwd=str(root))
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(root))
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -514,7 +518,8 @@ def test_release_sh_dry_run_in_temp_repo_writes_nothing(tmp_path):
                root / "packaging" / "bilibili.iss")}
     proc = subprocess.run(
         ["bash", str(root / "scripts" / "release.sh"), "--dry-run", "2.14.0"],
-        capture_output=True, text=True, cwd=str(root))
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(root))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "演练结束" in proc.stdout
     for path, blob in before.items():
@@ -535,7 +540,8 @@ def test_release_sh_runs_tests_in_temp_repo(tmp_path):
     env = dict(os.environ, BD_PYTHON=sys.executable)
     proc = subprocess.run(
         ["bash", str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
-        capture_output=True, text=True, cwd=str(root), env=env)
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(root), env=env)
     assert proc.returncode != 0, "测试红时必须中止发版"
     combined = proc.stdout + proc.stderr
     assert "跑全量测试" in combined, "应先跑测试闸门"
@@ -561,7 +567,8 @@ def test_release_sh_fails_loudly_when_interpreter_has_no_pytest(tmp_path):
     env = dict(os.environ, BD_PYTHON=str(fake))
     proc = subprocess.run(
         ["bash", str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
-        capture_output=True, text=True, cwd=str(root), env=env)
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(root), env=env)
     assert proc.returncode != 0
     assert "pytest" in proc.stdout + proc.stderr
 
@@ -572,7 +579,8 @@ def test_release_sh_notes_tool_is_reachable_from_repo_root(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(root / "scripts" / "release_notes.py"),
          "notes", "2.13.0", "--root", str(root), "--format", "json"],
-        capture_output=True, text=True, cwd=str(root))
+        capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(root))
     assert proc.returncode == 0, proc.stderr
     import json
     assert json.loads(proc.stdout)["title"].startswith("v2.13.0 · ")
@@ -611,7 +619,8 @@ def test_release_notes_tool_is_importable_from_python3():
     assert os.path.exists(TOOL)
     proc = subprocess.run(
         [sys.executable, str(TOOL), "next-version", "2.13.0"],
-        capture_output=True, text=True)
+        capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "2.14.0"
 
