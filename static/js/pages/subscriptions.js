@@ -594,6 +594,50 @@ function deactivateSubs() {
   stopStatusPolling();
 }
 
+/* 搜索结果里的 UP 卡:后端搜索接口不带关注态(followed 恒 false)。
+   逐卡调 /x/relation 会撞风控,这里复用**批量**状态接口:它读关注列表的
+   10 分钟缓存做本地匹配,最多一次上游请求。
+   失败就保持「关注」文案——点下去仍走 upToggleFollow 的真实写接口。 */
+let _searchFollowSeq = 0;
+
+async function hydrateSearchFollowState(users) {
+  // safeDecimalId 返回的是**字符串**(已校验为正十进制),不要再做
+  // Number.isInteger 过滤——那会把整批 mids 全滤掉,关注态永远不回填。
+  const mids = (Array.isArray(users) ? users : [])
+    .map(u => safeDecimalId(u && u.mid))
+    .filter(Boolean);
+  if (!mids.length) return;
+  const seq = ++_searchFollowSeq;
+  // 请求在途期间用户可能自己点了关注/取关:只回填「没被本地改过」的条目,
+  // 否则慢响应会把用户的点击撤销掉。
+  const baseline = new Map();
+  for (const u of users) {
+    const mid = safeDecimalId(u && u.mid);
+    if (mid) baseline.set(String(mid), !!u.followed);
+  }
+  try {
+    const statuses = {};
+    for (let i = 0; i < mids.length; i += 200) {
+      const chunk = mids.slice(i, i + 200);
+      const result = await getJSON('/api/relation/status?mids=' + chunk.join(','));
+      if (!result || !result.ok || !result.logged_in) continue;
+      Object.assign(statuses, result.statuses || {});
+    }
+    if (seq !== _searchFollowSeq || !isSearchMode('subs')) return;
+    let changed = false;
+    for (const u of _mergedUps) {
+      const key = String(u.mid);
+      if (!(key in statuses)) continue;
+      if (baseline.has(key) && baseline.get(key) !== Boolean(u.followed)) continue;
+      const next = !!statuses[key];
+      if (u.followed !== next) { u.followed = next; changed = true; }
+    }
+    if (changed) renderUps();
+  } catch (error) {
+    /* 关注态查不到不打断搜索:卡片仍是可用状态(点了会走真实写接口) */
+  }
+}
+
 /* 搜索栏:回车搜全站 UP 主,点卡片上的「关注」即可直接关注(走同一套写接口)。 */
 registerSearchTarget('subs', {
   kind: 'user',
@@ -605,6 +649,20 @@ registerSearchTarget('subs', {
     renderUps();
     const d = libDom();
     if (d.meta) d.meta.textContent = `搜索「${q}」· 命中 ${users.length} 个 UP 主`;
+    hydrateSearchFollowState(_mergedUps);
+  },
+  /* 搜索结果翻页:去重后追加(同一个 UP 不重复出卡),再补这批的关注态。 */
+  append: (users) => {
+    const seen = new Set(_mergedUps.map(u => String(u.mid)));
+    const fresh = (Array.isArray(users) ? users : [])
+      .filter(u => u && !seen.has(String(u.mid)))
+      .map(u => ({ ...u, auto: false, local: false }));
+    if (!fresh.length) return;
+    _mergedUps = _mergedUps.concat(fresh);
+    _mergedTotal = _mergedUps.length;
+    _mergedShown = _mergedUps.length;
+    renderUps();
+    hydrateSearchFollowState(fresh);
   },
   exit: () => loadSubscriptions(true),
 });

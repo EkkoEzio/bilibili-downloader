@@ -38,7 +38,12 @@ function cacheSet(key, items) {
   }
 }
 
-let active = null;          // { page, q } 当前处于搜索模式的页
+/* 每页条数与后端 page_size 一致(bilibili_api._search_raw 固定 20)。
+   用它判断「还有没有下一页」:满页=可能有,不满页=到底了。
+   搜索接口不返回总数/has_more,这是唯一可靠的信号。 */
+const SEARCH_PAGE_SIZE = 20;
+
+let active = null;          // { page, q, pageNo, loaded, exhausted } 当前搜索态
 let inflight = null;
 let searchSeq = 0;          // 2026-11-23 审查(遗留项 25):每轮搜索自增,响应只认发起它的那一轮
 
@@ -61,7 +66,7 @@ function inputFor() {
   return document.getElementById('tb-search');
 }
 
-function setHint(pageName, text) {
+function setHint(pageName, text, options = {}) {
   const page = document.querySelector(`.page[data-page="${pageName}"]`);
   if (!page) return;
   let bar = page.querySelector('.search-hint');
@@ -78,12 +83,25 @@ function setHint(pageName, text) {
   // 搜 <img src=x onerror=...> 会在同源上下文执行脚本、调用本机 API。
   const label = document.createElement('span');
   label.textContent = text;
+  const children = [label];
+  // 「加载更多」只在还有下一页时出现;请求中显示不可点的「加载中…」,
+  // 避免连点叠页(页码只在响应成功后推进)。
+  if (options.more || options.loading) {
+    const more = document.createElement('button');
+    more.className = 'quiet';
+    more.type = 'button';
+    more.setAttribute('data-search-more', '');
+    more.disabled = !!options.loading;
+    more.textContent = options.loading ? '加载中…' : '加载更多';
+    children.push(more);
+  }
   const exit = document.createElement('button');
   exit.className = 'quiet';
   exit.type = 'button';
   exit.setAttribute('data-search-exit', '');
   exit.textContent = '退出搜索';
-  bar.replaceChildren(label, exit);
+  children.push(exit);
+  bar.replaceChildren(...children);
 }
 
 async function runSearch(pageName) {
@@ -98,9 +116,11 @@ async function runSearch(pageName) {
   if (cached) {
     const nowInput = inputFor();
     if (nowInput && (nowInput.value || '').trim() === q) {
-      active = { page: pageName, q };
+      // 缓存只有第一页;exhausted 仍按满页推断,让「加载更多」可继续翻。
+      active = searchState(pageName, q, 1, cached.length);
       target.apply(cached, q);
-      setHint(pageName, '搜索「' + q + '」· 命中 ' + cached.length + ' 个结果');
+      setHint(pageName, `搜索「${q}」· 命中 ${cached.length} 个结果`,
+              moreOptions(active));
       return;
     }
   }
@@ -130,14 +150,97 @@ async function runSearch(pageName) {
     // home 的 apply 会写全局列表再渲染当前活动页,跨页落地就是把首页搜索
     // 结果铺到别的页(2026-11-23 审查,遗留项 25)。
     if (seq !== searchSeq || pageName !== currentPage()) return;
-    active = { page: pageName, q };
     const items = payload.items || [];
+    active = searchState(pageName, q, 1, items.length);
     cacheSet(cacheKey(pageName, target.kind, q), items);
     target.apply(items, q);
-    setHint(pageName, `搜索「${q}」· 命中 ${items.length} 个结果`);
+    setHint(pageName, `搜索「${q}」· 命中 ${items.length} 个结果`,
+            moreOptions(active));
   } catch (error) {
     if (error && error.name === 'AbortError') return;
     setHint(pageName, '搜索失败,请稍后再试');
+  } finally {
+    if (inflight === controller) inflight = null;
+  }
+}
+
+/* 一轮搜索的分页状态。满页才认为「可能还有下一页」——
+   搜索接口不返回总数,不满页就是到底了。 */
+function searchState(pageName, q, pageNo, loaded) {
+  const total = Math.max(0, Number(loaded) || 0);
+  return {
+    page: pageName,
+    q,
+    pageNo: Math.max(1, Number(pageNo) || 1),
+    loaded: total,
+    exhausted: total < SEARCH_PAGE_SIZE,
+  };
+}
+
+function moreOptions(state) {
+  if (!state || state.exhausted) return {};
+  const target = targets.get(state.page);
+  // 目标没实现 append 就不给按钮,避免「加载更多」点了却替换掉已有结果。
+  if (!target || typeof target.append !== 'function') return {};
+  return { more: true };
+}
+
+/* 加载下一页搜索结果。只在当前页、当前词、未在途时执行;
+   页码只在成功后推进,失败保留按钮可重试。 */
+async function loadMoreSearch(pageName) {
+  const target = targets.get(pageName);
+  const input = inputFor();
+  if (!active || active.page !== pageName || !target
+      || typeof target.append !== 'function') return;
+  if (active.exhausted || inflight) return;
+  const q = (input && (input.value || '').trim()) || '';
+  if (q !== active.q) return;   // 词变了:让 runSearch 重新开始
+
+  const controller = new AbortController();
+  inflight = controller;
+  const seq = ++searchSeq;
+  const nextPage = active.pageNo + 1;
+  setHint(pageName, `搜索「${q}」· 已加载 ${active.loaded} 条`, { loading: true });
+
+  try {
+    const url = `/api/search?type=${encodeURIComponent(target.kind)}`
+      + `&q=${encodeURIComponent(q)}&page=${nextPage}`;
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    const payload = await response.json();
+    const currentInput = inputFor();
+    if (seq !== searchSeq || pageName !== currentPage()
+        || !currentInput || (currentInput.value || '').trim() !== q) return;
+    if (!response.ok || !payload || !payload.ok) {
+      setHint(pageName, payload && payload.error ? payload.error : '加载更多失败',
+              moreOptions(active));
+      return;
+    }
+    const items = payload.items || [];
+    if (!items.length) {
+      active.exhausted = true;
+      active.pageNo = nextPage;
+      setHint(pageName, `搜索「${q}」· 已加载 ${active.loaded} 条（没有更多）`);
+      return;
+    }
+    active.pageNo = nextPage;
+    active.loaded += items.length;
+    active.exhausted = items.length < SEARCH_PAGE_SIZE;
+    target.append(items, q);
+    // 不满一页 = 已经到底:同一次就把「没有更多」说出来,别让用户再点一次
+    // 才发现按钮消失。
+    setHint(pageName,
+            `搜索「${q}」· 已加载 ${active.loaded} 条`
+            + (active.exhausted ? '（没有更多）' : ''),
+            moreOptions(active));
+  } catch (error) {
+    if (error && error.name === 'AbortError') return;
+    const currentInput = inputFor();
+    if (seq !== searchSeq || pageName !== currentPage()
+        || !currentInput || (currentInput.value || '').trim() !== q) return;
+    setHint(pageName, '加载更多失败，请稍后再试', moreOptions(active));
   } finally {
     if (inflight === controller) inflight = null;
   }
@@ -217,6 +320,10 @@ function onSearchInput(event) {
 document.addEventListener('input', onSearchInput, true);
 
 document.addEventListener('click', (event) => {
+  if (event.target.closest('[data-search-more]')) {
+    loadMoreSearch(currentPage());
+    return;
+  }
   if (!event.target.closest('[data-search-exit]')) return;
   const pageName = currentPage();
   const input = inputFor();

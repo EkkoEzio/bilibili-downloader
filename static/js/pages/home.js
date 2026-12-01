@@ -286,6 +286,13 @@ registerSearchTarget('home', {
     state.shown = state.items.length;
     renderPage();
   },
+  /* 搜索结果翻页(PROD-15):追加下一页,不重铺已有结果。
+     appendItems 走 replaceItems 的去重合并,同一个 BV 不会出两张卡。 */
+  append: (items) => {
+    appendItems(items);
+    state.shown = state.items.length;
+    renderPage();
+  },
   exit: () => { state.shown = 0; loadHomeFeed(); },
 });
 
