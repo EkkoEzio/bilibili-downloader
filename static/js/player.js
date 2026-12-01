@@ -17,6 +17,12 @@ import { formatBytes, formatDuration, bvFromUrl, pageFromUrl } from './util.js';
 const POS_PREFIX = 'bd_play_pos:';
 const SPEED_KEY = 'bd_play_speed';
 const VOLUME_KEY = 'bd_play_volume';
+/* 自动连播(PROD-06,2026-12-01):控制条上的本机开关,默认关。
+   播完按「播放开始时当前列表的快照」打开下一张卡(在线 / 本地的判定与
+   点那张卡自己的播放按钮一致);不循环、不追翻页/筛选后的新列表,
+   也不新增任何定时器——全靠 <video> 的 ended 事件推着走。 */
+const AUTONEXT_KEY = 'bd_play_autonext';
+const QUEUE_KEEP = 'keep';   // open* 的 options.queueMode:连播沿用已有快照
 const SAVE_INTERVAL_MS = 5000;
 const RESUME_MIN_SECONDS = 15;
 /* 在线续播(PROD-05,2026-12-01):
@@ -79,6 +85,15 @@ let onlineRecoverLeft = 0;   // 剩余自动恢复次数,起播成功即回满
 let onlineResumeAt = 0;
 let onlineResumeApplied = false;
 let onlineUserSeeked = false;
+/* 自动连播的列表快照(PROD-06):
+   · playQueue 只在「用户点开一张卡」时抓一次,按 DOM 顺序记下当时列表里
+     所有可播放的卡;之后翻页/筛选/后台刷新都不重抓(要求:不追新列表)。
+   · playQueueIndex 是当前正在播的那张在快照里的位置;连播打开下一张时
+     沿用它,所以 header、档位、续播仍走既有的 open* 渲染路径。
+   · null = 没有列表上下文(单条打开),播完只提示,不猜下一张。 */
+let playQueue = null;
+let playQueueIndex = -1;
+let autonextOn = null;   // null = 尚未从 localStorage 读
 /* 恢复冷却(2026-11-30 TECH-10):记录最近的恢复时刻,窗口内超次数就停手。
    onplay 回满的是 onlineRecoverLeft(连续断流的次数),冷却看的是这个
    时间窗——两者并存,回满不等于绕过冷却。 */
@@ -137,6 +152,26 @@ function markScrubbing() {
 let onlineSessionSeq = 0;
 let onlineSessionAbort = null;
 let onlineOnReady = null;     // playOnlineAt 最近挂的 loadedmetadata 监听,换档先摘后挂
+/* 本地播放的 loadedmetadata 监听(自动连播补齐):打开时挂、换台/关闭时摘。
+   连续打开本地视频(自动连播)或本地→在线时,上一条还没等到 metadata 的
+   监听若留着,会在下一个片的 metadata 上把人 seek 到上一个片的续播点。 */
+let localOnReady = null;
+
+function detachLocalReadyHandler() {
+  if (!localOnReady) return;
+  const v = video();
+  if (v) v.removeEventListener('loadedmetadata', localOnReady);
+  localOnReady = null;
+}
+
+/* 反向同理:在线解析还没等到 metadata 就切到本地(自动连播)时,旧的
+   loadedmetadata 监听会在本地片的 metadata 上跑起来(拉音轨/套旧续播点)。 */
+function detachOnlineReadyHandler() {
+  if (!onlineOnReady) return;
+  const v = video();
+  if (v) v.removeEventListener('loadedmetadata', onlineOnReady);
+  onlineOnReady = null;
+}
 
 function byId(id) { return document.getElementById(id); }
 
@@ -159,6 +194,57 @@ function readNumber(key, fallback) {
 
 function writeNumber(key, value) {
   try { localStorage.setItem(key, String(value)); } catch (error) { /* 隐私模式忽略 */ }
+}
+
+/* ---------- 自动连播开关(PROD-06) ---------- */
+
+function isAutonextOn() {
+  if (autonextOn !== null) return autonextOn;
+  try { autonextOn = localStorage.getItem(AUTONEXT_KEY) === '1'; }
+  catch (error) { autonextOn = false; }
+  return autonextOn;
+}
+
+function markAutonextToggle() {
+  const button = byId('pl-autonext');
+  if (!button) return;
+  const on = isAutonextOn();
+  button.classList.toggle('on', on);
+  button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  button.title = on
+    ? '已开启:播完自动打开列表里的下一个视频'
+    : '播完自动打开列表里的下一个视频';
+}
+
+function setAutonext(on) {
+  autonextOn = !!on;
+  try { localStorage.setItem(AUTONEXT_KEY, autonextOn ? '1' : '0'); }
+  catch (error) { /* 隐私模式忽略 */ }
+  markAutonextToggle();
+}
+
+/* 开关只活在播放器控制条里(不进设置抽屉):复用倍速/清晰度那排胶囊,
+   单选按钮 + aria-pressed 的开关语义,视觉上与既有控件同一套。 */
+function buildAutonextToggle() {
+  const bar = byId('pl-local-controls');
+  if (!bar || byId('pl-autonext')) return;
+  const field = document.createElement('div');
+  field.className = 'pl-field';
+  const segs = document.createElement('div');
+  segs.className = 'pl-segs';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'pl-seg';
+  button.id = 'pl-autonext';
+  button.textContent = '自动连播';
+  button.setAttribute('aria-pressed', 'false');
+  segs.appendChild(button);
+  field.appendChild(segs);
+  // 清晰度带 margin-left:auto 独占右侧;连播插在它前面,留在播放键那组
+  const quality = byId('pl-quality-wrap');
+  if (quality && quality.parentElement === bar) bar.insertBefore(field, quality);
+  else bar.appendChild(field);
+  markAutonextToggle();
 }
 
 function readPosition(taskId) {
@@ -574,6 +660,13 @@ function wireVideoEvents() {
     syncSeekBar(v.currentTime, v.duration);
   };
   v.ondurationchange = () => setTimeLabel(v.currentTime, v.duration);
+  /* 自动连播(PROD-06):只在开关打开时动作,且走一次就停——
+     打开下一张会用同一个弹层/同一个 <video>,不关闭播放器,
+     所以全屏容器(.pl-box)原样保留,不会退出全屏。 */
+  v.onended = () => {
+    if (!isAutonextOn()) return;
+    playNextFromQueue();
+  };
   // 诊断埋点:缓冲断流的三种形态。waiting=缓冲耗尽暂停,stalled=网络停滞,
   // playing(此前 waiting 过)=恢复,带卡顿时长。音频轨的 waiting 单独挂:
   // 长视频的音轨也会 underrun,只盯 video 会漏掉「声音没了画面还在」那类卡。
@@ -623,13 +716,14 @@ function detachLocalErrorHandler() {
   localErrorHandler = null;
 }
 
-export function openLocalPlayer(taskId, meta = {}) {
+export function openLocalPlayer(taskId, meta = {}, options = {}) {
   const id = String(taskId || '');
   const v = video();
-  if (!id || !v) return;
+  if (!id || !v) return false;
 
   currentId = id;
   currentMode = 'local';
+  beginPlayQueue({ taskId: id, online: '' }, options);
   buildSpeedSegs();
   setMode('local');
   setHeader(meta);
@@ -639,7 +733,11 @@ export function openLocalPlayer(taskId, meta = {}) {
   openOverlay();
 
   const resumeAt = readPosition(id);
+  detachOnlineReadyHandler();
+  detachLocalReadyHandler();
   const onMeta = () => {
+    if (localOnReady !== onMeta) return;   // 已被更新的打开/关闭取代
+    localOnReady = null;
     v.removeEventListener('loadedmetadata', onMeta);
     const total = Number(v.duration);
     if (resumeAt >= RESUME_MIN_SECONDS
@@ -650,6 +748,7 @@ export function openLocalPlayer(taskId, meta = {}) {
       } catch (error) { /* seek 失败就当从头播 */ }
     }
   };
+  localOnReady = onMeta;
   v.addEventListener('loadedmetadata', onMeta);
   attachLocalErrorHandler(v);
 
@@ -664,6 +763,7 @@ export function openLocalPlayer(taskId, meta = {}) {
 
   const focusTarget = byId('player-close');
   if (focusTarget) focusTarget.focus();
+  return true;
 }
 
 /* ---------- 在线播放 ---------- */
@@ -869,10 +969,10 @@ function recoverOnlineStream() {
     });
 }
 
-export function openOnlinePlayer(url, meta = {}) {
+export function openOnlinePlayer(url, meta = {}, options = {}) {
   const bv = bvFromUrl(url);
   const v = video();
-  if (!bv || !v) return;
+  if (!bv || !v) return false;
 
   // 已经开着一个在线视频就换台:先把上一台的位置存下来(不经 close,
   // 否则会把弹层关掉),并丢掉它的预热条目,下次打开才拿得到新进度。
@@ -880,6 +980,11 @@ export function openOnlinePlayer(url, meta = {}) {
     saveOnlineProgress();
     if (onlineUrl) prefetched.delete(onlineUrl);
   }
+  // 上一条是本地播放时可能还挂着本地封装的 error / metadata 监听:连播会在
+  // 同一会话里从本地切到在线,残留下来的话在线断流提示会被盖成 mkv 文案,
+  // 本地续播的监听还会把在线流 seek 到上一个片的位置。
+  detachLocalErrorHandler();
+  detachLocalReadyHandler();
 
   const seq = ++onlineSessionSeq;
   if (onlineSessionAbort) { try { onlineSessionAbort.abort(); } catch (error) {} }
@@ -888,6 +993,7 @@ export function openOnlinePlayer(url, meta = {}) {
 
   currentId = '';
   currentMode = 'online';
+  beginPlayQueue({ taskId: '', online: url }, options);
   onlineUrl = url;
   onlineMeta = meta;
   onlineRecoverLeft = RECOVER_BUDGET;
@@ -978,6 +1084,7 @@ export function openOnlinePlayer(url, meta = {}) {
 
   const focusTarget = byId('player-close');
   if (focusTarget) focusTarget.focus();
+  return true;
 }
 
 export function closeLocalPlayer() {
@@ -988,6 +1095,7 @@ export function closeLocalPlayer() {
   // 本地封装的 error 监听:关闭时摘掉(2026-11-30 TECH-10)。
   // { once: true } 的旧写法正常播完不摘,之后在线播放出错会被覆盖成 mkv 文案。
   detachLocalErrorHandler();
+  detachLocalReadyHandler();
   if (v) {
     if (currentMode === 'local') savePosition(currentId, v.currentTime);
     // 在线进度走服务端本机记录;关闭时 keepalive,别让卸载把请求掐掉
@@ -1022,19 +1130,143 @@ export function closeLocalPlayer() {
   onlineResumeAt = 0;
   onlineResumeApplied = false;
   onlineUserSeeked = false;
+  // 关掉播放器即结束这一轮连播:下次打开按当时的列表重新抓快照
+  playQueue = null;
+  playQueueIndex = -1;
   endScrubbing();
   // 会话终结:在途解析请求中止,代号递增让迟到响应全部作废;残留的
   // loadedmetadata 监听一并摘掉(2026-11-23 审查,遗留项 24)。
   if (onlineSessionAbort) { try { onlineSessionAbort.abort(); } catch (error) {} }
   onlineSessionAbort = null;
   onlineSessionSeq += 1;
-  if (onlineOnReady) {
-    const vReady = video();
-    if (vReady) vReady.removeEventListener('loadedmetadata', onlineOnReady);
-    onlineOnReady = null;
-  }
+  detachOnlineReadyHandler();
   if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
   lastFocus = null;
+}
+
+/* ---------- 自动连播:列表快照(PROD-06) ----------
+
+   「当前列表顺序」= 用户点开那张卡时,它所在的列表容器里按 DOM 顺序排好的
+   可播放卡。DOM 顺序就是用户看到的顺序(网格按行、列表自上而下;无限滚的
+   追加也只往末尾拼),所以不需要另抄一份列表模型,也不会和 lib.js 的 state 漂移。
+   快照只在此刻抓一次:之后翻页/筛选/后台刷新都不影响连播走向。
+
+   每项记下该卡自己的播放入口,打开方式与用户点这张卡完全一致:
+   · 已完成本地卡 → taskId → openLocalPlayer;
+   · 其余可播卡     → 在线链接 → openOnlinePlayer。 */
+
+/* 从播放按钮 / 标题链接上读播放信息。两种入口共用同一组 data-play-*
+   属性(见 lib.js 与 pages/downloads.js),meta 口径与 playFromButton 一致。 */
+function playEntryFromElement(el, fallbackTitle = '') {
+  if (!el || !el.dataset) return null;
+  const taskId = String(el.dataset.playTask || '');
+  const online = String(el.dataset.playOnline || '');
+  if (!taskId && !online) return null;
+  const href = typeof el.getAttribute === 'function' ? el.getAttribute('href') : '';
+  return {
+    taskId,
+    online,
+    meta: {
+      title: el.dataset.playTitle || fallbackTitle || '',
+      uploader: el.dataset.playUp || '',
+      duration: Number(el.dataset.playDuration) || 0,
+      size: Number(el.dataset.playSize) || 0,
+      url: el.dataset.playUrl || href || '',
+    },
+  };
+}
+
+/* 这张卡的主播放入口:优先封面上的播放按钮(它带最全的 meta),
+   没有按钮时退回标题链接(部分页面只给链接挂 data-play-task)。 */
+function cardPlayEntry(card) {
+  const pick = (selector) => (typeof card.querySelector === 'function'
+    ? card.querySelector(selector) : null);
+  const el = pick('.vi-play-main[data-play-task], .vi-play-main[data-play-online]')
+    || pick('.vi-play-main')
+    || pick('[data-play-task]');
+  const titleEl = pick('.vi-title');
+  const fallback = (titleEl && titleEl.textContent) || card.textContent || '';
+  return playEntryFromElement(el, String(fallback || '').trim());
+}
+
+/* 抓快照。anchor 是用户点的播放按钮/标题链接(可为空:直接调用 open* 时
+   按当前条目的身份在列表里找位置)。找不到列表或当前卡不在列表里时
+   返回 null —— 没有上下文就不猜下一张。 */
+function capturePlayQueue(anchor, current) {
+  const card = anchor && typeof anchor.closest === 'function'
+    ? anchor.closest('.video-item') : null;
+  const list = (card && card.parentElement)
+    || (typeof document.querySelector === 'function'
+      ? document.querySelector('.page.active') : null);
+  if (!list || typeof list.querySelectorAll !== 'function') return null;
+  const cards = Array.from(list.querySelectorAll('.video-item'));
+  if (!cards.length) return null;
+  const items = [];
+  let index = -1;
+  cards.forEach((node) => {
+    const entry = cardPlayEntry(node);
+    if (!entry) return;
+    if (node === card) index = items.length;
+    items.push(entry);
+  });
+  if (!items.length) return null;
+  if (index < 0 && current) {
+    index = items.findIndex((item) => (current.taskId
+      ? item.taskId === current.taskId
+      : (!current.online || item.online === current.online)));
+  }
+  return index >= 0 ? { items, index } : null;
+}
+
+/* 打开一张卡时决定用哪份快照:用户点击 → 重抓;连播 → 沿用。
+   快照在播放开始时定格,翻页/筛选之后也不会被新列表替换。 */
+function beginPlayQueue(current, options) {
+  const opt = options || {};
+  if (opt.queueMode === QUEUE_KEEP && playQueue) {
+    if (Number.isInteger(opt.queueIndex) && opt.queueIndex >= 0) {
+      playQueueIndex = opt.queueIndex;
+    }
+    return;
+  }
+  const captured = capturePlayQueue(opt.anchor || null, current);
+  playQueue = captured ? captured.items : null;
+  playQueueIndex = captured ? captured.index : -1;
+}
+
+/* 播完后的下一步。走的是用户点击同一条打开路径(openLocalPlayer /
+   openOnlinePlayer),标题、UP、时长、档位、Finder/B 站入口、续播都随
+   那次打开一起更新,不另写一份渲染。
+
+   不循环:快照走完只提示「已是最后一个」;下一项打不开就清空快照并停手,
+   不做任何重试(失败提示由那条打开路径自己给出,这里只兜住明确打不开)。 */
+function playNextFromQueue() {
+  if (!isOpen()) return;
+  if (!playQueue) {
+    setTip('没有可连播的下一个视频');
+    return;
+  }
+  const nextIndex = playQueueIndex + 1;
+  const next = playQueue[nextIndex];
+  if (!next) {
+    setTip('已是最后一个');
+    return;
+  }
+  let opened = false;
+  try {
+    if (next.taskId) {
+      opened = openLocalPlayer(next.taskId, next.meta,
+        { queueMode: QUEUE_KEEP, queueIndex: nextIndex });
+    } else if (next.online) {
+      opened = openOnlinePlayer(next.online, next.meta,
+        { queueMode: QUEUE_KEEP, queueIndex: nextIndex });
+    }
+  } catch (error) {
+    opened = false;
+  }
+  if (opened) return;
+  playQueue = null;
+  playQueueIndex = -1;
+  setTip('下一个视频打不开,已停止自动连播');
 }
 
 /* ---------- 入口:封面播放按钮 / 标题 ---------- */
@@ -1048,9 +1280,9 @@ function playFromButton(button) {
     url: button.dataset.playUrl || '',
   };
   const taskId = button.dataset.playTask || '';
-  if (taskId) { openLocalPlayer(taskId, meta); return; }
+  if (taskId) { openLocalPlayer(taskId, meta, { anchor: button }); return; }
   const online = button.dataset.playOnline || '';
-  if (online) openOnlinePlayer(online, meta);
+  if (online) openOnlinePlayer(online, meta, { anchor: button });
 }
 
 /* ---------- 预解析:让「点下去就有」成为常态 ----------
@@ -1221,7 +1453,7 @@ document.addEventListener('click', (event) => {
     duration: Number(link.dataset.playDuration) || 0,
     size: Number(link.dataset.playSize) || 0,
     url: link.getAttribute('href') || '',
-  });
+  }, { anchor: link });
 });
 
 /* 关闭:按钮 / 点空白 / Esc */
@@ -1610,6 +1842,11 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('click', (event) => {
+  // 自动连播开关注在控制条上:点一下切一次,本机记忆(PROD-06)
+  if (event.target.closest('#pl-autonext')) {
+    setAutonext(!isAutonextOn());
+    return;
+  }
   if (event.target.closest('#pl-mute')) {
     setMuted(!isMuted());
     return;
@@ -1621,6 +1858,7 @@ document.addEventListener('click', (event) => {
 
 wireVideoEvents();
 setPlayIcon(false);
+buildAutonextToggle();
 watchPageSwitches();
 
 if (typeof window !== 'undefined') {
