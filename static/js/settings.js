@@ -1,7 +1,8 @@
 /* 设置（账号抽屉下半部分）：改动即生效，无保存按钮。 */
 import { getJSON, postJSON, postEmpty } from './net.js';
 import { applyTheme } from './theme.js';
-import { toast, confirmAction } from './confirm.js';
+import { toast, confirmAction, withPending } from './confirm.js';
+import { safeHttpUrl } from './util.js';
 
 export let DL_DIR = '~/Downloads/bilibili';
 let _statusTimer = null;
@@ -160,10 +161,212 @@ export async function loadConfig() {
   } catch (e) { /* 入口兜底，失败用默认 */ }
 }
 
+/* ---------------- 诊断（PROD-14）与检查更新（PROD-16） ----------------
+   数据源是只读的本地聚合接口 /api/diagnostics：它不产生任何 B 站请求。
+   这里只做展示与导出——版本行、复制到剪贴板、预览后导出、检查更新。
+   所有动态文本都用 textContent / DOM 节点写入,链接一律过 safeHttpUrl。 */
+
+const UPDATE_FAILURE_TEXT = {
+  timeout: '检查超时，请检查网络后重试',
+  network_error: '连不上 GitHub，请检查网络后重试',
+  rate_limited: '访问太频繁，请稍后再试',
+  unavailable: '检查更新组件缺失，请重新安装完整安装包',
+  no_release: 'GitHub 上还没有发布版本',
+  invalid_response: 'GitHub 返回的内容无法识别，暂时无法检查',
+  invalid_version: 'GitHub 上的版本号无法识别，暂时无法检查',
+  invalid_local_version: '本机版本号无法识别，无法比较版本',
+  redirect_blocked: 'GitHub 指向了其它站点，出于安全考虑已停止检查',
+  too_many_redirects: 'GitHub 跳转次数过多，已停止检查',
+  http_error: 'GitHub 暂时不可用，稍后再试',
+  internal_error: '检查更新时发生意外错误，稍后再试',
+};
+
+/* 失败原因码 → 人话。未知原因码统一「检查失败」,不把内部术语透给用户。 */
+export function updateFailureText(reason) {
+  const key = String(reason || '');
+  return UPDATE_FAILURE_TEXT[key] || '检查失败，请稍后重试';
+}
+
+function diagVersionsText(info) {
+  const ffmpeg = (info && info.ffmpeg) || {};
+  const app = (info && info.app_version) || '未知版本';
+  const ytdlp = (info && info.yt_dlp_version) || '未知';
+  const python = (info && info.python_version) || '未知';
+  const ff = ffmpeg.ok ? `ffmpeg ${ffmpeg.version || '已安装'}` : 'ffmpeg 未安装';
+  return `应用 ${app} · yt-dlp ${ytdlp} · ${ff} · Python ${python}`;
+}
+
+function diagStatus(message) {
+  const status = document.getElementById('diag-update-status');
+  if (status) status.textContent = String(message || '');
+}
+
+/* 读诊断信息失败的文案。404 单独给:静态资源是即时生效的,后端路由要重启
+   才注册——升级后还没重启时,用户会先撞上这个组合,提示里要写出下一步。 */
+function diagReadErrorText(error) {
+  if (error && error.status === 404) return '诊断接口不可用，重启应用后再试';
+  return `诊断信息读取失败：${(error && error.message) || '请求失败'}`;
+}
+
+/* 版本行:打开账号抽屉时读一次。缺 ffmpeg 时整行转警示色(文案里写「未安装」)。 */
+export async function loadDiagnosticInfo() {
+  const element = document.getElementById('diag-versions');
+  if (!element) return null;
+  try {
+    const info = await getJSON('/api/diagnostics');
+    element.textContent = diagVersionsText(info);
+    element.classList.toggle('diag-warn', !(info.ffmpeg && info.ffmpeg.ok));
+    return info;
+  } catch (error) {
+    element.textContent = diagReadErrorText(error);
+    element.classList.add('diag-warn');
+    return null;
+  }
+}
+
+async function fetchDiagnosticJSON() {
+  const info = await getJSON('/api/diagnostics');
+  return JSON.stringify(info, null, 2);
+}
+
+/* 剪贴板不可用(非安全上下文 / 权限被拒)时的降级通道:
+   把文本放进抽屉里的 textarea 并选中,用户按一次 ⌘/Ctrl+C 即可。 */
+function showCopyFallback(text) {
+  const area = document.getElementById('diag-copy-fallback');
+  if (!area) {
+    diagStatus('自动复制不可用，请改用「导出 JSON」');
+    return;
+  }
+  area.value = text;
+  area.hidden = false;
+  area.focus();
+  area.select();
+  diagStatus('自动复制不可用，文本已选中，请按 ⌘/Ctrl+C 手动复制');
+}
+
+export async function copyDiagnostics() {
+  let text = '';
+  try {
+    text = await fetchDiagnosticJSON();
+  } catch (error) {
+    diagStatus(diagReadErrorText(error));
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('诊断信息已复制到剪贴板');
+  } catch (error) {
+    showCopyFallback(text);
+  }
+}
+
+function downloadDiagnosticJSON(text) {
+  try {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `bilibili-downloader-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('诊断信息已导出');
+  } catch (error) {
+    diagStatus(`导出失败：${error.message || '浏览器不允许下载'}`);
+  }
+}
+
+/* 导出前的预览确认。照 confirm.js 的写法:原生 <dialog> + returnValue,
+   不落盘就不写文件。浏览器不支持 showModal 时直接放行(一个 JSON 下载
+   不是破坏性操作,降级只为不把功能卡死)。 */
+function confirmDiagnosticExport(text) {
+  const dialog = document.getElementById('diag-dialog');
+  const preview = document.getElementById('diag-preview');
+  if (!dialog || !preview || typeof dialog.showModal !== 'function') {
+    return Promise.resolve(true);
+  }
+  preview.textContent = text;
+  dialog.returnValue = '';
+  return new Promise((resolve) => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+    try {
+      dialog.showModal();
+    } catch (error) {
+      resolve(true);
+    }
+  });
+}
+
+export async function exportDiagnostics() {
+  let text = '';
+  try {
+    text = await fetchDiagnosticJSON();
+  } catch (error) {
+    diagStatus(diagReadErrorText(error));
+    return;
+  }
+  const accepted = await confirmDiagnosticExport(text);
+  if (!accepted) return;
+  downloadDiagnosticJSON(text);
+}
+
+/* 检查更新:只在点击时出网(后端带 1 小时缓存、固定主机、不经 B 站治理器)。 */
+function renderUpdateResult(result, element) {
+  element.textContent = '';
+  const current = String((result && result.current_version) || '').replace(/^v/i, '');
+  if (!result || result.ok !== true) {
+    element.textContent = updateFailureText(result && result.reason);
+    return;
+  }
+  if (!result.update_available) {
+    element.textContent = current ? `已是最新版本（v${current}）` : '已是最新版本';
+    return;
+  }
+  const latest = String(result.latest_version || '').replace(/^v/i, '');
+  element.append(latest ? `有新版本 v${latest}` : '有新版本');
+  const url = safeHttpUrl(result.release_url || '', { httpsOnly: true });
+  if (url) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = '查看更新';
+    element.append(' ', link);
+  }
+}
+
+export async function checkForUpdates() {
+  const button = document.getElementById('diag-update-btn');
+  const status = document.getElementById('diag-update-status');
+  if (!button || !status) return;
+  status.textContent = '';
+  await withPending([button], '检查中…', async () => {
+    try {
+      const result = await getJSON('/api/app/update-check');
+      renderUpdateResult(result, status);
+    } catch (error) {
+      status.textContent = `检查失败：${error.message || '请求失败'}`;
+    }
+  });
+}
+
+/* 诊断按钮就在账号抽屉里:模块是 defer 的,加载时 DOM 已解析,直接绑。
+   新代码不走 window 桥,也不再往 index.html 塞内联 onclick。 */
+for (const [id, handler] of [
+  ['diag-copy-btn', copyDiagnostics],
+  ['diag-export-btn', exportDiagnostics],
+  ['diag-update-btn', checkForUpdates],
+]) {
+  const element = document.getElementById(id);
+  if (element) element.addEventListener('click', () => { handler(); });
+}
+
 document.addEventListener('drawer:opened', (event) => {
   if (!event.detail || event.detail.name !== 'account') return;
   clearInterval(_statusTimer);
   _statusTimer = window.setInterval(loadAutoRefreshStatus, 5000);
+  loadDiagnosticInfo();
 });
 document.addEventListener('drawer:closed', () => {
   clearInterval(_statusTimer);

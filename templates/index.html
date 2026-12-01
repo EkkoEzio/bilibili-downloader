@@ -379,6 +379,25 @@
           </select>
         </div>
       </div>
+
+      <!-- 诊断(PROD-14)与检查更新(PROD-16)。三个按钮在 settings.js 里用
+           addEventListener 绑定(新代码不走 window 桥);版本行与更新结果
+           都是本地接口的只读数据,不产生 B 站请求。 -->
+      <div class="set-group">诊断</div>
+      <div class="set-row set-row-column" id="diag-block">
+        <div class="set-main">
+          <div class="set-name">版本</div>
+          <div class="set-desc" id="diag-versions">正在读取版本信息…</div>
+        </div>
+        <div class="btn-row mt-8">
+          <button class="ghost" type="button" id="diag-copy-btn">复制诊断信息</button>
+          <button class="ghost" type="button" id="diag-export-btn">导出 JSON</button>
+          <button class="ghost" type="button" id="diag-update-btn">检查更新</button>
+        </div>
+        <!-- 剪贴板不可用时的降级通道:文本已选中,按 ⌘/Ctrl+C 即可 -->
+        <textarea id="diag-copy-fallback" class="diag-fallback" readonly hidden aria-label="诊断信息文本，可手动复制"></textarea>
+        <div class="hint" id="diag-update-status" role="status" aria-live="polite"></div>
+      </div>
     </div>
   </div>
 
@@ -466,6 +485,21 @@
     <div class="confirm-actions">
       <button type="submit" class="ghost" value="cancel">取消</button>
       <button type="submit" class="danger" id="confirm-accept" value="confirm">确认</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- ========== 诊断导出预览(PROD-14) ==========
+     内容可能很长,用可滚动的 <pre> 而不是 confirm-dialog 的 detail 行;
+     Esc / 取消都不落盘,只有「导出」才真的写文件。 -->
+<dialog class="confirm-dialog diag-dialog" id="diag-dialog" aria-labelledby="diag-dialog-title">
+  <form method="dialog">
+    <h2 id="diag-dialog-title">导出诊断信息</h2>
+    <p>下面是将要保存的内容，不含 Cookie、账号标识与本机路径。确认后存成一个 JSON 文件。</p>
+    <pre class="diag-preview" id="diag-preview" tabindex="0" aria-label="诊断信息预览"></pre>
+    <div class="confirm-actions">
+      <button type="submit" class="ghost" value="cancel">取消</button>
+      <button type="submit" class="ghost" id="diag-dialog-accept" value="confirm">导出</button>
     </div>
   </form>
 </dialog>

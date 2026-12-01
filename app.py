@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import sys
 import threading
 import time
@@ -1794,6 +1795,264 @@ def health():
         "notice_count": len(notices),
         "ffmpeg": _ffmpeg_info(),
     })
+
+
+@app.route("/api/diagnostics")
+@api_errors
+def diagnostics():
+    """诊断快照(PROD-14 · 只读、零上游请求)。
+
+    这是**聚合层**,不重造任何采集逻辑:版本/ffmpeg 走 ``/api/app/info``
+    的同一批函数,启动自检走 ``storage.get_startup_notices``,登录态走
+    ``auth.get_auth_context`` 的本地快照,治理器/追更/任务/磁盘各取现成
+    接口的事实源。
+
+    **为什么不用 ``auth.get_login_status()``**:那个函数会打一次 nav 接口
+    取昵称与头像。诊断是用户点「复制诊断信息」就会调的接口,不该为了一个
+    昵称产生 B 站请求——本机不缓存昵称,拿不到就留空(见 ``_diagnostic_auth``)。
+
+    脱敏(导出的 JSON 可能被贴进公开 issue):
+      - 不含 Cookie / token / SESSDATA / bili_jct(认证快照只留来源与是否登录);
+      - 不含账号指纹(64 位 hex)与 incarnation(32 位 hex);
+      - 下载目录折叠家目录为 ``~``,不泄露系统用户名;
+      - 失败原因复用 ``downloader._redact_reason``,再压掉 hex 标识与长数字。
+
+    响应结构与字段含义见 ``_diagnostic_snapshot``。
+    """
+    response = jsonify({"ok": True, **_diagnostic_snapshot()})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _diagnostic_snapshot() -> dict:
+    """组装诊断快照。**只读本地状态**:不调上游、不建目录、不改文件。"""
+    import runtime_paths
+
+    tasks = taskstore.list_tasks()
+    return {
+        "generated_at": int(time.time()),
+        "packaged": runtime_paths.is_frozen(),
+        "app_version": _app_version(),
+        "yt_dlp_version": _yt_dlp_version(),
+        "ffmpeg": _ffmpeg_info(),
+        "python_version": platform.python_version(),
+        "notices": _diagnostic_notices(),
+        "auth": _diagnostic_auth(),
+        "governor": _diagnostic_governor(),
+        "auto_refresh": _diagnostic_auto_refresh(),
+        "tasks": _diagnostic_tasks(tasks),
+        "download_dir": _diagnostic_download_dir(),
+        "recent_errors": _diagnostic_recent_errors(tasks),
+    }
+
+
+# 十六进制标识(任务 id 32 位、账号指纹 64 位、incarnation 32 位)。
+# 前后不能紧贴十六进制字符,避免把长串截一半。
+_DIAG_HEX_ID = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{16,}(?![0-9a-f])")
+# 9 位以上长数字:B 站 UID 是 5–10 位,9 位起才可能是账号级标识。
+_DIAG_LONG_DIGITS = re.compile(r"\d{9,}")
+# 凭据参数(与 downloader._redact_reason 的口径一致,这里是第二道闸)。
+# fingerprint / incarnation 不是凭据,但它们的**值**是账号标识,连参数名一起
+# 压掉最省心(诊断文本里没有需要保留这两个词的地方)。
+_DIAG_CREDENTIAL = re.compile(
+    r"(?i)(?:sessdata|bili_jct|dedeuserid|access_key|csrf|fingerprint|incarnation)"
+    r"\s*[=:]\s*\S+")
+
+# 「最近若干条失败原因」的上限:诊断是给用户贴进 issue 的,10 条足够定位。
+_DIAG_RECENT_ERRORS_MAX = 10
+
+
+def _scrub_diagnostic_text(text, *, mask_digits: bool = True) -> str:
+    """把一段自由文本里的凭据与账号标识压掉。
+
+    凭据参数整对替换成 ``<credential>``(连参数名也不留:导出可能被贴进公开
+    issue,``SESSDATA`` 这种字样本身就不该出现在那里)。``mask_digits`` 只对
+    失败原因开启:错误文本里可能带 UP UID;而启动自检的文件名里有
+    ``.corrupt-<时间戳>``(时间戳是允许保留的事实)。
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    raw = _DIAG_CREDENTIAL.sub("<credential>", raw)
+    raw = _DIAG_HEX_ID.sub("<id>", raw)
+    if mask_digits:
+        raw = _DIAG_LONG_DIGITS.sub("<n>", raw)
+    return raw
+
+
+def _diagnostic_display_path(raw) -> str:
+    """本机路径 → 可导出的展示路径(家目录折叠成 ``~``)。
+
+    诊断 JSON 会被用户贴进 issue:家目录名属于身份信息,打包扫描器的关键词
+    表也把家目录名当泄露词。折叠后既保留「文件在哪」的信息,又不泄露用户名。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    expanded = os.path.abspath(os.path.expanduser(text))
+    home = os.path.expanduser("~")
+    if home and home not in ("/", "\\"):
+        if expanded == home:
+            return "~"
+        # rstrip 只去掉结尾的分隔符:Windows 的家目录本身不带尾反斜杠。
+        prefix = home.rstrip("\\/") + os.sep
+        if expanded.startswith(prefix):
+            return "~" + os.sep + expanded[len(prefix):]
+    return expanded
+
+
+def _diagnostic_notices() -> list[dict]:
+    """启动自检:只留 kind / detail / at / count。
+
+    ``record_startup_notice`` 的 ``file`` / ``backup`` 是**绝对路径**(带家目录与
+    数据目录),诊断导出不要它们;``detail`` 里已经有文件名。
+    """
+    notices = []
+    for notice in storage.get_startup_notices():
+        entry = {
+            "kind": str(notice.get("kind") or ""),
+            "detail": _scrub_diagnostic_text(notice.get("detail") or "",
+                                             mask_digits=False),
+            "at": int(notice.get("at") or 0),
+        }
+        count = notice.get("count")
+        if isinstance(count, int):
+            entry["count"] = count
+        notices.append(entry)
+    return notices
+
+
+def _diagnostic_auth() -> dict:
+    """登录来源与状态。**只读本机认证上下文,不产生任何上游请求**。
+
+    本机不缓存昵称(``get_login_status`` 的昵称来自 nav 接口),所以
+    ``nickname`` 恒为空串——不为了一个昵称去打 B 站。指纹 / incarnation /
+    generation / Cookie 一律不出现在响应里(INV-AUTH-04)。
+    """
+    try:
+        context = auth.get_auth_context()
+    except Exception as exc:  # noqa: BLE001 - 诊断接口不该因此 500
+        log.warning("诊断:读取认证上下文失败:%s", exc)
+        return {"source": "unknown", "logged_in": False, "nickname": ""}
+    return {
+        "source": str(context.get("source") or "none"),
+        "logged_in": bool(context.get("authenticated")),
+        "nickname": "",
+    }
+
+
+def _diagnostic_governor() -> dict:
+    """请求治理器快照(字段白名单,与 /api/governor/status 同口径)。"""
+    snapshot = governor.snapshot()
+    return {
+        "cooldown_until": int(snapshot.cooldown_until),
+        "cooldown_seconds": int(snapshot.cooldown_seconds),
+        "in_flight": int(snapshot.in_flight),
+        "total_requests": int(snapshot.total_requests),
+        "rate_limit_events": int(snapshot.rate_limit_events),
+        "last_status": int(snapshot.last_status),
+    }
+
+
+# 追更生命周期里允许导出的字段(白名单:未来新增字段不会自动漏进诊断)。
+_DIAG_AUTO_REFRESH_FIELDS = (
+    "last_trigger", "last_started_at", "last_finished_at", "last_success_at",
+    "last_error", "last_enqueued", "last_partial_errors",
+    "last_rate_limited", "cooldown_until", "next_run_at",
+    "running", "scheduler_running",
+)
+
+
+def _diagnostic_auto_refresh() -> dict:
+    """追更最近一轮状态(``get_status`` 只读内存,不触发新一轮检查)。"""
+    status = auto_refresh.get_status()
+    result = {key: status.get(key) for key in _DIAG_AUTO_REFRESH_FIELDS}
+    if result.get("last_error"):
+        result["last_error"] = _scrub_diagnostic_text(
+            downloader._redact_reason(result["last_error"]))
+    return result
+
+
+def _diagnostic_tasks(tasks: list[dict]) -> dict:
+    """任务统计:总数 / 各状态计数 / 已完成的总字节。
+
+    ``total_bytes`` 与 ``taskstore.compute_stats`` 的累加部分同口径(只累加
+    ``status == done`` 的 ``downloaded_bytes``),但**不做**它的目录回退扫描:
+    诊断要的是「任务记录说下载了多少」,和每次打开抽屉都去 rglob 一遍磁盘
+    是两回事。这里从调用方已经取好的快照算,``list_tasks`` 的深拷贝只走一遍。
+    """
+    by_status: dict[str, int] = {}
+    total_bytes = 0
+    for task in tasks:
+        status = str(task.get("status") or "unknown")
+        by_status[status] = by_status.get(status, 0) + 1
+        if status == "done":
+            try:
+                total_bytes += int(task.get("downloaded_bytes") or 0)
+            except (TypeError, ValueError):
+                continue
+    return {
+        "total": len(tasks),
+        "by_status": {key: by_status[key] for key in sorted(by_status)},
+        "total_bytes": total_bytes,
+    }
+
+
+def _diagnostic_download_dir() -> dict:
+    """下载目录:展示路径 / 是否存在 / 可写 / 剩余空间。
+
+    只用 ``shutil.disk_usage`` + ``os.access``——**不建目录、不落探测文件**,
+    诊断是只读接口;也不起子进程(app.py 的既有约定)。
+    """
+    target = os.path.expanduser(str(config.DOWNLOAD_DIR or ""))
+    info = {
+        "path": _diagnostic_display_path(target),
+        "exists": False,
+        "writable": False,
+        "free_bytes": 0,
+        "total_bytes": 0,
+    }
+    if not target:
+        return info
+    info["exists"] = os.path.isdir(target)
+    info["writable"] = bool(info["exists"] and os.access(target, os.W_OK))
+    # 目录不存在时向上找最近的已存在祖先:用户删掉下载目录后,诊断仍能说清
+    # 盘上还剩多少(逐级上溯,不然「父目录也没了」就只剩 0)。
+    probe = target
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return info
+    info["free_bytes"] = int(usage.free)
+    info["total_bytes"] = int(usage.total)
+    return info
+
+
+def _diagnostic_recent_errors(tasks: list[dict]) -> list[dict]:
+    """最近若干条失败任务的脱敏原因(最多 10 条,新的在前)。
+
+    只给时间与原因:任务 id 是 32 位 hex、标题是用户内容,都不进诊断。
+    """
+    items = []
+    for task in tasks:
+        if str(task.get("status") or "") != "failed":
+            continue
+        reason = _scrub_diagnostic_text(
+            downloader._redact_reason(task.get("error") or ""))
+        if not reason:
+            continue
+        try:
+            at = int(task.get("finished_at") or 0)
+        except (TypeError, ValueError):
+            at = 0
+        items.append({"at": at, "error": reason})
+    items.sort(key=lambda item: item["at"], reverse=True)
+    return items[:_DIAG_RECENT_ERRORS_MAX]
 
 
 def _app_version() -> str:

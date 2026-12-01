@@ -756,6 +756,15 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 .set-main{min-width:0}
 .set-name{font-size:13px;font-weight:500}
 .set-desc{font-size:11.5px;color:var(--faint);margin-top:2px;line-height:1.5}
+/* 诊断区(PROD-14):版本行缺 ffmpeg 时整行转警示色(文案里写「未安装」)。 */
+.set-desc.diag-warn{color:var(--amber)}
+/* 剪贴板降级通道:与抽屉里的 textarea 同形态。它在 .set-row 内部,不是
+   .drawer-body 的直接子元素,拿不到 `.drawer-body>textarea` 那组规则。 */
+.diag-fallback{width:100%;min-height:88px;margin-top:8px;border:1px solid var(--line);
+  border-radius:10px;background:var(--bg);color:var(--text-main);padding:10px 12px;
+  font-size:12px;line-height:1.5;outline:none;resize:vertical}
+.diag-fallback:focus-visible{outline:2px solid var(--accent-bright);outline-offset:2px}
+#diag-update-status a{color:var(--accent);text-decoration:underline}
 .set-ctl{flex-shrink:0}
 .set-ctl select{min-width:96px}
 .tgl{position:relative;display:inline-block;width:34px;height:19px}
@@ -797,6 +806,12 @@ body.drawer-open{overflow:hidden}
   border-radius:8px;padding:8px 10px;margin-top:8px;word-break:break-all}
 .confirm-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
 .confirm-actions .danger{height:32px}
+/* 诊断导出预览(PROD-14):内容比确认框长,给更宽的框 + 可滚动的 <pre>。
+   文本原样进 <pre>(textContent),不做 HTML 渲染。 */
+.diag-dialog{width:min(720px,92vw);max-width:min(720px,92vw)}
+.diag-preview{font-family:var(--mono);font-size:11.5px;line-height:1.5;color:var(--text-soft);
+  background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+  margin-top:12px;max-height:46vh;overflow:auto;white-space:pre-wrap;word-break:break-all}
 
 /* ==================== 本地播放器 ====================
    点已下载条目的标题就地播放(static/js/player.js)。深色舞台是刻意的:
