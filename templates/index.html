@@ -210,6 +210,9 @@
       <!-- 批量档位:长沙发分段(复用自动下载档位字典、无「不下载」档),分段由 lib.js 启动时渲染 -->
       <span class="ab-quality" id="ab-quality" role="group" aria-label="所选视频清晰度"></span>
       <button class="primary" id="ab-download-btn" onclick="libDownload()">下载选中</button>
+      <!-- 批量重新下载(PROD-10):只收失败/已中断/已取消,由 downloads.js
+           按勾选集合同步启用态与数量;本操作不删文件,不加确认 -->
+      <button class="ghost" id="ab-redownload-btn" style="display:none;" disabled>重新下载选中</button>
       <button class="danger" id="ab-del-rec" style="display:none;" onclick="delSelected(false)">删除记录</button>
       <button class="danger-solid" id="ab-del-file" style="display:none;" onclick="delSelected(true)">删除记录 + 文件</button>
     </span>

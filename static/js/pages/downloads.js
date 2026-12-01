@@ -17,6 +17,11 @@ const TASK_STATUS_CN = {
   cancelled: '已取消', interrupted: '已中断',
 };
 const TASK_TERMINAL = ['done', 'failed', 'cancelled', 'interrupted'];
+/* 可重新下载的终态:失败 / 已中断 / 已取消(PROD-10)。
+   「可删除」的集合比它宽——已完成的任务也要能删记录/删文件——所以
+   这里是**另一套**可选择性,只界定「重新下载」这一个动作收哪些入参,
+   绝不放宽或收窄删除的选择语义。 */
+const REDOWNLOADABLE_STATUS = ['failed', 'interrupted', 'cancelled'];
 const TASK_KNOWN = new Set([...TASK_ACTIVE, ...TASK_TERMINAL]);
 const TASK_STREAM_STALE_MS = 25000;
 const TASK_POLL_INTERVAL_MS = 30000;
@@ -507,6 +512,160 @@ export async function redownloadTask(taskId, button = null) {
   }
 }
 
+/* ---------- 批量重新下载(PROD-10) ----------
+
+   应用重启会把进行中的任务改标 interrupted(终态、不续传),用户手上
+   可能同时压着好几条死记录,只能一张卡一张卡点「重新下载」。这里只加
+   一枚「重新下载选中」按钮:逐条调用**既有的**单任务重下路由,不新增
+   后端路由、不改 downloader / 任务状态机,也不做启动时自动重排
+   (决策 P3:那会改变「中断是终态」的语义,重启瞬间还可能一批同时
+   撞上风控冷却集体失败)。
+
+   两套可选择性必须分开:
+   - 删除选择沿用原来的全量勾选(已完成的任务也要能删记录/删文件);
+   - 重新下载只收失败 / 已中断 / 已取消,勾选里混进其它状态时如实
+     计成「跳过」并说明原因。
+   本操作不删任何文件,所以不给确认弹窗(破坏性操作才用原生 dialog)。 */
+
+export function canRedownload(item) {
+  const status = String(item && item.status || '');
+  return REDOWNLOADABLE_STATUS.includes(status)
+    && !!String(item && item.task_id || '');
+}
+
+/* 已勾选但不在可重下集合里的条目,按状态给一句跳过原因。 */
+export function redownloadSkipReason(item) {
+  const status = String(item && item.status || '');
+  if (status === 'done') return '已完成';
+  if (TASK_ACTIVE.includes(status)) return '进行中';
+  return '状态不支持';
+}
+
+/* 后端结构化错误 → 可读文案。parse_failed(502)与未知错误保留后端原文:
+   它已经写明「重新解析失败:稿件被删/链接失效/风控」,比泛化文案有用。 */
+const REDOWNLOAD_ERROR_TEXT = {
+  not_found: '任务不存在',
+  invalid_state: '任务状态已变化，不能重新下载',
+  duplicate_task: '同一视频相同清晰度已在下载',
+  parse_busy: '解析请求排队已满，请稍后重试',
+  upstream_rate_limited: 'B 站风控中，请稍后重试',
+  auth_required: '未登录或登录已失效',
+  auth_context_changed: '登录状态已变化，请重试',
+};
+
+export function redownloadErrorText(error) {
+  const code = String(error && error.code || '');
+  const payload = error && error.payload;
+  if (code === 'task_capacity_exceeded' && payload && typeof payload === 'object') {
+    const label = payload.capacity === 'pending' ? '等待队列' : '任务记录';
+    return `${label}容量不足（上限 ${payload.limit} 条，已有 ${payload.current} 条）`;
+  }
+  if (REDOWNLOAD_ERROR_TEXT[code]) return REDOWNLOAD_ERROR_TEXT[code];
+  const message = String(error && error.message || (payload && payload.error) || '');
+  return message || '重新下载失败';
+}
+
+/* 进度文案的唯一出口:「重下中…（第 i / n 条）」。 */
+export function redownloadProgressText(index, count) {
+  return `重下中…（第 ${index} / ${count} 条）`;
+}
+
+/* 汇总:「成功 N 条 / 跳过 M 条（原因 条数，…）」。部分成功如实展示;
+   跳过原因是按出现顺序去重的分组,同一原因只报一个数。 */
+export function redownloadSummaryText(results) {
+  const list = Array.isArray(results) ? results : [];
+  if (list.length === 0) return '没有可重新下载的任务';
+  const done = list.filter((result) => result && result.ok).length;
+  const skipped = list.filter((result) => result && !result.ok);
+  if (skipped.length === 0) return `成功 ${done} 条，已重新加入下载队列`;
+  const counts = new Map();
+  for (const result of skipped) {
+    const reason = String(result.reason || '重新下载失败');
+    counts.set(reason, (counts.get(reason) || 0) + 1);
+  }
+  const detail = [...counts].map(([reason, n]) => `${reason} ${n} 条`).join('，');
+  return `成功 ${done} 条 / 跳过 ${skipped.length} 条（${detail}）`;
+}
+
+/* 顺序逐条提交:不并发(风控与解析闸都怕并发),一条失败只记自己的
+   原因、继续下一条——不静默停在半路。submit 可注入,行为驱动直接测
+   顺序/进度/部分失败;默认实现打既有单任务路由。 */
+export async function runRedownloadBatch(eligible, skipped, options = {}) {
+  const submit = options.submit || ((taskId) =>
+    postEmpty('/api/task/' + encodeURIComponent(String(taskId)) + '/redownload'));
+  const onProgress = options.onProgress || null;
+  const results = (Array.isArray(skipped) ? skipped : []).map((item) => ({
+    ok: false, task_id: item && item.task_id, reason: redownloadSkipReason(item),
+  }));
+  const list = Array.isArray(eligible) ? eligible : [];
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index];
+    if (onProgress) onProgress(index + 1, list.length);
+    try {
+      await submit(String(item && item.task_id || ''));
+      results.push({ ok: true, task_id: item && item.task_id });
+    } catch (error) {
+      results.push({
+        ok: false, task_id: item && item.task_id, reason: redownloadErrorText(error),
+      });
+    }
+  }
+  return results;
+}
+
+/* 操作条按钮的启用态与数量口径:只数可重下项,禁用时不显示 (0)。 */
+function syncRedownloadButton() {
+  const button = document.getElementById('ab-redownload-btn');
+  if (!button) return;
+  const eligible = selectedVisibleItems().filter(canRedownload).length;
+  button.disabled = eligible === 0;
+  button.textContent = eligible ? `重新下载选中（${eligible}）` : '重新下载选中';
+  button.title = eligible
+    ? `重新下载选中的 ${eligible} 条失败 / 已中断 / 已取消任务`
+    : '先勾选失败 / 已中断 / 已取消的任务';
+}
+
+export async function redownloadSelected() {
+  const selected = selectedVisibleItems();
+  if (selected.length === 0) { toast('请先勾选要重新下载的任务'); return; }
+  const eligible = selected.filter(canRedownload);
+  const skipped = selected.filter((item) => !canRedownload(item));
+  if (eligible.length === 0) {
+    const message = redownloadSummaryText(
+      skipped.map((item) => ({ ok: false, reason: redownloadSkipReason(item) })));
+    setRedownloadNotice(message);
+    toast(message);
+    announce(message, true);
+    return;
+  }
+  const button = document.getElementById('ab-redownload-btn');
+  clearRedownloadNotice();
+  // setBusy 只做「忙态」登记(保护初始 disabled/HTML);逐条进度直接改
+  // textContent——setBusy 对同一元素重复调用会提前 return,刷新不了文案。
+  setBusy(button, true);
+  try {
+    const results = await runRedownloadBatch(eligible, skipped, {
+      onProgress: (index, count) => {
+        if (button) button.textContent = redownloadProgressText(index, count);
+      },
+    });
+    const message = redownloadSummaryText(results);
+    state.checked.clear();
+    await loadDownloads();
+    setRedownloadNotice(message);
+    toast(message);
+    announce(message, results.some((result) => !result.ok));
+  } catch (error) {
+    const message = error.message || '重新下载失败';
+    setRedownloadNotice(message);
+    toast(message);
+    announce(message, true);
+  } finally {
+    setBusy(button, false);
+    syncRedownloadButton();
+  }
+}
+
 /* ---------- 任务卡渲染 ---------- */
 function taskWarnHtml(it) {
   const taskArg = inlineStringArg(it.task_id);
@@ -553,7 +712,7 @@ function taskCardHtml(it, isGrid, checkHtml, checkedCls) {
   const cancelBtn = active
     ? `<button class="danger" onclick="cancelTask(${taskArg},this)">取消</button>` : '';
   // 失败/中断/已取消：给一条「重新下载」（卡内紧凑档 28px，与取消钮同档）
-  const retryBtn = ['failed', 'interrupted', 'cancelled'].includes(status)
+  const retryBtn = REDOWNLOADABLE_STATUS.includes(status)
     ? `<button class="ghost dp-retry" onclick="redownloadTask(${taskArg},this)">重新下载</button>` : '';
   const targetUrl = safeHttpUrl(it.url);
   // 已下载的任务:标题点一下就本地播放(player.js 接管),不用再开浏览器新窗口。
@@ -770,25 +929,29 @@ async function loadStats() {
   } catch (error) { /* 统计失败不影响任务列表 */ }
 }
 
-/* ---------- 批量提交的常驻结果条(PROD-09) ----------
+/* ---------- 批量结果的常驻提示条(PROD-09 / PROD-10 共用形态) ----------
 
-   分批提交是长动作(250 项 = 3 批)。中途某一批失败时只弹 3 秒 toast,
-   用户刚被带到下载页就看不到「第几批失败了、为什么」。这里复用页面既有
-   的 .page-warn 形态(与 ffmpeg 提示同款、可关闭)把结果留在页面上,
-   不新造浮层;关闭按钮用 addEventListener 接线,不走 window 桥。 */
+   分批提交是长动作(250 项 = 3 批),批量重下也可能有好几条结果。中途
+   只弹 3 秒 toast,用户刚被带到下载页就看不到「第几批失败了、为什么」。
+   这里复用页面既有的 .page-warn 形态(与 ffmpeg 提示同款、可关闭)把
+   结果留在页面上,不新造浮层;关闭按钮用 addEventListener 接线,不走
+   window 桥。两处各用各的元素 id/文案类:批量下载的结果条不会被
+   「重新下载」的汇总覆盖(反之亦然)。 */
 const BATCH_NOTICE_ID = 'dl-batch-notice';
 const BATCH_NOTICE_TEXT = 'dl-batch-notice-text';
+const REDOWNLOAD_NOTICE_ID = 'dl-redownload-notice';
+const REDOWNLOAD_NOTICE_TEXT = 'dl-redownload-notice-text';
 
-function createBatchNotice() {
+function createNotice(id, textClass) {
   const page = document.querySelector('.page[data-page="downloads"]');
   const head = page ? page.querySelector('.page-head') : null;
   if (!head) return null;
   const el = document.createElement('div');
-  el.id = BATCH_NOTICE_ID;
+  el.id = id;
   el.className = 'page-warn warn';
   el.setAttribute('role', 'status');
   const text = document.createElement('span');
-  text.className = BATCH_NOTICE_TEXT;
+  text.className = textClass;
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'ghost warn-close';
@@ -800,19 +963,31 @@ function createBatchNotice() {
   return el;
 }
 
-function setBatchNotice(message) {
+function setNotice(id, textClass, message) {
   const body = String(message || '');
-  let el = document.getElementById(BATCH_NOTICE_ID);
+  let el = document.getElementById(id);
   if (!body && !el) return;
-  if (!el) el = createBatchNotice();
+  if (!el) el = createNotice(id, textClass);
   if (!el) return;
-  const text = el.querySelector('.' + BATCH_NOTICE_TEXT);
+  const text = el.querySelector('.' + textClass);
   if (text) text.textContent = body;
   el.hidden = !body;
 }
 
+function setBatchNotice(message) {
+  setNotice(BATCH_NOTICE_ID, BATCH_NOTICE_TEXT, message);
+}
+
 function clearBatchNotice() {
   setBatchNotice('');
+}
+
+function setRedownloadNotice(message) {
+  setNotice(REDOWNLOAD_NOTICE_ID, REDOWNLOAD_NOTICE_TEXT, message);
+}
+
+function clearRedownloadNotice() {
+  setRedownloadNotice('');
 }
 
 /* ---------- 所有内容页共用的批量下载 ---------- */
@@ -904,6 +1079,15 @@ function playTaskId(url) {
   return '';
 }
 
+/* 操作条按钮走 document 委托:模板里的按钮不挂内联 onclick——本包文件
+   所有权不含 app.js,不再往 window 桥加成员。与 lib.js 的档位沙发同一
+   套模式(元素由模板静态提供,监听只注册一次)。 */
+document.addEventListener('click', (event) => {
+  const button = event.target.closest?.('#ab-redownload-btn');
+  if (!button || button.disabled) return;
+  redownloadSelected();
+});
+
 setItemExtras({
   isProgressCard: (it) => state.mode === 'downloads' && !!it.status && it.status !== 'done',
   progressCard: taskCardHtml,
@@ -924,6 +1108,7 @@ registerPage('downloads', {
   retry: loadDownloads,
   deactivate: cancelDownloadLoad,
   actionBar: 'delete',
+  actionBarSync: syncRedownloadButton,
   emptyRetry: false,
   emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）' : '还没有下载记录，点右上角「新建下载」开始',
   /* 统计口径唯一由 metaText 提供,不再旁路直写 meta 行:旧 updateDownloadsMeta

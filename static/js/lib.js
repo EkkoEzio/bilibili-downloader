@@ -10,6 +10,7 @@
    - advanceChunk()     无限滚推进一块，返回 false 表示本地没有更多
    - actionBar          'download' | 'delete'
    - actionBarVisible() 操作条是否适用当前视图
+   - actionBarSync()    勾选变化后同步本页专属的操作条控件(启用态/计数)
    - emptyHint(q)       空态文案
    - retry()            空态/错误态的重新加载
    - showCount          是否显示总数
@@ -904,6 +905,12 @@ export function updateActionBar() {
   show('ab-download-btn', !isDelete);
   show('ab-del-rec', isDelete);
   show('ab-del-file', isDelete);
+  /* 「重新下载选中」(PROD-10)只在下载页的删除式操作条里出现;换到别的
+     页面时这里必须显式收起,否则它在收藏/合集的选择条里继续可见。 */
+  show('ab-redownload-btn', isDelete);
+  /* 本页专属控件(重新下载的启用态与数量)交给页控制器同步,lib.js
+     不关心「哪些已选条目可重下」这类业务谓词。 */
+  if (ctrl && typeof ctrl.actionBarSync === 'function') ctrl.actionBarSync();
 }
 
 /* ---------- 批量操作条的档位沙发 ---------- */

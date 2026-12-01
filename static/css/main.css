@@ -628,6 +628,10 @@ body.dark .ab-inner{background:#0c0e12;border:1px solid var(--line)}
 .ab-quality .ab-q-seg:last-child{border-radius:0 999px 999px 0}
 @media(max-width:700px){.ab-quality .ab-q-seg{padding:0 8px;font-size:11.5px}}
 .ab-actions .primary{height:32px}
+/* 「重新下载选中」(PROD-10)与删除钮同档 28px(ghost 默认 32px 会顶高
+   深色长条里的一排按钮);没有可重下项时置灰不可点 */
+.ab-actions .ghost{height:28px;padding:0 12px;font-size:12px}
+.ab-actions .ghost:disabled{opacity:.5;cursor:default}
 
 /* ---------- 回到顶部 ---------- */
 /* 同操作条(2026-11-30 TECH-11):隐藏态补 visibility:hidden,否则「回到顶部」
