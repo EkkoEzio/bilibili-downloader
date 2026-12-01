@@ -465,7 +465,7 @@ queued ──► downloading ──► merging ──► done
 
 **职责**：pywebview 窗口、托盘、端口选择、ready 探测、退出信号。
 
-**关键接口**：`main`、`start_server`、`start_server_on_free_port`、`wait_ready`、`write_instance_info` / `read_instance_port`、`make_closing_handler`、`watch_quit_request`。
+**关键接口**：`main`、`start_server`、`start_server_on_free_port`、`wait_ready`、`write_instance_info` / `read_instance_port`、`make_closing_handler`、`watch_quit_request`、`notify`（完成通知，复用常驻托盘）、`register_tray` / `unregister_tray`。
 
 **不变量**
 
@@ -476,3 +476,4 @@ queued ──► downloading ──► merging ──► done
 - **INV-DESK-05**：`--selftest` 探测三项（模板 `/`、静态资源 `/static/css/main.css`、运行时信息 `/api/app/info`），**都不依赖登录态**（它跑在打包产物里）；退出码 `0` 通过 / `3` 服务没起来 / `4` 导入 app 失败 / `5` 服务起来了但探测项没过。
 - **INV-DESK-06**：装 `sys.excepthook` 与 `threading.excepthook`（幂等，不吞掉原钩子，KeyboardInterrupt 不弹提示），主线程与后台线程的未捕获异常都要写日志并提示用户。
 - **INV-DESK-07**：`app.py` **不得出现 `subprocess`**（路由层不碰系统命令，统一走 `files` 的跨平台封装——`tests/test_filename_alignment.py` 锁死这条）；ffmpeg 检测放在桌面壳，`app.py` 通过 `_ffmpeg_detector()` 取结果，结果**不含可执行文件路径**。
+- **INV-DESK-08**：托盘创建后必须 `register_tray`，退出/停止托盘时 `unregister_tray`；`notify` 不可抛异常，也**不得阻塞调用方**（下载 worker）。打包态入口是 `desktop.py`（`__main__`），`downloader` 取通知入口必须先查 `__main__`，不能只 `import desktop`。

@@ -198,7 +198,8 @@ data: {"code":"task_stream_failed","message":"任务事件流中断"}
 
 | 方法 | 路径 | 参数 | 响应 |
 |---|---|---|---|
-| GET | `/api/online/qualities?url=` | B 站视频页 URL | `{ok, title, duration, qualities:[{label, height, token}], audio}`；`token`/`audio` 是内存 token，不是 CDN 地址 |
+| GET | `/api/online/qualities?url=` | B 站视频页 URL | `{ok, title, duration, qualities:[{label, height, token}], audio, resume:{position, duration, updated_at, source}}`；`token`/`audio` 是内存 token，不是 CDN 地址；`resume` 恒存在，`position=0` 表示从头 |
+| POST | `/api/online/progress` | `{url, position, duration}` | `{ok:true, saved:true}`；保存失败回 200 + `{ok:true, saved:false, reason}`；参数非法 400。只写本机、不回写 B 站、不发心跳 |
 | GET | `/online/stream/<token>` | `Range` 可选 | 媒体字节流；透传 Content-Type/Length/Range/Accept-Ranges/ETag/Last-Modified |
 | GET | `/api/play/resolve?url=` | 视频 URL | `{ok, stream:"/api/stream/<id>", task_id, ...}`；未下载 404 `not_downloaded` |
 | GET | `/api/stream/<task_id>` | `Range` 可选 | 本地文件流（werkzeug conditional） |
@@ -206,6 +207,8 @@ data: {"code":"task_stream_failed","message":"任务事件流中断"}
 **约束**
 
 - `/api/online/qualities` 只接受 B 站视频页（输入闸门）；返回的 token 只能在本进程兑换。
+- `resume.source` 取 `local` / `server`；`server` 的 `updated_at` 是「首次观测到这个位置值」的时刻（上游只给位置、没有时间戳）。
+- `/api/online/progress` 只落 `data/play-progress.json`，按账号安全键分桶；进度是旁路，**写不进去也不让播放报错**。
 - `/online/stream` 固定补 Referer/UA；403 时 3 秒冷却内重签一次；token 过期 404。
 - 本地流只服务 `playable_media`（mp4/m4v/webm）；mkv 等提示用系统播放器。
 

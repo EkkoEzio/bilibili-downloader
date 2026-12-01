@@ -99,6 +99,13 @@
 - **修法**:自己枚举 profile(读 `<browser_dir>/Local State` 的 `profile.info_cache` + 目录兜底),逐个用 `cookiesfrombrowser=(browser, profile)` 显式提取,取第一个真带目标站点 SESSDATA 的;**不要重写解密**(yt-dlp 对 macOS 钥匙串、Chromium v10/v20 的处理最完整)。解析与下载必须用同一个 profile,否则「界面已登录、下载却带另一个 profile 的 Cookie」。
 - **适用**:任何用 yt-dlp 读浏览器 Cookie 的项目。另:Windows 上 Edge 自 127 起对 Cookie 做了 App-Bound 加密,yt-dlp 多数情况解不开,浏览器免登录在 Windows 不可靠。
 
+### b站下载:在线续播的服务端进度只给位置、没有时间戳(2026-12-01 PROD-05)
+
+- **字段口径**:`/x/player/playurl` 的 `last_play_time` 是**毫秒**(探针实测 18000 ⇔ 观看历史 `progress=18` 秒),`last_play_cid` 指向进度所属分 P;它随现有解析请求一起返回,**不新增上游调用**。`/x/player/wbi/v2` 也带同名字段但要 WBI 签名,不采用;`/x/v2/history/cursor` 实测空响应。
+- **比较口径**:服务端进度**没有时间戳**,不能拿「这次请求的时刻」当 `updated_at`——那会把几分钟前网页端留下的位置刷成「刚刚」,压过应用内刚看的位置(应用不回写 B 站,服务端位置一直不变)。按值去重:同一位置值首次被观测到的时刻才是它的 `updated_at`,值变了才算上游更新。
+- **多 P**:按 `bvid:pN` 分键;`last_play_cid` 与当前 cid 不匹配就不续播(不能把上一集进度套到这一集)。
+- **不变量**:`resume` 恒存在、失败静默降级;`<1%` / `>95%` 从头;前端 `onlineUserSeeked` 之后不再抢;保存走 `POST /api/online/progress`(只写本机,不发心跳)。进度是派生数据,写坏按空处理、不 fsync。
+
 ## S2 前端定稿（卡片、封面覆盖件、分段选择器、顶栏）
 
 ### b站下载:三个无障碍/CSS 通则(2026-11-30 TECH-11)
@@ -247,6 +254,13 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 - 适用:任何「slice 大文件/模板做子串断言」的测试;多轮改测试后的全量验证。
 
 ## S5 运维
+
+### b站下载:完成通知跨平台 = macOS terminal-notifier / 其余平台常驻托盘(2026-12-01 PROD-17)
+
+- 分发口在 `downloader._notify_done`:`darwin` 走 `_notify_done_macos`(pync 发行包里的 terminal-notifier,支持点击 Finder 显示);其余平台走 `_notify_done_desktop` → `desktop.notify`。
+- 托盘由 `desktop.main()` 创建后 `register_tray(tray)` 登记,退出 `unregister_tray`;Windows 上 pystray 的 `Icon.notify` 就是 `Shell_NotifyIcon` 气泡/通知,零新增二进制。
+- 打包态入口是 desktop.py(`__main__` 身份);downloader 必须先查 `__main__`,否则 `import desktop` 拿到第二份模块、看不到托盘(与 `_ffmpeg_detector` 同一个坑)。
+- 通知失败在 desktop/downloader 各 catch 一次记日志,绝不能影响任务终态;不要改成抛异常或阻塞重试。浏览器模式(`python app.py`)没有托盘 → Windows 无通知,属预期;正式分发走桌面壳。
 
 ### b站下载:PyInstaller 冻结态下入口脚本只以 __main__ 身份存在(2026-11-30 TECH-12)
 

@@ -17,6 +17,7 @@ update_when: 改 tasks.json/up_list.json 字段、改状态机、改 manifest �
 |---|---|---|---|---|---|
 | `data/tasks.json` | 任务史（**顶层是数组**） | `taskstore`（整表快照） | `taskstore._load_persisted` | 10,000 条 / 64 MiB | 语法损坏备份 `.corrupt-*`；语义损坏（非列表/非对象/空或重复 ID）同样备份；超容量启动失败、原文件保留；落盘先 fsync 再原子替换（见 INV-STORAGE-04）；损坏/超限/迁移三类事件进 `/api/health` |
 | `data/up_list.json` | UP 清单 + 游标 + 合集订阅 | `up_list` | `up_list` / `auto_refresh` | 100 UP / 500 续扫项 / 100 合集 / 300 已见 | 同 `storage` |
+| `data/play-progress.json` | 在线播放进度（本机记录 + 服务端观测） | `online` | 同左 | 每账号 300 条（LRU） | 派生数据：损坏/超限按空处理、不 fsync、不影响播放 |
 | `data/config.json` | 用户设置 | `config.set_config` | `config._read` | 10 个字段 | 非法值回默认 |
 | `data/auth-context.json` | 认证上下文 v2 | `bilibili_auth` | 同左 | 单对象 | 无效即开新生命期 |
 | `data/sess.json` | 会话凭据（SESSDATA 等） | `bilibili_auth.save_session` | 同左 | 单对象，权限收紧（POSIX） | 无效即视为未登录 |

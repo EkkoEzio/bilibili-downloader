@@ -41,7 +41,7 @@ update_when: 改下载/播放/追更/登录主流程、加分支或失败路径
    - 统计文件族字节数；
    - 确认 manifest 里有且只有一条 media（否则 `failed`「下载命令成功，但无法确认安全落盘媒体」）；
    - 写 `done` + `downloaded_bytes` + `finished_at` + `progress=100` + manifest；
-   - 落盘成功后发完成通知（通知失败不影响任务状态）。
+   - 落盘成功后发完成通知（通知失败不影响任务状态）：macOS 走 terminal-notifier（点击 Finder 显示），其余平台走 `desktop.notify` → 常驻托盘（Windows 为 Shell_NotifyIcon）。
 
 **解析结果复用（2026-11-30 TECH-06）**：`/api/parse` 与 `/api/download` 按「认证上下文 + 种类 + URL」共用一份 10 分钟缓存，下载前不再重复提取；多 P 时也不额外逐 P 提取。
 

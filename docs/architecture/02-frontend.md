@@ -175,6 +175,8 @@ startTaskUpdates()
 - **INV-FE-04**：只能有一条聚合 SSE；`subscribeProgress(taskId)` 是兼容入口：只确保聚合流存在，不新建每任务流。
 - **INV-FE-05**：revision 断层必须重建，不能把 patch 直接叠加。
 
+**7.1 批量提交的自动分批（lib.js）**：`BATCH_CHUNK_SIZE=100` 镜像 `parsing.MAX_PLAYLIST_ITEMS`；`TASK_QUEUE_LIMIT` / `TASK_HISTORY_LIMIT` 镜像 `taskstore.MAX_PENDING_TASKS` / `MAX_TOTAL_TASKS`（后端没有接口暴露这两个上限，`tests/test_batch_chunking.py` 锁两侧相等；服务端 409 带回的真实 limit 会覆盖镜像）。`submitBatched` 负责顺序提交、每批 `requestWithParseBusyRetry`、可选 `splitOnOverflow`，失败即停并返回汇总；`batchPreflight` 只读本地 `/api/tasks`。两个入口只提供 `submit` / `onBatch` 差异：`newdl.batchParse`（`splitOnOverflow:true`）、`newdl.batchDownload`、`pages/downloads.libDownload`。已入队的批次不回滚。
+
 ## 8. 播放器
 
 `player.js` 同时服务本地与在线：
@@ -188,6 +190,7 @@ startTaskUpdates()
 | 进度条拖动 | `scrubbing` 守卫：拖动中 `syncSeekBar` 跳过、只更新 `--played` 底色；`pointerup`/`change` 或空闲兜底（`SCRUB_IDLE_MS=1500ms` / `SCRUB_STUCK_MS=8000ms`）后同步一次 |
 | 预热 | `prefetched` 条目带时间戳，`PREFETCH_TTL_MS=20min` 过期即重新预热；切页清空预热队列（`cancelWarmQueue()` + MutationObserver 监听 `.page` 的 class 变化） |
 | 记忆 | 倍速 `bd_play_speed`、音量 `bd_play_volume`、本地位置按 task_id |
+| 续播 | `qualities` 响应里的 `resume`（playurl 的 `last_play_time` 与本机记录取较新者）在 metadata 后经 `seekTo` 跳一次；`onlineUserSeeked` 置位后不再抢。播放中 5 秒节流、暂停与关闭（keepalive）保存到 `POST /api/online/progress`；关闭/换台时丢弃该 URL 的预热条目 |
 | 诊断 | `waiting/stalled/resume` 节流 POST `/api/client-log` |
 | 快捷键 | 单一 `document` keydown（渲染函数里不重复挂）。守卫顺序：`isComposing` → 说明弹窗开着 → 输入框/`dialog[open]` 内 → `!isOpen()` → Cmd/Ctrl/Alt → 键位分支。`seekTo` 是唯一绝对跳转入口，`scrubbing` 时先 `finishScrub()` 再跳；逐帧固定 `1001/30000`（≈33.37ms，`requestVideoFrameCallback` 不能反向 seek 且桌面壳不支持）；`?` 弹窗按需创建、复用 `.confirm-dialog` |
 | 关闭 | Esc / 点空白 / 关闭按钮；关闭时 abort 在途请求、摘监听、video 与 audio 都 `load()` 释放连接、本地 error 监听成对摘除 |
@@ -201,6 +204,7 @@ startTaskUpdates()
 - **INV-FE-09**：拖动进度条期间不得由 `timeupdate` 回写滑块值（用户与程序抢滑块）；拖动结束或空闲兜底后同步一次。
 - **INV-FE-10**：防死循环的额度必须再叠一层时间窗冷却；额度回满（如 `onplay`）**不得**清空冷却窗口计数。
 - **INV-FE-11**：播放器按键只能有**一个** `document` keydown 监听；输入框/`dialog[open]`/修饰键必须**早退**；拖动中做 seek 必须先 `finishScrub()` 收尾，不能把用户的拖动冻住。
+- **INV-FE-12**：在线续播只在本次会话首次 metadata 应用一次；用户拖动/按键定位（`onlineUserSeeked`）后不得再抢。进度保存是旁路，失败不得影响播放；前端复算 1%/95% 阈值，不信任缓存里 `resume` 的新鲜度。
 
 ## 9. 搜索与关注
 
