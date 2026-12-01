@@ -177,6 +177,8 @@ startTaskUpdates()
 
 **7.1 批量提交的自动分批（lib.js）**：`BATCH_CHUNK_SIZE=100` 镜像 `parsing.MAX_PLAYLIST_ITEMS`；`TASK_QUEUE_LIMIT` / `TASK_HISTORY_LIMIT` 镜像 `taskstore.MAX_PENDING_TASKS` / `MAX_TOTAL_TASKS`（后端没有接口暴露这两个上限，`tests/test_batch_chunking.py` 锁两侧相等；服务端 409 带回的真实 limit 会覆盖镜像）。`submitBatched` 负责顺序提交、每批 `requestWithParseBusyRetry`、可选 `splitOnOverflow`，失败即停并返回汇总；`batchPreflight` 只读本地 `/api/tasks`。两个入口只提供 `submit` / `onBatch` 差异：`newdl.batchParse`（`splitOnOverflow:true`）、`newdl.batchDownload`、`pages/downloads.libDownload`。已入队的批次不回滚。
 
+**7.2 批量重新下载（PROD-10）**：`pages/downloads.js` 的 `runRedownloadBatch(eligible, skipped, {submit,onProgress})` 顺序逐条 `POST /api/task/<id>/redownload`（既有路由，无批量接口）；`REDOWNLOADABLE_STATUS` / `canRedownload` 只认 failed / interrupted / cancelled，与删除选择（全量勾选）分离；`redownloadErrorText` 翻译 not_found / invalid_state / duplicate_task / parse_busy / upstream_rate_limited / auth_* / task_capacity_exceeded（用 payload 的 limit/current），parse_failed 保留后端原文；`redownloadSummaryText` 产出「成功 N / 跳过 M（原因 条数）」。按钮启用态经控制器 `actionBarSync()` 钩子同步，`lib.js` 的 `updateActionBar` 负责换页显式收起；结果条复用 `.page-warn`，与 `dl-batch-notice` 各用各的 id。无定时器、无启动自动重排。
+
 ## 8. 播放器
 
 `player.js` 同时服务本地与在线：

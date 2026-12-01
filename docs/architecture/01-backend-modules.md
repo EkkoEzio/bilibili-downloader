@@ -214,6 +214,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 - **INV-BAPI-03**：未登录抛 `NotLoggedInError`（路由转 401），不要返回空列表冒充成功。
 - **INV-BAPI-04**：`modify_relation` 把 22013/22014（已关注/重复关注）按幂等成功处理。
 - **INV-BAPI-05**：WBI 签名由 `_WbiSigner` 自实现（不再构造 yt-dlp 私有 `BiliBiliIE`）。取 key 的 nav 调用必须走 `governed_get`，key 按认证上下文缓存 30 分钟；上游报 key 失配（code -403 且 message 含 wbi/校验/verify，或 message 为空）时强刷一次重签，只重试一次。算法与 yt-dlp `_sign_wbi` 逐字节一致（`test_app.py` 有对拍）；`arc/search` 等空间接口带 `dm_img_*` 与按上下文缓存的 `buvid3`（只驻内存，`reset_data_caches` 清空）。
+- **INV-BAPI-06**：`_paged_get` 在页数预算用尽而上游仍声明 `has_more` 时抛 `PagedFetchTruncatedError`，**不得返回已取部分**；唯一例外 `fetch_followings_all`（取回 `items` 并显式 `truncated:true`，前端有对应文案）。
 
 ---
 
@@ -297,7 +298,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 
 **不变量**
 
-- **INV-UP-01**：`MAX_UPS=100`、`MAX_SCAN_ITEMS=500`、`MAX_COLLECTIONS=100` 达到上限**明确失败**；`COLLECTION_SEEN_MAX=300`：首次基线与任意轮当前条目超限都失败，存储提交按滚动窗口截断保留最新。
+- **INV-UP-01**：`MAX_UPS=100`、`MAX_SCAN_ITEMS=500`、`MAX_COLLECTIONS=100` 达到上限**明确失败**；`COLLECTION_SEEN_MAX=500`：首次基线与任意轮当前条目超限都失败，存储提交按滚动窗口截断保留最新。
 - **INV-UP-02**：游标 = `ts + same_ts_bvids`（覆盖同秒多投稿），不是单个 bvid。
 - **INV-UP-03**：续扫项目不得被裁剪后继续推进 committed 游标，否则永久漏稿。
 - **INV-UP-04**：空基线合集不得建立订阅（否则之后新增会被当基线吞掉）。

@@ -58,11 +58,11 @@ update_when: 增删上游端点、改 governor 分类、改触发时机或频率
 | UC-15 | `https://api.bilibili.com/x/space/wbi/arc/search` | `bilibili_api.fetch_up_videos`（签名失配重试） | `sensitive` | 同 UC-14，上游报签名失配 | 与 UC-14 同一次动作内最多再 1 次 | 高 | 强刷 key 重签，只重试一次 |
 | UC-16 | `https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd` | `bilibili_api.fetch_home_feed` | `sensitive` | 打开首页推荐流 | 每次请求 1 次 | 高 | WBI 签名接口；第 1 页非空时另落一份页面缓存 |
 | UC-17 | `https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd` | `bilibili_api.fetch_home_feed`（签名失配重试） | `sensitive` | 同 UC-16 | 同一次动作内最多再 1 次 | 高 | 强刷 key 重签，只重试一次 |
-| UC-18 | `https://api.bilibili.com/x/v3/fav/folder/collected/list` | `bilibili_api.fetch_collected_seasons` | `default` | 打开「追更合集」页 | 最多 5 页 × ps=20（`max_pages=5`）；前置 nav 1 次（UC-01） | 低 | 响应落页面缓存 |
-| UC-19 | `https://api.bilibili.com/x/space/fav/season/list` | `bilibili_api.fetch_season_content` | `default` | 进入某个合集；每轮追更的合集订阅 | 最多 30 页 × ps=20（`max_pages=30`） | 中 | 每轮追更 = 合集数 × 实际页数 |
-| UC-20 | `https://api.bilibili.com/x/v3/fav/resource/list` | `bilibili_api.fetch_fav_content` | `default` | 进入某个收藏夹；每轮追更的收藏夹订阅 | 最多 20 页 × ps=20（`max_pages=20`） | 中 | 每轮追更 = 收藏夹订阅数 × 实际页数 |
+| UC-18 | `https://api.bilibili.com/x/v3/fav/folder/collected/list` | `bilibili_api.fetch_collected_seasons` | `default` | 打开「追更合集」页 | 最多 5 页 × ps=20（`max_pages=5`）；前置 nav 1 次（UC-01） | 低 | 响应落页面缓存；页数用尽仍有下一页 → 明确失败（不返回半截） |
+| UC-19 | `https://api.bilibili.com/x/space/fav/season/list` | `bilibili_api.fetch_season_content` | `default` | 进入某个合集；每轮追更的合集订阅 | 最多 30 页 × ps=20（`max_pages=30`） | 中 | 每轮追更 = 合集数 × 实际页数；页数用尽仍有下一页 → 明确失败 |
+| UC-20 | `https://api.bilibili.com/x/v3/fav/resource/list` | `bilibili_api.fetch_fav_content` | `default` | 进入某个收藏夹；每轮追更的收藏夹订阅 | 最多 26 页 × ps=20（`max_pages=26`；500 条上限 + 1 页余量） | 中 | 每轮追更 = 收藏夹订阅数 × 实际页数；页数用尽仍有下一页 → 明确失败 |
 | UC-21 | `https://api.bilibili.com/x/relation/followings` | `bilibili_api.fetch_followings` | `default` | 关注动态页内部（`fetch_follow_updates`） | 每次 1 次（`max_pages=1`）；前置 nav 1 次（UC-01） | 中 | 关注动态页只取第 1 页的 UP（上限 30） |
-| UC-22 | `https://api.bilibili.com/x/relation/followings` | `bilibili_api.fetch_followings_all` | `default` | 打开「关注 UP」页 | 缓存未命中时最多 10 页 × ps=50；前置 nav 1 次（UC-01） | 中 | 10 分钟内存缓存；页数预算耗尽仍有余量时显式带 `truncated` |
+| UC-22 | `https://api.bilibili.com/x/relation/followings` | `bilibili_api.fetch_followings_all` | `default` | 打开「关注 UP」页 | 缓存未命中时最多 10 页 × ps=50；前置 nav 1 次（UC-01） | 中 | 10 分钟内存缓存；页数预算耗尽仍有余量时显式带 `truncated`（唯一保留部分列表的调用方，不是静默截断） |
 | UC-23 | `https://passport.bilibili.com/x/passport-login/web/qrcode/generate` | `bilibili_auth.qrcode_generate` | `auth` | 用户点「扫码登录」 | 每次扫码 1 次 | 高 | 认证端点；密钥不落访问日志 |
 | UC-24 | `https://passport.bilibili.com/x/passport-login/web/qrcode/poll` | `bilibili_auth.qrcode_poll` | `auth` | 扫码登录轮询 | **每 2 秒 1 次**，直到用户确认或超时 | 高 | 认证端点；轮询密钥不落访问日志 |
 | UC-25 | `https://api.bilibili.com/x/web-interface/nav` | `bilibili_auth.get_login_status` | `auth` | 前端刷新登录态（启动、账号代际变更后） | 每次刷新 1 次 | 中 | 账号身份判定源；返回只含非敏感元数据 |

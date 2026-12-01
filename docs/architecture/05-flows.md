@@ -163,13 +163,13 @@ start_loop 启动即跑首轮（跑→睡），之后每 config.AUTO_REFRESH_MIN
 ```
 POST /api/collection/add {kind, id, title, cover, quality}
   → 已订阅 → 直接返回 already:true（不拉上游）
-  → 拉全集条目建立基线（拉不到 → 502 baseline_failed）
+  → 拉全集条目建立基线（拉不到 → 502 baseline_failed；翻页上限用尽 → 400 collection_page_limit，不建订阅）
   → 基线为空 → 400 empty_collection（否则之后新增会被当基线吞掉）
   → add_collection(kind, id, seen_bvids=baseline)
   → {baseline_count}
 ```
 
-之后每轮追更：拉当前条目 → **当前条目 >300 时该合集本轮失败**（其余订阅继续；不截断后假装完成）→ 与 `seen_bvids` 求差 → 新条目入队 → 提交新基线（存储按 300 滚动截断、保留最新；被挤出且仍在合集的旧条目会重新入队，这是滚动窗口的已知代价）。首次基线超过 300 会拒绝订阅（`collection_too_large`）。`reset-seen` 清空基线，下一轮以当前全部条目重建（不会立刻重下历史）。
+之后每轮追更：拉当前条目 → **当前条目 >500 时该合集本轮失败**（其余订阅继续；不截断后假装完成）→ 与 `seen_bvids` 求差 → 新条目入队 → 提交新基线（存储按 500 滚动截断、保留最新；被挤出且仍在合集的旧条目会重新入队，这是滚动窗口的已知代价）。首次基线超过 500 会拒绝订阅（`collection_too_large`）；收藏夹 26 页 / 合集 30 页读不完时明确失败，不把已读部分当全集。`reset-seen` 清空基线，下一轮以当前全部条目重建（不会立刻重下历史）。
 
 ## 8. 在线播放
 
@@ -187,7 +187,7 @@ POST /api/collection/add {kind, id, title, cover, quality}
           │         → resolve 仍试一次 yt-dlp（两条路径可能落到不同 CDN 族）
           │         → yt-dlp 也被拒才抛给路由 → 502
           └ 直连其他失败（番剧/结构变化/风控）→ yt-dlp 回落
-      → {ok, title, duration, qualities:[{label, height, token}], audio}
+      → {ok, title, duration, qualities:[{label, height, token}], audio, resume}
   → <video src="/online/stream/<token>">
     <audio src="/online/stream/<audio>">
       lookup(token)：滑动续期（30 分钟；绝对上限 105 分钟）

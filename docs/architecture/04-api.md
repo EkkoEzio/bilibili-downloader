@@ -39,7 +39,9 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 | `too_many_items` | 400 | 批量/播放列表超过 100 |
 | `invalid_state` | 400 | 当前任务状态不允许该操作 |
 | `empty_collection` | 400 | 合集为空，拒绝建立基线 |
-| `collection_too_large` | 400 | 合集条目超过容量 |
+| `collection_too_large` | 400 | 合集条目超过 500 条去重上限（文案含条数/上限/下一步） |
+| `collection_page_limit` | 400 | 合集/收藏夹翻页读不完，未建立订阅 |
+| `page_limit_exceeded` | 400 | 合集/收藏列表分页超过读取预算，未返回不完整列表 |
 | `invalid_config` | 400 | 配置值非法 |
 | `not_packaged` | 400 | 源码形态调用退出接口 |
 | `invalid_url` | 400 | 二维码 URL 不是 B 站 HTTPS 子域或过长 |

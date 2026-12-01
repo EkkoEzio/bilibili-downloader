@@ -16,7 +16,7 @@ update_when: 改 tasks.json/up_list.json 字段、改状态机、改 manifest �
 | 文件 | 内容 | 写入方 | 读取方 | 容量/上限 | 损坏策略 |
 |---|---|---|---|---|---|
 | `data/tasks.json` | 任务史（**顶层是数组**） | `taskstore`（整表快照） | `taskstore._load_persisted` | 10,000 条 / 64 MiB | 语法损坏备份 `.corrupt-*`；语义损坏（非列表/非对象/空或重复 ID）同样备份；超容量启动失败、原文件保留；落盘先 fsync 再原子替换（见 INV-STORAGE-04）；损坏/超限/迁移三类事件进 `/api/health` |
-| `data/up_list.json` | UP 清单 + 游标 + 合集订阅 | `up_list` | `up_list` / `auto_refresh` | 100 UP / 500 续扫项 / 100 合集 / 300 已见 | 同 `storage` |
+| `data/up_list.json` | UP 清单 + 游标 + 合集订阅 | `up_list` | `up_list` / `auto_refresh` | 100 UP / 500 续扫项 / 100 合集 / 500 已见 | 同 `storage` |
 | `data/play-progress.json` | 在线播放进度（本机记录 + 服务端观测） | `online` | 同左 | 每账号 300 条（LRU） | 派生数据：损坏/超限按空处理、不 fsync、不影响播放 |
 | `data/config.json` | 用户设置 | `config.set_config` | `config._read` | 10 个字段 | 非法值回默认 |
 | `data/auth-context.json` | 认证上下文 v2 | `bilibili_auth` | 同左 | 单对象 | 无效即开新生命期 |
@@ -138,12 +138,13 @@ update_when: 改 tasks.json/up_list.json 字段、改状态机、改 manifest �
 
 - `quality` 取值 `"" | "2160P" | "2K" | "1080" | "音频"`；旧值（720/1080P60 等）读写时归一。
 - `kind` ∈ `season | fav`。
-- `seen_bvids` 最多 300：**首次建立基线**超过 300 拒绝订阅（`collection_too_large`）；**任意轮当前条目**超过 300 时该合集本轮失败（其余订阅继续）；**存储提交**按滚动窗口截断、保留最新（被挤出且仍在合集的旧条目会重新入队）。API 只下发 `seen_count`，不下发全集。
+- `seen_bvids` 最多 500：**首次建立基线**超过 500 拒绝订阅（`collection_too_large`）；**任意轮当前条目**超过 500 时该合集本轮失败（其余订阅继续）；**存储提交**按滚动窗口截断、保留最新（被挤出且仍在合集的旧条目会重新入队）。API 只下发 `seen_count`，不下发全集。
+- **翻页预算**：收藏夹内容 26 页 × 20 = 520 条、合集 30 页 × 20 = 600 条；页数用尽仍有下一页时明确失败（订阅侧 `collection_page_limit`、浏览侧 `page_limit_exceeded`），不截断后当全集（`PagedFetchTruncatedError`）。
 - 游标语义：`(ts, same_ts_bvids)` 表示「该时刻及之前已完整覆盖」；`scan` 是达到 3 页预算后的续扫点。
 
 **不变量**
 
-- **INV-DATA-07**：扫描容量（UP 清单/续扫项/合集数）达到上限必须抛错，不得裁剪旧项后推进游标；合集已见集合按 300 滚动截断是唯一例外。
+- **INV-DATA-07**：扫描容量（UP 清单/续扫项/合集数）达到上限必须抛错，不得裁剪旧项后推进游标；合集已见集合按 500 滚动截断是唯一例外。
 - **INV-DATA-08**：`fetched_at` 只在完整拉取成功后更新（自适应页大小用）。
 - **INV-DATA-09**：合集订阅必须带非空基线；空基线拒绝建立。
 

@@ -95,7 +95,9 @@ bilibili_auth:   _switch_lock → _session_lock
 | 自动下载 UP 清单 | 100 | 明确失败，不截断 | `up_list.MAX_UPS` |
 | 单 UP 续扫累计项 | 500 | 明确失败，不裁旧项、不推进游标 | `up_list.MAX_SCAN_ITEMS` |
 | 合集订阅 | 100 | 明确失败 | `up_list.MAX_COLLECTIONS` |
-| 合集已见集合 | 300 | 首次基线超限拒绝；任意轮当前条目超限该合集本轮失败；存储按 300 滚动截断 | `up_list.COLLECTION_SEEN_MAX` |
+| 合集已见集合 | 500 | 首次基线超限拒绝；任意轮当前条目超限该合集本轮失败；存储按 500 滚动截断 | `up_list.COLLECTION_SEEN_MAX` |
+| 收藏夹内容分页 | 26 页 × 20 = 520 | 页数用尽仍有下一页 → 400 `collection_page_limit`（订阅）/ `page_limit_exceeded`（浏览），不返回不完整列表 | `bilibili_api.fetch_fav_content` |
+| 合集内容分页 | 30 页 × 20 = 600 | 同上 | `bilibili_api.fetch_season_content` |
 | 等待队列 `queued` | 500 | 整批 409 `task_capacity_exceeded` | `taskstore.MAX_PENDING_TASKS` |
 | 任务历史 | 10,000 | 整批拒绝；启动超限保留原文件并退出 | `taskstore.MAX_TOTAL_TASKS` |
 | `tasks.json` 启动读取 | 64 MiB | 保留原文件并明确退出 | `taskstore.MAX_TASKS_FILE_BYTES` |
@@ -181,6 +183,6 @@ bilibili_auth:   _switch_lock → _session_lock
 
 1. 常量改一处（唯一来源），不要在调用点再写死。
 2. 容量错误必须仍然带 `capacity/limit/current/requested`。
-3. 超限行为保持「整批拒绝」或「明确失败」，不得改成静默裁剪；唯一例外是合集已见集合的滚动窗口（300，保留最新）。
+3. 超限行为保持「整批拒绝」或「明确失败」，不得改成静默裁剪；唯一例外是合集已见集合的滚动窗口（500，保留最新）。
 4. 更新本文 §4、`docs/REQUIREMENTS.md` 的容量表、以及对应测试。
 5. 若动锁序，先画持有链，确认没有反向获取，再补一条并发回归测试。
