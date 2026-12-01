@@ -181,6 +181,8 @@ startTaskUpdates()
 
 **7.3 磁盘空间（PROD-12）**：`pages/downloads.js` 导出 `formatDiskSpace` / `formatDiskSpaceMb` / `loadDiskSpaceNotice`，`settings.js` 复用同一套格式化；模板 id `dl-disk-line`（页头统计行）、`config-disk-row` / `config-disk-space`（设置）。`newdl.js` 在单条提交时带提示性 `estimated_mb`，并渲染 409 `insufficient_disk` 与 `disk_warning` 两段式文案。
 
+**7.4 页级额外过滤（PROD-11）**：页控制器可注册 `itemFilter(it) => boolean`，与文本过滤**叠加**（AND）。放在 `lib.js` 而不是各页自己写一遍，是为了把「过滤」与「排序」彻底分开：`visiblePairs` 只决定**留哪些**，顺序恒取 `state.items`——切筛选不会把已完成列表按时间重排，列表不跳动。窗口语义：有过滤时命中即全展示（否则落在原窗口外的失败记录会被算成「没有记录」）；无过滤时按 `index < state.shown` 截断，「全部」段不会一次渲染全部历史。有过滤时无限滚不推进。`itemFilter` 未注册的页面行为一字不变。
+
 **7.2 批量重新下载（PROD-10）**：`pages/downloads.js` 的 `runRedownloadBatch(eligible, skipped, {submit,onProgress})` 顺序逐条 `POST /api/task/<id>/redownload`（既有路由，无批量接口）；`REDOWNLOADABLE_STATUS` / `canRedownload` 只认 failed / interrupted / cancelled，与删除选择（全量勾选）分离；`redownloadErrorText` 翻译 not_found / invalid_state / duplicate_task / parse_busy / upstream_rate_limited / auth_* / task_capacity_exceeded（用 payload 的 limit/current），parse_failed 保留后端原文；`redownloadSummaryText` 产出「成功 N / 跳过 M（原因 条数）」。按钮启用态经控制器 `actionBarSync()` 钩子同步，`lib.js` 的 `updateActionBar` 负责换页显式收起；结果条复用 `.page-warn`，与 `dl-batch-notice` 各用各的 id。无定时器、无启动自动重排。
 
 ## 8. 播放器
