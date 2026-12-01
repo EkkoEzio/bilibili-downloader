@@ -29,6 +29,35 @@ BASE = Path(__file__).resolve().parent.parent
 TOOL = BASE / "scripts" / "release_notes.py"
 RELEASE_SH = BASE / "scripts" / "release.sh"
 
+
+def _usable_bash():
+    """找一个能真正执行的 bash;没有就返回 None(调用方 skip)。
+
+    为什么要探测而不是直接 ``shutil.which("bash")``:Windows runner 上
+    PATH 里的 ``bash`` 可能解析到 ``C:\Windows\System32\bash.exe``
+    ——那是 **WSL 的启动器**,未装 WSL 时它返回 1 且输出 UTF-16 乱码,
+    看起来像「脚本语法错误」(2026-12-01 CI 实测)。发版脚本本就只在
+    维护者的 macOS 上运行,CI 的 Windows/macOS job 只负责出包——所以
+    这种情况应当跳过,而不是判成脚本有问题。
+    """
+    exe = shutil.which("bash")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "-c", "echo bd-bash-ok"],
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return exe if proc.returncode == 0 and "bd-bash-ok" in (proc.stdout or "") else None
+
+
+BASH = _usable_bash()
+requires_bash = pytest.mark.skipif(
+    BASH is None, reason="没有可用的 bash(Windows runner 上的 bash 可能是未安装的 WSL 启动器)")
+
+
 # 演练里要盯住「不能被改」的真实文件。
 REAL_FILES = (
     BASE / "CHANGELOG.md",
@@ -403,9 +432,10 @@ def _release_sh_text():
     return RELEASE_SH.read_text(encoding="utf-8")
 
 
+@requires_bash
 def test_release_sh_is_syntactically_valid():
     """bash 3.2 语法检查(系统 bash 就是 3.2)。"""
-    proc = subprocess.run(["bash", "-n", str(RELEASE_SH)],
+    proc = subprocess.run([BASH, "-n", str(RELEASE_SH)],
                           capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     assert proc.returncode == 0, proc.stderr
@@ -435,6 +465,7 @@ def test_release_sh_push_failure_prints_recovery_steps():
     assert "git tag -d" in src
 
 
+@requires_bash
 def test_release_sh_never_silently_ignores_iss_mismatch():
     """iss 版本同步失败必须中断(脚本里走的是 release_notes.py 的严格实现)。"""
     src = _release_sh_text()
@@ -443,21 +474,23 @@ def test_release_sh_never_silently_ignores_iss_mismatch():
     assert "re.sub(r'(#define AppVersion" not in src
 
 
+@requires_bash
 def test_release_script_rejects_skip_tests_without_no_git():
     """--skip-tests 只允许演练模式用。"""
     proc = subprocess.run(
-        ["bash", str(RELEASE_SH), "--skip-tests"],
+        [BASH, str(RELEASE_SH), "--skip-tests"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(BASE))
     assert proc.returncode != 0
     assert "skip-tests" in proc.stderr
 
 
+@requires_bash
 def test_release_script_dry_run_does_not_touch_real_repo():
     """--dry-run 在真实仓库里跑一遍也不能改任何文件。"""
     before = {p: p.read_bytes() for p in REAL_FILES}
     proc = subprocess.run(
-        ["bash", str(RELEASE_SH), "--dry-run", "9.9.9"],
+        [BASH, str(RELEASE_SH), "--dry-run", "9.9.9"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(BASE))
     # 真实仓库当前没有「## [未发布]」段,切版本会失败——这是对的:
@@ -489,11 +522,12 @@ def _make_shell_repo(tmp_path):
     return root
 
 
+@requires_bash
 def test_release_sh_no_git_rehearsal_in_temp_repo(tmp_path):
     """整段跑 release.sh --no-git:四个文件落地、未发布段重建、不碰 git。"""
     root = _make_shell_repo(tmp_path)
     proc = subprocess.run(
-        ["bash", str(root / "scripts" / "release.sh"), "--no-git", "--skip-tests", "2.14.0"],
+        [BASH, str(root / "scripts" / "release.sh"), "--no-git", "--skip-tests", "2.14.0"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(root))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -510,6 +544,7 @@ def test_release_sh_no_git_rehearsal_in_temp_repo(tmp_path):
     assert "演练结束" in proc.stdout
 
 
+@requires_bash
 def test_release_sh_dry_run_in_temp_repo_writes_nothing(tmp_path):
     """--dry-run:不写文件、不跑测试。"""
     root = _make_shell_repo(tmp_path)
@@ -517,7 +552,7 @@ def test_release_sh_dry_run_in_temp_repo_writes_nothing(tmp_path):
               (root / "CHANGELOG.md", root / "VERSION", root / "README.md",
                root / "packaging" / "bilibili.iss")}
     proc = subprocess.run(
-        ["bash", str(root / "scripts" / "release.sh"), "--dry-run", "2.14.0"],
+        [BASH, str(root / "scripts" / "release.sh"), "--dry-run", "2.14.0"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(root))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -539,7 +574,7 @@ def test_release_sh_runs_tests_in_temp_repo(tmp_path):
         "def test_fail():\n    assert False, '故意红'\n", encoding="utf-8")
     env = dict(os.environ, BD_PYTHON=sys.executable)
     proc = subprocess.run(
-        ["bash", str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
+        [BASH, str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(root), env=env)
     assert proc.returncode != 0, "测试红时必须中止发版"
@@ -566,7 +601,7 @@ def test_release_sh_fails_loudly_when_interpreter_has_no_pytest(tmp_path):
     fake.chmod(0o755)
     env = dict(os.environ, BD_PYTHON=str(fake))
     proc = subprocess.run(
-        ["bash", str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
+        [BASH, str(root / "scripts" / "release.sh"), "--no-git", "2.14.0"],
         capture_output=True, text=True, encoding="utf-8",
                           errors="replace", cwd=str(root), env=env)
     assert proc.returncode != 0

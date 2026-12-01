@@ -15,6 +15,7 @@ Windows 版的 Mac 上下载时才炸。所以平台选择与哈希校验必须�
 import hashlib
 import importlib.util
 import inspect
+import os
 import zipfile
 from pathlib import Path
 
@@ -493,7 +494,10 @@ def test_fetch_ffmpeg_extracts_binary_and_license(tmp_path):
     binary = module.extract_binary(wheel, "macosx_12_0_arm64", dest)
     assert binary.name == "ffmpeg"
     assert binary.read_bytes() == b"fake-ffmpeg-binary"
-    assert binary.stat().st_mode & 0o111, "二进制必须带可执行位"
+    # Windows 没有 POSIX 权限位(st_mode 的 0o111 恒为 0),可执行性靠
+    # 扩展名/文件系统属性表达——该平台不存在这个能力,只查 POSIX。
+    if os.name == "posix":
+        assert binary.stat().st_mode & 0o111, "二进制必须带可执行位"
 
     license_file = module.extract_license(wheel, dest)
     assert "BSD" in license_file.read_text(encoding="utf-8")
