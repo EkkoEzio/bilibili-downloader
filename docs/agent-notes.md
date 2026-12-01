@@ -106,6 +106,13 @@
 - **多 P**:按 `bvid:pN` 分键;`last_play_cid` 与当前 cid 不匹配就不续播(不能把上一集进度套到这一集)。
 - **不变量**:`resume` 恒存在、失败静默降级;`<1%` / `>95%` 从头;前端 `onlineUserSeeked` 之后不再抢;保存走 `POST /api/online/progress`(只写本机,不发心跳)。进度是派生数据,写坏按空处理、不 fsync。
 
+### b站下载:画中画必须双通道判定,不能只看 pictureInPictureEnabled(2026-12-01 PROD-07)
+
+- **坑**:macOS 的 WKWebView(pywebview 6.2.1 默认配置)里 `document.pictureInPictureEnabled` **是 true**,但 `video.webkitSupportsPresentationMode('picture-in-picture')` **返回 false**——壳的 WKPreferences 默认关掉了 PiP。只认标准开关会做出一个「点了没反应」的假按钮。
+- 口径:两条通道都探测(标准 `requestPictureInPicture`、WebKit `webkitSetPresentationMode`),都不可用就**不生成按钮**(不是置灰);WebKit 的判定要等 `loadedmetadata` 之后(媒体未就绪时它一律答 false)。
+- 生命周期:关闭 / 换台 / 连播切下一张 / 进全屏前都先 `exitPip()`;全屏与画中画互斥,进一个先退另一个。状态只认实际事件(`enterpictureinpicture` / `leavepictureinpicture` / `webkitpresentationmodechanged`),不做乐观猜测;`NotSupportedError` 时收起按钮。
+- 适用:任何在系统 WebView 里跑媒体的桌面壳。
+
 ## S2 前端定稿（卡片、封面覆盖件、分段选择器、顶栏）
 
 ### b站下载:三个无障碍/CSS 通则(2026-11-30 TECH-11)

@@ -147,6 +147,7 @@ update_when: 新增/下线功能、改验收标准、改优先级
 | FR-PLAY-10 | 不支持封装 | mkv 等提示用系统播放器，不黑屏 | ✅ |
 | FR-PLAY-11 | 外部打开 | 弹层内可打开 B 站原视频 / Finder | ✅ |
 | FR-PLAY-12 | 播放器快捷键 | 空格/K 播放暂停、←/→ ±5 秒、J/L ±10 秒、↑/↓ 音量 ±5%、M 静音、F 全屏、0–9 跳百分比、`,`/`.` 暂停态逐帧、`?` 打开说明（原生 dialog、Esc 关闭、焦点归还）；输入框聚焦与 Cmd/Ctrl/Alt 组合不拦截 | ✅ |
+| FR-PLAY-14 | 画中画 | 播放器控制条上的画中画键（**仅在引擎真支持时出现**：标准 `requestPictureInPicture` 或 WebKit `webkitSetPresentationMode` 都不可用则不生成按钮，不留假入口）；在线模式声音来自独立 `<audio>`，画中画下音频照常播放；关闭播放器 / 连播换下一张 / 进全屏前都先退出浮窗；状态只认实际事件（`enterpictureinpicture` / `leavepictureinpicture` / `webkitpresentationmodechanged`），调用失败静默降级不影响播放 | ✅（macOS WKWebView 默认禁用 PiP，待壳开启后生效） |
 | FR-PLAY-13 | 自动连播 | 控制条「自动连播」胶囊（默认关、本机记忆）；播完按播放开始时的列表快照打开下一张（已完成本地卡走本地播放，其余走在线，与点击该卡一致）；标题/UP/时长/清晰度随既有打开路径同步，全屏容器不变；列表末尾提示「已是最后一个」，不循环；下一项打不开即停手不重试 | ✅ |
 
 ---
