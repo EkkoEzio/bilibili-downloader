@@ -17,6 +17,7 @@ DASH 的音视频是分开的两条流,浏览器 <video> 不会自动把两条�
 Referer 直接 403),因此不存在拿本接口当任意 URL 代理的可能。
 """
 import logging
+import math
 import re
 import secrets
 import threading
@@ -28,8 +29,10 @@ import requests
 
 import bilibili_api
 import bilibili_auth
+import config
 import parsing
 import quality
+import storage
 from bilibili_auth import BROWSER_HEADERS
 
 log = logging.getLogger("bd.online")
@@ -128,6 +131,340 @@ def _context_key_of(context) -> str:
     if key is not None:
         return repr(key)
     return bilibili_auth.context_identity_key(context) or "anon"
+
+
+# ---------------------------------------------------------------------------
+# 播放进度(PROD-05,2026-12-01)
+# ---------------------------------------------------------------------------
+# 两条进度来源:
+#   1) 服务端(B 站账号进度):/x/player/playurl 的响应里已经带
+#      last_play_time(毫秒)与 last_play_cid。探针实测(2026-12-01):
+#      last_play_time=18000 对应 /x/v2/history 里的 progress=18(秒),单位是
+#      毫秒;它随现有解析请求一起返回,**不新增任何上游调用**。
+#   2) 本机(应用内播放):data/play-progress.json,按账号安全键分桶
+#      (bilibili_auth.context_account_key,只含哈希与计数),切换账号不串进度。
+#
+# 起播位置 = 两者 updated_at 较新者;不足 1% 或超过 95% 从头
+# (看完了/刚开头都不值得跳)。任何一边取不到都静默降级,绝不报错。
+#
+# 服务端进度**没有时间戳**(只有 last_play_time 这个位置),所以它的
+# updated_at 用「首次看到这个位置值」的时刻:值不变就沿用旧时刻,值变了
+# 才当成上游刚更新。否则每次重新解析都会把几分钟前的网页进度刷新成
+# 「刚刚」,反过来压过应用内刚看到的位置(应用不回写 B 站)。
+PROGRESS_FILE = config.DATA_DIR / "play-progress.json"
+PROGRESS_VERSION = 2
+PROGRESS_MAX_ENTRIES = 300          # 每个账号桶的容量上限(LRU 截断)
+PROGRESS_MIN_RATIO = 0.01           # 不足 1%:从头
+PROGRESS_MAX_RATIO = 0.95           # 超过 95%:从头
+_PROGRESS_MAX_BYTES = 2 * 1024 * 1024
+_progress_lock = threading.Lock()
+
+
+def _video_progress_key(url: str):
+    """URL → (bvid, page);不是普通 BV 视频返回 None。
+
+    多 P 视频按分 P 分开记录(键形如 ``BV1xx:p2``),否则 p2 的进度会覆盖
+    p1 的——两集时长往往不同,混用会跳到完全不对的位置。
+    """
+    match = _BV_RE.search(url or "")
+    if not match:
+        return None
+    page_match = _PAGE_RE.search(url or "")
+    return match.group(1), (int(page_match.group(1)) if page_match else 1)
+
+
+def _progress_entry_key(bvid: str, page: int) -> str:
+    return bvid if page <= 1 else f"{bvid}:p{page}"
+
+
+def _read_progress_store() -> dict:
+    """读本机进度表;不存在/损坏/超限一律按空表处理(进度不是关键事实)。"""
+    try:
+        data = storage.read_json(PROGRESS_FILE, {}, max_bytes=_PROGRESS_MAX_BYTES)
+    except storage.JsonReadLimitError:
+        log.warning("播放进度文件超过读取上限,按空处理")
+        return {}
+    except OSError:
+        log.warning("读取播放进度文件失败", exc_info=True)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _account_key_of(context) -> str:
+    """当前上下文的账号安全键;拿不到身份返回空串(不写共享槽)。"""
+    if not isinstance(context, dict):
+        return ""
+    try:
+        return bilibili_auth.context_account_key(context) or ""
+    except Exception:
+        return ""
+
+
+def _bucket_maps(bucket) -> tuple[dict, dict]:
+    """把账号桶归一化成 (本机记录, 服务端观测),兼容旧的扁平结构。
+
+    结构 v2:``{"items": {video_key: 记录}, "server": {video_key: 观测}}``;
+    旧结构(同版本早期)是桶直接映射 video_key → 记录。
+    """
+    if not isinstance(bucket, dict):
+        return {}, {}
+    items = bucket.get("items")
+    if isinstance(items, dict):
+        server = bucket.get("server")
+        return items, (server if isinstance(server, dict) else {})
+    return bucket, {}
+
+
+def _account_maps(account_key: str) -> tuple[dict, dict]:
+    """读某个账号的 (本机记录, 服务端观测);账号键为空就返回空。"""
+    if not account_key:
+        return {}, {}
+    accounts = _read_progress_store().get("accounts")
+    if not isinstance(accounts, dict):
+        return {}, {}
+    return _bucket_maps(accounts.get(account_key))
+
+
+def _coerce_record(raw) -> Optional[dict]:
+    """校验一条进度记录:position/duration 是有限非负数,updated_at 是秒。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        position = float(raw.get("position"))
+        updated_at = int(raw.get("updated_at"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        duration = float(raw.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if (not math.isfinite(position) or position < 0
+            or not math.isfinite(duration) or duration < 0):
+        return None
+    return {"position": position, "duration": duration, "updated_at": updated_at}
+
+
+def _coerce_observed(raw) -> Optional[dict]:
+    """校验一条服务端观测:只有 position 与「首次看到这个值」的时刻。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        position = float(raw.get("position"))
+        updated_at = int(raw.get("updated_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(position) or position < 0:
+        return None
+    return {"position": position, "updated_at": updated_at}
+
+
+def _trim_map(mapping: dict, *, keep: int, stamp) -> dict:
+    """按 stamp(记录) 从新到旧保留 keep 条(LRU)。"""
+    if len(mapping) <= keep:
+        return mapping
+    ordered = sorted(mapping.items(), key=lambda item: stamp(item[1]),
+                     reverse=True)
+    return dict(ordered[:keep])
+
+
+def _record_server_seen(account_key: str, entry_key: str, position: float,
+                        observed_at: int) -> None:
+    """记下「首次看到 B 站当前这个进度值」的时刻。
+
+    上游的 last_play_time 没有时间戳,只有位置。直接拿「这次请求的时刻」
+    当 updated_at 会让一个几分钟前在网页端留下的旧位置压过刚刚在应用内
+    看到的位置(应用不回写 B 站,服务端位置因此一直不变)。所以按值去重:
+    值没变就沿用首次观测时刻,值变了才把这次观测当作「上游更新了」。
+    """
+    try:
+        with _progress_lock:
+            store = _read_progress_store()
+            accounts = store.get("accounts")
+            if not isinstance(accounts, dict):
+                accounts = {}
+            items, server = _bucket_maps(accounts.get(account_key))
+            server[entry_key] = {"position": round(position, 1),
+                                 "updated_at": int(observed_at)}
+            server = _trim_map(
+                server, keep=PROGRESS_MAX_ENTRIES,
+                stamp=lambda raw: (_coerce_observed(raw) or {}).get("updated_at", 0))
+            accounts[account_key] = {"items": items, "server": server}
+            storage.write_json(
+                PROGRESS_FILE,
+                {"version": PROGRESS_VERSION, "accounts": accounts})
+    except Exception:
+        # 观测记录是旁路:写不进去最多让下一次比较偏保守,不影响播放。
+        log.warning("记录服务端播放进度失败(不影响播放)", exc_info=True)
+
+
+def _payload_duration(payload) -> float:
+    try:
+        duration = float((payload or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return duration if math.isfinite(duration) and duration > 0 else 0.0
+
+
+def _payload_watch(payload) -> Optional[dict]:
+    """解析缓存里夹带的服务端进度(playurl 的 last_play_time)。
+
+    超过 PARSE_TTL_SECONDS 的进度视为过期:解析结果命中缓存时它可能是
+    十分钟前取到的,旧的进度不该压过刚发生的事实。
+    """
+    watch = (payload or {}).get("watch") if isinstance(payload, dict) else None
+    if not isinstance(watch, dict):
+        return None
+    try:
+        position = float(watch.get("position"))
+        fetched_at = int(watch.get("fetched_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(position) or position <= 0:
+        return None
+    if time.time() - fetched_at > PARSE_TTL_SECONDS:
+        return None
+    return {"position": position, "fetched_at": fetched_at}
+
+
+def _watch_from_playurl(playurl, cid: int, page: int = 1) -> Optional[dict]:
+    """从 playurl 响应里取出「当前账号对这个分 P 的播放进度」。
+
+    B 站字段 last_play_time 的单位是毫秒(探针实测 18000 ⇔ 观看历史 18 秒),
+    last_play_cid 指向进度所属的分 P——不匹配(用户上次看的是别的 P)就
+    忽略,别把上一集的进度套到这一集。第 2 P 及以后缺 last_play_cid 时
+    无法判断归属,宁可不续播。取不到返回 None,调用方静默降级。
+    """
+    if not isinstance(playurl, dict):
+        return None
+    raw = playurl.get("last_play_time")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw) or raw <= 0:
+        return None
+    last_cid = playurl.get("last_play_cid")
+    if last_cid:
+        try:
+            if int(last_cid) != int(cid):
+                return None
+        except (TypeError, ValueError):
+            return None
+    elif page > 1:
+        return None
+    return {"position": raw / 1000.0, "cid": int(cid or 0),
+            "fetched_at": int(time.time())}
+
+
+def resume_info(url: str, payload=None, *, context=None) -> dict:
+    """计算起播位置:服务端进度与本机进度中 updated_at 较新者。
+
+    返回始终是结构化字段(取不到就是 position=0),调用方可以直接拼进响应。
+    阈值:不足 1% 或超过 95% 从头——刚打开就关掉、以及看到片尾,都不值得跳。
+    """
+    duration = _payload_duration(payload)
+    result = {"position": 0.0, "duration": round(duration, 1),
+              "updated_at": 0, "source": ""}
+    try:
+        pair = _video_progress_key(url)
+        if pair is None:
+            return result
+        bvid, page = pair
+        entry_key = _progress_entry_key(bvid, page)
+        if context is None:
+            context = bilibili_auth.get_auth_context()
+        account_key = _account_key_of(context)
+        items, observed_map = _account_maps(account_key)
+        candidates = []
+        record = _coerce_record(items.get(entry_key))
+        if record and record["position"] > 0:
+            if duration <= 0 and record["duration"] > 0:
+                duration = record["duration"]
+            candidates.append((record["updated_at"], "local", record["position"]))
+        watch = _payload_watch(payload)
+        if watch:
+            observed = _coerce_observed(observed_map.get(entry_key))
+            if observed and abs(observed["position"] - watch["position"]) < 0.5:
+                # 上游位置没变:它是在首次观测的那一刻(或更早)留下的,
+                # 不能因为这次重新解析就当成「刚更新」。
+                server_updated_at = observed["updated_at"]
+            else:
+                server_updated_at = watch["fetched_at"]
+                if account_key:
+                    _record_server_seen(account_key, entry_key,
+                                        watch["position"], watch["fetched_at"])
+            candidates.append((server_updated_at, "server", watch["position"]))
+        if not candidates:
+            return {**result, "duration": round(duration, 1)}
+        updated_at, source, position = max(candidates, key=lambda item: item[0])
+        if position <= 0:
+            return {**result, "duration": round(duration, 1)}
+        if duration > 0:
+            ratio = position / duration
+            if ratio < PROGRESS_MIN_RATIO or ratio > PROGRESS_MAX_RATIO:
+                # 记下来源但位置归零:前端据此知道「这条记录已看到片尾」。
+                return {"position": 0.0, "duration": round(duration, 1),
+                        "updated_at": int(updated_at), "source": source}
+        return {"position": round(position, 1), "duration": round(duration, 1),
+                "updated_at": int(updated_at), "source": source}
+    except Exception:
+        # 进度是旁路:任何异常都退回「从头播」,不能影响解析本身。
+        log.warning("计算续播位置失败,按从头播放处理", exc_info=True)
+        return result
+
+
+def save_progress(url: str, position, duration=0.0, *, context=None) -> dict:
+    """记录一条应用内播放进度(本机,按账号分桶)。
+
+    返回 ``{"saved": bool, "reason": str?}``;失败不抛异常——保存进度只是
+    旁路,不能让播放报错。容量按 LRU 截断:每个账号最多 PROGRESS_MAX_ENTRIES
+    条,按 updated_at 从旧到新丢弃。
+    """
+    try:
+        pair = _video_progress_key(url)
+        if pair is None:
+            return {"saved": False, "reason": "unsupported_url"}
+        try:
+            seconds = float(position)
+        except (TypeError, ValueError):
+            return {"saved": False, "reason": "invalid_position"}
+        if not math.isfinite(seconds) or seconds < 0:
+            return {"saved": False, "reason": "invalid_position"}
+        try:
+            total = float(duration or 0)
+        except (TypeError, ValueError):
+            total = 0.0
+        if not math.isfinite(total) or total < 0:
+            total = 0.0
+        if context is None:
+            context = bilibili_auth.get_auth_context()
+        account_key = _account_key_of(context)
+        if not account_key:
+            return {"saved": False, "reason": "no_auth_context"}
+        entry_key = _progress_entry_key(*pair)
+        now = int(time.time())
+        with _progress_lock:
+            store = _read_progress_store()
+            accounts = store.get("accounts")
+            if not isinstance(accounts, dict):
+                accounts = {}
+            items, server = _bucket_maps(accounts.get(account_key))
+            items[entry_key] = {
+                "position": round(seconds, 1),
+                "duration": round(total, 1),
+                "updated_at": now,
+            }
+            items = _trim_map(
+                items, keep=PROGRESS_MAX_ENTRIES,
+                stamp=lambda raw: (_coerce_record(raw) or {}).get("updated_at", 0))
+            accounts[account_key] = {"items": items, "server": server}
+            ok = storage.write_json(
+                PROGRESS_FILE,
+                {"version": PROGRESS_VERSION, "accounts": accounts})
+        if not ok:
+            log.warning("播放进度保存失败(不影响播放)")
+        return {"saved": bool(ok)}
+    except Exception:
+        log.warning("播放进度保存异常(不影响播放)", exc_info=True)
+        return {"saved": False, "reason": "error"}
 
 
 # token 化流代理只回源 B 站自家 CDN(2026-11-23 审查,遗留项 21)。
@@ -396,13 +733,20 @@ def _resolve_via_api_with_context(url: str, context) -> Optional[dict]:
                 best_audio.get("baseUrl") or best_audio.get("base_url") or "",
                 headers, context=context, source=url, track={"kind": "audio"})
 
-        return {
+        payload = {
             "ok": True,
             "duration": part.get("duration") or view.get("duration") or 0,
             "title": view.get("title") or "",
             "qualities": qualities,
             "audio": audio_token,
         }
+        # PROD-05:playurl 的响应本来就带账号播放进度(last_play_time,
+        # 毫秒),随现有解析请求一起回来,不新增上游调用。取不到就不带
+        # watch 字段,路由据此静默降级到本机记录或从头。
+        watch = _watch_from_playurl(playurl, cid, page)
+        if watch:
+            payload["watch"] = watch
+        return payload
     except StreamHostNotAllowedError:
         raise
     except bilibili_auth.AuthContextChangedError:

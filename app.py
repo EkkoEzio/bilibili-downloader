@@ -1567,7 +1567,47 @@ def online_qualities():
         return _json_error(str(exc), 502, "stream_host_not_allowed")
     if not payload.get("qualities"):
         return _json_error("没有解析到可播放的清晰度", 502, "no_stream")
-    return jsonify(payload)
+    # PROD-05:续播位置搭在既有响应里,前端不必再发一次请求。服务端进度
+    # 来自 playurl 响应(不新增上游调用),本机进度按账号分桶;两者都取不到
+    # 或计算失败时回 position=0,绝不让续播把正常播放弄失败。
+    try:
+        resume = online.resume_info(url, payload)
+    except Exception:
+        log.exception("计算续播位置失败,按从头播放处理")
+        resume = {"position": 0.0, "duration": 0.0, "updated_at": 0, "source": ""}
+    body = {key: value for key, value in payload.items() if key != "watch"}
+    body["resume"] = resume
+    return jsonify(body)
+
+
+# 单条进度记录的位置/时长上限(秒):10^7 秒 ≈ 115 天,足够容纳任何视频,
+# 只用于挡住明显伪造的超大数值。
+_MAX_PLAY_SECONDS = 10 ** 7
+
+
+@app.route("/api/online/progress", methods=["POST"])
+@api_errors
+def online_progress():
+    """记录一条在线播放进度(本机,按账号分桶)。
+
+    保存是旁路:进度写不进去也回 200 + ``saved=false``,不让播放因为
+    记录进度而报错。不向 B 站回写、不发心跳(产品边界,见 PROD-05)。
+    """
+    body = _json_object()
+    url = _string(body.get("url"), "url", required=True,
+                  max_length=_MAX_URL_LENGTH)
+    if not online.input_url_allowed(url):
+        raise ApiError(400, "invalid_field", "只支持 B 站视频链接", field="url")
+    position = _number(body.get("position"), "position", minimum=0,
+                       maximum=_MAX_PLAY_SECONDS)
+    duration = _number(body.get("duration"), "duration", default=0, minimum=0,
+                       maximum=_MAX_PLAY_SECONDS)
+    try:
+        result = online.save_progress(url, position, duration)
+    except Exception:
+        log.exception("保存播放进度异常(不影响播放)")
+        result = {"saved": False, "reason": "error"}
+    return jsonify({"ok": True, **result})
 
 
 @app.route("/online/stream/<token>")

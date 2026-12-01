@@ -46,7 +46,7 @@ update_when: 增删上游端点、改 governor 分类、改触发时机或频率
 | UC-03 | `https://api.bilibili.com/x/v2/history` | `bilibili_api.fetch_history` | `default` | 打开「观看历史」页 | 每页 1 次；网络异常重试最多 3 次（退避 1s/2s） | 低 | 无缓存 |
 | UC-04 | `https://api.bilibili.com/x/v2/history/toview` | `bilibili_api.fetch_watchlater` | `default` | 打开「稍后再看」页 | 每页 1 次 | 低 | 响应落页面缓存 |
 | UC-05 | `https://api.bilibili.com/x/web-interface/view` | `bilibili_api.fetch_video_view` | `default` | 在线播放直连快速路径第 1 步；批量解析的纯 BV 轻路径 | 每次解析 1 次；在线解析缓存 10 分钟内命中则 0 次 | 中 | 失败返回 None，由调用方回落 yt-dlp |
-| UC-06 | `https://api.bilibili.com/x/player/playurl` | `bilibili_api.fetch_playurl` | `default` | 在线播放直连快速路径第 2 步 | 同 UC-05：每次解析 1 次 | 中 | 未签名端点对登录态仍生效；取回 DASH 直链 |
+| UC-06 | `https://api.bilibili.com/x/player/playurl` | `bilibili_api.fetch_playurl` | `default` | 在线播放直连快速路径第 2 步 | 同 UC-05：每次解析 1 次 | 中 | 未签名端点对登录态仍生效；取回 DASH 直链。响应里的 `last_play_time`（毫秒）/`last_play_cid` 被 PROD-05 用作账号播放进度，**不新增调用点**（见 §5.5） |
 | UC-07 | `https://api.bilibili.com/x/v3/fav/folder/created/list-all` | `bilibili_api.fetch_fav_folders` | `default` | 打开「我的收藏」页；收藏夹封面拼图 | 每动作 1 次 + 前置 nav 1 次（UC-01） | 低 | 响应落页面缓存 |
 | UC-08 | `https://api.bilibili.com/x/v3/fav/resource/list` | `bilibili_api.fetch_fav_folder_covers` | `default` | 收藏夹卡拼图封面兜底（列表接口 cover 常为空） | **每个收藏夹 1 次**，夹间 0.3s；夹数 N → N 次 | 中 | 进程内 10 分钟缓存；单夹失败不影响其他夹，但 412/429 上抛 |
 | UC-09 | `https://api.bilibili.com/x/web-interface/nav` | `bilibili_api._WbiSigner._fetch_key` | `auth` | 首次 WBI 签名（关注动态 / 搜索 / 首页推荐 / UP 投稿）或 key 的 30 分钟 TTL 到期 | 每认证上下文 ≤1 次/30 分钟；上游报签名失配时强刷 1 次 | 中 | key 按认证上下文缓存 |
@@ -151,6 +151,28 @@ update_when: 增删上游端点、改 governor 分类、改触发时机或频率
 - 词表必须与前端实现同源：`player.js` 的 `PARSE_REASONS` = `hover`（鼠标悬停播放键）/ `warm`（渲染后静默预热）/ `play`（用户点播放）/ `recover`（断流自动恢复）。
 
 当前状态：前端已带 `reason`（`static/js/player.js` 的 `parseUrl`）；服务端路由 `/api/online/qualities` 尚未读取该参数——参数已经在访问日志里，聚合 `?reason=` 即可统计，但**后端把它落进结构化日志属于另一处改动**，见 §6。
+
+### 5.5 已登记用例：在线播放续播复用 UC-06 的响应字段（PROD-05，2026-12-01）
+
+**结论：不新增调用点，上游调用总数仍是 29。** 2026-12-01 探针实测（两次脚本，合计 6 次上游调用）确认：`/x/player/playurl` 的 `data` 里本来就带 `last_play_time` 与 `last_play_cid`；同名字段在 `/x/player/wbi/v2` 里实测为 `last_play_time=18000`，与 `/x/v2/history` 里同一条视频的 `progress=18`（秒）一致，即**毫秒**口径。探针试过的 `/x/v2/history/cursor` 返回不可用（空响应），`/x/player/wbi/v2` 虽然也带该字段、但需要 WBI 签名，**没有采用**——现有 playurl 已经满足，不再多打一个请求。
+
+按 §5.1 七问：
+
+| # | 问题 | 答案 |
+|---|---|---|
+| 1 | 打哪个端点 | 无新增；复用 UC-06 `https://api.bilibili.com/x/player/playurl`（`bilibili_api.fetch_playurl`） |
+| 2 | 一次用户动作打几次 | **0 次额外**。解析次数不变：每次解析 1 次 playurl（缓存 10 分钟内命中则 0）；悬停/静默预热/点击/断流恢复共同的口径不变 |
+| 3 | governor 分类 | 沿用 UC-06 的 `default`（单视频账号内只读，与 view/playurl 同级，不是 `sensitive`） |
+| 4 | 缓存 | 不新增缓存。派生进度随解析缓存走（键 = 认证上下文 + URL，TTL 10 分钟），并带 `fetched_at`；超过 10 分钟的进度视为过期，`online._payload_watch` 不采信 |
+| 5 | 失败时用户看到什么 | 什么都不看到：静默降级到本机记录或从头。`/api/online/qualities` 仍 200，`resume.position=0` |
+| 6 | 失败能否降级、降级是否再打上游 | 能；降级到 `data/play-progress.json` 的本机记录（按账号安全键分桶）或从头，**0 额外上游请求** |
+| 7 | 会不会放大已有调用 | 不会。没有新请求，不进入签名重试、403 重签、分页链路；静默预热的 6 次解析上界不变 |
+
+附加检查：没有新的 URL 参数（凭据/账号指纹不进上游）；没有新请求所以不涉及 governor 与 timeout；风控码仍由 `_safe_json` 里的 `governor.note_api_code` 上报；没有新增打点参数；调用点清单无需新增 UC 行，仅在 UC-06 备注登记字段用途。
+
+上游的 `last_play_time` **只有位置、没有时间戳**。续播的「较新者」比较因此按值去重：同一位置值首次被观测到的时刻就是它的 `updated_at`，值不变不刷新，值变了才当成「上游刚更新」。否则每次重新解析都会把几分钟前的网页进度刷成「刚刚」，反过来压过应用内刚看到的位置（应用不回写 B 站，服务端位置一直不变）。这条观测记录与播放进度一起落在 `data/play-progress.json`，仍然是 0 上游请求。
+
+新增的**本机**读写只有一处：`POST /api/online/progress` 把播放位置写进 `data/play-progress.json`（每个账号 300 条 LRU）。它不访问 B 站，不计数；不向 B 站回写进度、不发心跳。
 
 ## 6. 后续（不在本包内）
 

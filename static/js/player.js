@@ -19,6 +19,12 @@ const SPEED_KEY = 'bd_play_speed';
 const VOLUME_KEY = 'bd_play_volume';
 const SAVE_INTERVAL_MS = 5000;
 const RESUME_MIN_SECONDS = 15;
+/* 在线续播(PROD-05,2026-12-01):
+   · 服务端给的续播位置再过一遍 1%/95% 阈值——前端可能复用了预热缓存里的
+     qualities 响应,那份 resume 是当时算的(位置可能已变,但阈值口径稳定);
+   · 前台保存到本机的进度至少 1 秒才记,避免刚打开就关掉把上一次的位置
+     覆盖成 0。 */
+const ONLINE_SAVE_MIN_SECONDS = 1;
 // 倍速档位:平铺成胶囊,点一下就切(不用滑条来回挪)
 const SPEEDS = { steps: [0.5, 0.75, 1, 1.25, 1.5, 2], fallback: 1 };
 /* 音画偏差纠偏分两档(2026-11-24 播放卡顿复盘):
@@ -67,6 +73,12 @@ let onlineState = { qualities: [], index: 0, audioToken: '' };
 let onlineUrl = '';          // 在线播放的原始链接:断流自恢复时重新解析用
 let onlineMeta = {};         // 打开播放器时的卡片元信息,恢复时还原标题
 let onlineRecoverLeft = 0;   // 剩余自动恢复次数,起播成功即回满
+/* 续播(PROD-05):服务端在 qualities 响应里搭了 resume 字段。位置只在
+   「本次会话第一次 metadata 就绪」时应用一次;用户一旦自己拖动/按键跳转
+   (onlineUserSeeked),就再也不抢。 */
+let onlineResumeAt = 0;
+let onlineResumeApplied = false;
+let onlineUserSeeked = false;
 /* 恢复冷却(2026-11-30 TECH-10):记录最近的恢复时刻,窗口内超次数就停手。
    onplay 回满的是 onlineRecoverLeft(连续断流的次数),冷却看的是这个
    时间窗——两者并存,回满不等于绕过冷却。 */
@@ -161,6 +173,49 @@ function readPosition(taskId) {
 function savePosition(taskId, seconds) {
   if (!taskId || !Number.isFinite(seconds) || seconds < 3) return;
   writeNumber(POS_PREFIX + taskId, Math.floor(seconds));
+}
+
+/* 服务端给的续播位置再过一遍阈值:前端可能复用了预热缓存里的 qualities
+   响应,那份 resume 是当时算的。不足 1% / 超过 95% 从头(与后端同一口径)。
+   不要按 updated_at 判断新鲜度:服务端进度没有时间戳,它的 updated_at 是
+   「首次观测到这个位置值」的时刻,可能很久以前——那不代表位置无效。 */
+function resumeSeconds(payload) {
+  const resume = payload && payload.resume;
+  if (!resume || typeof resume !== 'object') return 0;
+  const position = Number(resume.position);
+  if (!Number.isFinite(position) || position <= 0) return 0;
+  const duration = Number(resume.duration);
+  if (Number.isFinite(duration) && duration > 0) {
+    const ratio = position / duration;
+    if (ratio < 0.01 || ratio > 0.95) return 0;
+  }
+  return position;
+}
+
+/* 在线播放进度回报(本机按账号分桶,服务端只记录、不回写 B 站)。
+   节流由调用方(ontimeupdate 的 lastSaveAt)保证;pause / 关闭时额外存一次。
+   关闭路径用 keepalive,保证页面卸载时请求也能发出去。失败静默。 */
+function saveOnlineProgress({ keepalive = false } = {}) {
+  if (currentMode !== 'online' || !onlineUrl) return;
+  const v = video();
+  if (!v) return;
+  const position = Number(v.currentTime);
+  if (!Number.isFinite(position) || position < ONLINE_SAVE_MIN_SECONDS) return;
+  const duration = Number(v.duration);
+  const body = JSON.stringify({
+    url: onlineUrl,
+    position: Math.round(position * 10) / 10,
+    duration: Number.isFinite(duration) && duration > 0
+      ? Math.round(duration * 10) / 10 : 0,
+  });
+  try {
+    fetch('/api/online/progress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive,
+    }).catch(() => {});
+  } catch (error) { /* 进度保存失败不影响播放 */ }
 }
 
 function setTip(text) {
@@ -492,6 +547,8 @@ function wireVideoEvents() {
     setPlayIcon(false);
     const a = audio();
     if (a && !a.hidden) a.pause();
+    // 暂停即存:用户可能就此关掉页面,不能等下一个 5 秒节流点
+    if (currentMode === 'online') saveOnlineProgress();
   };
   v.onerror = () => {
     // 在线流断了(token 过期/上游断开)时浏览器只会无声停住,看起来像「自动暂停」;
@@ -510,6 +567,7 @@ function wireVideoEvents() {
     if (now - lastSaveAt < SAVE_INTERVAL_MS) return;
     lastSaveAt = now;
     if (currentMode === 'local') savePosition(currentId, v.currentTime);
+    else if (currentMode === 'online') saveOnlineProgress();
   };
   v.onloadedmetadata = () => {
     setTimeLabel(v.currentTime, v.duration);
@@ -737,6 +795,16 @@ function playOnlineAt(index, { keepTime = true, autoplay = true } = {}) {
     v.removeEventListener('loadedmetadata', onReady);
     if (resumeAt > 0.5) {
       try { v.currentTime = resumeAt; } catch (error) { /* 忽略 */ }
+    } else if (!onlineResumeApplied && !onlineUserSeeked && onlineResumeAt > 0.5) {
+      // 续播只应用一次,且走与快捷键/拖动相同的绝对位置入口(seekTo),
+      // 音轨、进度条、时间标签的同步逻辑不另写一份。用户一旦自己跳过,
+      // 之后的 metadata(换档/断流恢复)不再强行拉回旧位置。
+      onlineResumeApplied = true;
+      seekTo(onlineResumeAt);
+      const label = (onlineState.qualities[index] || {}).label || '';
+      setTip(label
+        ? `${label} · 从 ${formatDuration(onlineResumeAt)} 继续播放`
+        : `从 ${formatDuration(onlineResumeAt)} 继续播放`);
     }
     syncAudioToVideo();
     if (autoplay) attemptOnlinePlay();
@@ -806,6 +874,13 @@ export function openOnlinePlayer(url, meta = {}) {
   const v = video();
   if (!bv || !v) return;
 
+  // 已经开着一个在线视频就换台:先把上一台的位置存下来(不经 close,
+  // 否则会把弹层关掉),并丢掉它的预热条目,下次打开才拿得到新进度。
+  if (isOpen() && currentMode === 'online') {
+    saveOnlineProgress();
+    if (onlineUrl) prefetched.delete(onlineUrl);
+  }
+
   const seq = ++onlineSessionSeq;
   if (onlineSessionAbort) { try { onlineSessionAbort.abort(); } catch (error) {} }
   onlineSessionAbort = new AbortController();
@@ -817,6 +892,9 @@ export function openOnlinePlayer(url, meta = {}) {
   onlineMeta = meta;
   onlineRecoverLeft = RECOVER_BUDGET;
   recoverTimestamps = [];   // 新会话重新起算恢复冷却窗口
+  onlineResumeAt = 0;
+  onlineResumeApplied = false;
+  onlineUserSeeked = false;
   buildSpeedSegs();
   setMode('online');
   setHeader(meta);
@@ -851,6 +929,10 @@ export function openOnlinePlayer(url, meta = {}) {
     }
     fillQualities(payload, meta);
     const index = onlineState.index;
+    // 续播位置在 metadata 就绪后再 seek(见 playOnlineAt);先记下来。
+    onlineResumeAt = resumeSeconds(payload);
+    onlineResumeApplied = false;
+    onlineUserSeeked = false;
     // 顶部提示当前档;档位不再跨会话记忆,每次起播默认最高(2026-11-18 用户要求)
     const chosen = onlineState.qualities[index];
     const label = chosen ? chosen.label : '';
@@ -908,6 +990,8 @@ export function closeLocalPlayer() {
   detachLocalErrorHandler();
   if (v) {
     if (currentMode === 'local') savePosition(currentId, v.currentTime);
+    // 在线进度走服务端本机记录;关闭时 keepalive,别让卸载把请求掐掉
+    if (currentMode === 'online') saveOnlineProgress({ keepalive: true });
     v.pause();
     v.removeAttribute('src');
     v.load();            // 断开流,别让浏览器继续占着连接
@@ -928,10 +1012,16 @@ export function closeLocalPlayer() {
   currentId = '';
   currentMode = '';
   onlineState = { qualities: [], index: 0, audioToken: '' };
+  // 下次打开要拿到最新的续播位置:预热缓存里的 resume 是打开前算的,
+  // 本次会话刚写入的进度不在里面(重新请求会命中服务端解析缓存,很便宜)。
+  if (onlineUrl) prefetched.delete(onlineUrl);
   onlineUrl = '';
   onlineMeta = {};
   onlineRecoverLeft = 0;
   recoverTimestamps = [];
+  onlineResumeAt = 0;
+  onlineResumeApplied = false;
+  onlineUserSeeked = false;
   endScrubbing();
   // 会话终结:在途解析请求中止,代号递增让迟到响应全部作废;残留的
   // loadedmetadata 监听一并摘掉(2026-11-23 审查,遗留项 24)。
@@ -1305,6 +1395,7 @@ function nudgeVolume(delta) {
 function seekToPercent(digit) {
   const v = video();
   if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+  onlineUserSeeked = true;
   seekTo(v.duration * (Number(digit) / 10));
 }
 
@@ -1312,6 +1403,7 @@ function seekToPercent(digit) {
 function seekBy(seconds) {
   const v = video();
   if (!v || !Number.isFinite(v.currentTime)) return;
+  onlineUserSeeked = true;   // 用户自己跳了,续播不许再抢
   seekTo(Number(v.currentTime) + Number(seconds));
 }
 
@@ -1448,6 +1540,7 @@ document.addEventListener('input', (event) => {
     if (!v || !Number.isFinite(v.duration)) return;
     // 拖动中:置标志,让 timeupdate 的回写绕开滑块
     markScrubbing();
+    onlineUserSeeked = true;   // 用户已经自己定位,续播不再强行跳
     const ratio = Number(target.value) / 1000;
     v.currentTime = ratio * v.duration;
     const a = audio();
