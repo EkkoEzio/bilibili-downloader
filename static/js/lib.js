@@ -482,16 +482,24 @@ export function renderListSkeleton() {
 }
 
 /* ---------- 空态 / 加载态（唯一实现） ----------
-   各页面只传文案与重试动作；class、图标和按钮结构统一在这里。 */
-export function emptyStateHtml(message, { retry = '', retryId = '', dataLibRetry = false } = {}) {
+   各页面只传文案与重试动作；class、图标和按钮结构统一在这里。
+   clearSearch=true 时给「清空搜索」:站内搜索 0 结果时原来的「重试」会
+   重载推荐流/订阅清单,把搜索结果冲掉——这里复用 search.js 已委托的
+   data-search-exit 控件(清空输入并退出搜索态,页面自己的 exit 负责还原列表),
+   不新造样式。 */
+export function emptyStateHtml(message, { retry = '', retryId = '', dataLibRetry = false,
+                                         clearSearch = false } = {}) {
   let attrs = '';
   if (retry) attrs += ` onclick="${retry}"`;
   if (retryId) attrs += ` data-id="${escapeAttr(retryId)}"`;
   if (dataLibRetry) attrs += ' data-lib-retry';
-  const retryHtml = (retry || dataLibRetry)
-    ? `<br><button class="ghost"${attrs}>${icon('refresh')} 重试</button>`
-    : '';
-  return `<div class="empty">${message}${retryHtml}</div>`;
+  let actionHtml = '';
+  if (clearSearch) {
+    actionHtml = '<br><button class="ghost" type="button" data-search-exit>清空搜索</button>';
+  } else if (retry || dataLibRetry) {
+    actionHtml = `<br><button class="ghost"${attrs}>${icon('refresh')} 重试</button>`;
+  }
+  return `<div class="empty">${message}${actionHtml}</div>`;
 }
 
 export function loadingStateHtml(text) {
@@ -524,7 +532,12 @@ export function renderLibList(pairs, container, options = {}) {
     const q = getLibSearchQuery();
     const hint = ctrl.emptyHint ? ctrl.emptyHint(q)
       : (q ? '没有匹配结果（试试其他关键词）' : '暂无内容（可能 B 站限流或账号无数据）');
-    if (ctrl.emptyRetry === false) {
+    if (isSearchMode(state.mode)) {
+      /* 站内搜索 0 结果:原「重试」调的是页面 retry(首页会重载推荐流),
+         点一下就把搜索结果冲掉了。给「清空搜索」退出搜索并让页面 exit
+         还原列表;按钮复用 search.js 的 data-search-exit 委托。 */
+      container.innerHTML = emptyStateHtml(hint, { clearSearch: true });
+    } else if (ctrl.emptyRetry === false) {
       container.innerHTML = emptyStateHtml(hint);
     } else {
       container.innerHTML = emptyStateHtml(hint, { dataLibRetry: true });

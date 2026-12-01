@@ -28,6 +28,13 @@ import './follow.js';
 /* 搜索栏:回车搜全站,自己挂输入/回车/Esc。 */
 import './search.js';
 
+/* ---------- 首帧主题(同步,不等网络) ----------
+   PROD-15:init() 里的主题原先排在 settings.loadConfig() 与 /api/config
+   两次串行请求之后,暗色用户开屏先看到亮色再跳暗色。模块脚本在 DOM
+   解析后执行,这里先按 localStorage 的本机记忆落地;配置回来后由
+   init() 再校正。放在桥与 init 之前,越早越好。 */
+theme.primeTheme();
+
 /* ---------- 全局桥(内联 onclick 兼容) ---------- */
 Object.assign(window, {
   // 框架/列表公共
@@ -139,12 +146,15 @@ syncStaticButtonLabels();
 
 /* ---------- 启动 ---------- */
 (async function init() {
-  await settings.loadConfig();
-  settings.refreshAppExitRow();   // 桌面版才显示「退出应用」
-  const stored = localStorage.getItem('bd_theme');
+  /* 一次 /api/config 同时供下载目录与主题校正。原先 settings.loadConfig()
+     自己打一次、这里再打一次拿 theme,两次串行请求既重复又推迟首屏主题;
+     settings.loadConfig() 不返回配置体,所以把这一次请求提到这里复用。 */
   const cfg = await net.getJSON('/api/config').catch(() => null);
-  const t = stored || (cfg && cfg.theme) || 'auto';
-  theme.applyTheme(t);
+  if (cfg && cfg.ok && cfg.download_dir) settings.setDlDir(cfg.download_dir);
+  settings.refreshAppExitRow();   // 桌面版才显示「退出应用」
+  // 本机记忆优先(与设置抽屉一致),没有才用后端配置,最后默认 auto。
+  const stored = localStorage.getItem('bd_theme');
+  theme.applyTheme(stored || (cfg && cfg.theme) || 'auto');
   lib.updateLibViewBtn();
   await login.refreshLogin();
   lib.goPage('home');

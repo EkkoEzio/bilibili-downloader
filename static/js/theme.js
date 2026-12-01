@@ -2,17 +2,59 @@
 import { icon } from './icons.js';
 import { postJSON } from './net.js';
 
-export function applyTheme(theme) {
-  if (theme === 'auto') {
-    document.body.classList.remove('dark');
-    const sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    if (sysDark) document.body.classList.add('dark');
-  } else if (theme === 'dark') {
-    document.body.classList.add('dark');
+const THEME_KEY = 'bd_theme';     // 与 settings.js / toggleTheme 共用同一个键
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+
+let _current = null;      // 最近一次应用的逻辑主题:light / dark / auto
+let _systemBound = false; // auto 的 change 监听只注册一次
+
+function systemPrefersDark() {
+  return !!(window.matchMedia && window.matchMedia(DARK_QUERY).matches);
+}
+
+/* auto = 跟随系统。监听只注册一次(applyTheme 会被反复调用,重复注册会让
+   一次系统切换执行多遍),系统切换时只有当前仍是 auto 才改外观——用户
+   显式选了 light/dark,系统换了他也不该被拽走。切回 auto 由 applyTheme
+   当场按系统值应用,不必等下一次 change。 */
+function watchSystemTheme() {
+  if (_systemBound || typeof window.matchMedia !== 'function') return;
+  const query = window.matchMedia(DARK_QUERY);
+  const onChange = () => {
+    if (_current !== 'auto') return;
+    document.body.classList.toggle('dark', query.matches);
+    syncThemeBtn();
+  };
+  if (typeof query.addEventListener === 'function') {
+    query.addEventListener('change', onChange);
+  } else if (typeof query.addListener === 'function') {
+    query.addListener(onChange);      // 旧 Safari 只有 addListener
   } else {
-    document.body.classList.remove('dark');
+    return;
+  }
+  _systemBound = true;
+}
+
+export function applyTheme(theme) {
+  _current = theme === 'light' || theme === 'dark' ? theme : 'auto';
+  if (_current === 'auto') {
+    document.body.classList.toggle('dark', systemPrefersDark());
+    watchSystemTheme();
+  } else {
+    document.body.classList.toggle('dark', _current === 'dark');
   }
   syncThemeBtn();
+}
+
+/* 首帧主题:模块加载时同步读本机记忆应用一次,不等任何网络请求。
+   app.js 的 init() 原先要等 settings.loadConfig() 与 /api/config 两次串行
+   请求才应用主题,这段时间页面停在亮色——暗色用户会看到开屏闪白。
+   配置回来后由 init() 再按配置校正(存储值优先,与设置抽屉同一优先级)。
+   存储值缺失/不可用一律按 auto(跟随系统)。 */
+export function primeTheme() {
+  let stored = null;
+  try { stored = localStorage.getItem(THEME_KEY); } catch (error) { stored = null; }
+  applyTheme(stored);
+  return _current;
 }
 
 /* 顶栏昼夜按钮跟随当前实际状态:暗色亮太阳(点击回亮色),亮色亮月亮(点击进暗色)

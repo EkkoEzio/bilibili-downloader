@@ -148,7 +148,12 @@ function renderFolders() {
       : (all.length ? `共 ${all.length} 个收藏夹` : '');
   }
   if (list.length === 0) {
-    box.innerHTML = emptyStateHtml(q ? '没有匹配的收藏夹（试试其他关键词）' : '暂无收藏夹');
+    // 空态按文案规范给「为什么空 + 下一步」:没有收藏夹时告诉用户去哪儿建,
+    // 已登录仍为空(接口异常/风控)用页面已有的 favLoadFolders 重试。
+    box.innerHTML = q
+      ? emptyStateHtml('没有匹配的收藏夹（试试其他关键词）')
+      : emptyStateHtml('还没有收藏夹。在 B 站网页端创建收藏夹后再刷新；已登录仍为空可重试',
+                       { retry: 'favLoadFolders()' });
     return;
   }
   box.innerHTML = state.view === 'grid'
