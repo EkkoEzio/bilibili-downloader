@@ -38,6 +38,7 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 | `bad_request` / `invalid_field` / `missing_field` | 400 | 参数缺失/类型/范围错误 |
 | `too_many_items` | 400 | 批量/播放列表超过 100 |
 | `invalid_state` | 400 | 当前任务状态不允许该操作 |
+| `insufficient_disk` | 409 | 下载目录剩余空间不足（文案含需要约 X、剩余 Y） |
 | `empty_collection` | 400 | 合集为空，拒绝建立基线 |
 | `collection_too_large` | 400 | 合集条目超过 500 条去重上限（文案含条数/上限/下一步） |
 | `collection_page_limit` | 400 | 合集/收藏夹翻页读不完，未建立订阅 |
@@ -101,7 +102,8 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 |---|---|---|---|
 | POST | `/api/parse` | `{url}` | `{ok, info, logged_in}`；`info` 含 title/thumbnail/uploader/duration/formats |
 | POST | `/api/parse-part` | `{url, page}` | `{ok, info}`；多 P 选具体 P 后取格式 |
-| POST | `/api/download` | `{url, label?, page?, uploader_mid?}` | `{ok, task_id}`；重复 409 `duplicate_task` |
+| POST | `/api/download` | `{url, label?, page?, uploader_mid?, estimated_mb?}` | `{ok, task_id, disk_warning?}`；重复 409 `duplicate_task`；缓存估算超剩余空间 409 `insufficient_disk`（`needed_mb`/`free_mb`，不建任务） |
+| GET | `/api/disk-space` | — | `{ok, available, free_bytes?, total_bytes?}`；无路径；200 + `available:false` 表示探测失败（前端静默隐藏） |
 | POST | `/api/batch/parse` | `{url}` 或 `{urls:[]}` | 单 URL：`{items, title}`；多 URL：`{items}`；单项解析失败以 `{title:"(解析失败…)", url, error}` 占位，不中断整批；累计 >100 → 400 |
 | POST | `/api/batch/download` | `{items:[{url,title?,page?,thumbnail?,uploader?,uploader_mid?,duration?,bvid?,source?,auto_attempt?}], label?}` | `{ok, task_ids, count}`；items 1–100 |
 | POST | `/api/cancel/<task_id>` | — | `{ok}`；持久化取消意图成功才发布 |
@@ -115,6 +117,7 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 **语义**
 
 - `label` 是档位标签（如 `1080P` / `音频`），与 `url`、`page` 一起构成活跃去重键。
+- `estimated_mb` 是前端提示性估算：仅在服务端解析缓存未命中时用于成功响应的 `disk_warning`，**不参与拒绝**；服务端预检只读 TECH-06 缓存，未命中一律跳过。批量预检只在**全部**条目都有缓存估算时生效。
 - `/api/download` 先做快速预查，最终正确性由 `create_tasks_if_absent` 在持久化锁内原子去重保证。
 - 批量中单项失败不应让整批 500；但「本路由自己的校验错误」必须原样抛出（不能被宽 except 吞掉）。
 

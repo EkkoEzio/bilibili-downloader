@@ -95,9 +95,12 @@ bilibili_auth:   _switch_lock → _session_lock
 | 自动下载 UP 清单 | 100 | 明确失败，不截断 | `up_list.MAX_UPS` |
 | 单 UP 续扫累计项 | 500 | 明确失败，不裁旧项、不推进游标 | `up_list.MAX_SCAN_ITEMS` |
 | 合集订阅 | 100 | 明确失败 | `up_list.MAX_COLLECTIONS` |
+| 分 P 抽查记录 | 每 UP 100 个稿件 / 30 天 | 超出候选集或 30 天未检查即清理；不静默截断 | `up_list.PART_PROBE_MAX` / `PART_PROBE_TTL` |
 | 合集已见集合 | 500 | 首次基线超限拒绝；任意轮当前条目超限该合集本轮失败；存储按 500 滚动截断 | `up_list.COLLECTION_SEEN_MAX` |
 | 收藏夹内容分页 | 26 页 × 20 = 520 | 页数用尽仍有下一页 → 400 `collection_page_limit`（订阅）/ `page_limit_exceeded`（浏览），不返回不完整列表 | `bilibili_api.fetch_fav_content` |
 | 合集内容分页 | 30 页 × 20 = 600 | 同上 | `bilibili_api.fetch_season_content` |
+| 磁盘空间展示缓存 | 8 秒 | 探测失败 `available:false` 静默隐藏；响应不含路径 | `app._DISK_SPACE_CACHE_SECONDS` |
+| 下载中途磁盘下限 | 200 MB（10 秒节流） | 任务 failed「磁盘空间不足」，不重试；探测异常跳过 | `downloader.DISK_MIN_FREE_BYTES` / `DISK_CHECK_INTERVAL_SECONDS` |
 | 等待队列 `queued` | 500 | 整批 409 `task_capacity_exceeded` | `taskstore.MAX_PENDING_TASKS` |
 | 任务历史 | 10,000 | 整批拒绝；启动超限保留原文件并退出 | `taskstore.MAX_TOTAL_TASKS` |
 | `tasks.json` 启动读取 | 64 MiB | 保留原文件并明确退出 | `taskstore.MAX_TASKS_FILE_BYTES` |

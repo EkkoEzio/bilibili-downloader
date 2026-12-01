@@ -45,7 +45,7 @@ update_when: 增删上游端点、改 governor 分类、改触发时机或频率
 | UC-02 | （由调用方传入，见 UC-18…UC-22） | `bilibili_api._paged_get` | `default` | 收藏夹 / 合集 / 关注列表的分页拉取 | 每页 1 次请求，页间固定 0.3s 间隔；关注列表 0.2s | 随被调端点 | 统一分页壳；风控错误按端点原样上抛 |
 | UC-03 | `https://api.bilibili.com/x/v2/history` | `bilibili_api.fetch_history` | `default` | 打开「观看历史」页 | 每页 1 次；网络异常重试最多 3 次（退避 1s/2s） | 低 | 无缓存 |
 | UC-04 | `https://api.bilibili.com/x/v2/history/toview` | `bilibili_api.fetch_watchlater` | `default` | 打开「稍后再看」页 | 每页 1 次 | 低 | 响应落页面缓存 |
-| UC-05 | `https://api.bilibili.com/x/web-interface/view` | `bilibili_api.fetch_video_view` | `default` | 在线播放直连快速路径第 1 步；批量解析的纯 BV 轻路径 | 每次解析 1 次；在线解析缓存 10 分钟内命中则 0 次 | 中 | 失败返回 None，由调用方回落 yt-dlp |
+| UC-05 | `https://api.bilibili.com/x/web-interface/view` | `bilibili_api.fetch_video_view` | `default` | 在线播放直连快速路径第 1 步；批量解析的纯 BV 轻路径；自动追更分 P 抽查 | 每次解析 1 次；在线解析缓存 10 分钟内命中则 0 次；分 P 抽查每轮每 UP ≤1 次（LRU 轮转任务史里下过的稿件） | 中 | 失败返回 None，由调用方回落 yt-dlp；412/429 原样上抛（解析路由翻 429，在线播放回落 yt-dlp） |
 | UC-06 | `https://api.bilibili.com/x/player/playurl` | `bilibili_api.fetch_playurl` | `default` | 在线播放直连快速路径第 2 步 | 同 UC-05：每次解析 1 次 | 中 | 未签名端点对登录态仍生效；取回 DASH 直链。响应里的 `last_play_time`（毫秒）/`last_play_cid` 被 PROD-05 用作账号播放进度，**不新增调用点**（见 §5.5） |
 | UC-07 | `https://api.bilibili.com/x/v3/fav/folder/created/list-all` | `bilibili_api.fetch_fav_folders` | `default` | 打开「我的收藏」页；收藏夹封面拼图 | 每动作 1 次 + 前置 nav 1 次（UC-01） | 低 | 响应落页面缓存 |
 | UC-08 | `https://api.bilibili.com/x/v3/fav/resource/list` | `bilibili_api.fetch_fav_folder_covers` | `default` | 收藏夹卡拼图封面兜底（列表接口 cover 常为空） | **每个收藏夹 1 次**，夹间 0.3s；夹数 N → N 次 | 中 | 进程内 10 分钟缓存；单夹失败不影响其他夹，但 412/429 上抛 |

@@ -141,6 +141,8 @@ start_loop 启动即跑首轮（跑→睡），之后每 config.AUTO_REFRESH_MIN
               ┌ 首页锚点变了 → 冻结 head_repair_until_pn，从第 2 页连续修复
               └ 未跨过旧游标 → 保存 scan 续扫点，不推进 committed 游标
           新条目 → 过滤已下载 → start_batch(source=auto_refresh)
+          分 P 抽查（游标提交之后）：候选 = 该 UP 任务史里的 bvid，LRU 选 1 个
+              → fetch_video_view(1 次/UP/轮) → 首次只记 pages；pages 变大才入队新增分 P
       每个 UP 处理完即提交其游标；全部完成后写本轮状态
   → 释放预约（终态状态写完才释放）
 ```

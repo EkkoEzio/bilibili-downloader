@@ -428,6 +428,7 @@ queued ──► downloading ──► merging ──► done
 - **INV-AR-04**：首页漂移必须做接缝修复（`head_repair_until_pn`），deep 找到末页也要等 head 连续闭合才提交。
 - **INV-AR-05**：只下载账号有权观看的免费内容；限流返回空不动 `last_seen`。
 - **INV-AR-06**：撞上 `UpstreamRateLimitError`（412/429 冷却）时本轮立即短路剩余 UP 与合集，只打一条 WARNING（不按 ERROR 记堆栈）；状态记 `last_rate_limited` 与 `cooldown_until`（epoch 秒），冷却过期后 `get_status` 如实翻回 False/None。游标一概不动。
+- **INV-AR-08**：多 P 分 P 抽查每轮每 UP 至多 1 次 `view`，候选只取该 UP 任务史里的 bvid（LRU 轮转、每 UP ≤100、30 天清理）；首次检查只记 `pages` 不入队，`pages` 变大才入队新增分 P；抽查不推进 / 不回退 committed 游标，失败只记日志（412/429 仍短路整轮）。
 - **INV-AR-07**：调度间隔等待用 `threading.Event.wait`，`config.set_config` 改 `auto_refresh_minutes` 后调用 `auto_refresh.notify_config_changed()` 立即唤醒；不得退回不可中断的 `time.sleep`。
 
 ---
