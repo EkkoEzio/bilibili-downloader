@@ -71,6 +71,52 @@ function syncRowSegs(row, kind, cid) {
   });
 }
 
+/* 合集/收藏夹订阅超限的页内常驻提示(PROD-03)。
+   订阅要拉全量内容建基线,超限失败只弹 3 秒 toast 的话,用户刚被带到页面上
+   就看不到了;这里复用既有 .page-warn + .warn-close 形态(与下载页批量结果条
+   同款,不新造组件),插在当前页 .page-head 之后、列表之前。
+
+   关闭语义:× 只把本条藏起来(本页内不再自动弹出);同一条错误再次发生
+   (用户再点一次订阅)时重新显示并把文案换成这次的条数/上限。普通错误不走
+   这里,仍由 toast/announce 承担。 */
+const COLLECTION_LIMIT_CODES = ['collection_too_large', 'collection_page_limit'];
+const COLLECTION_LIMIT_WARN_CLASS = 'coll-limit-warn';
+const COLLECTION_LIMIT_TEXT_CLASS = 'coll-limit-text';
+
+function collectionLimitNotice(btn, error) {
+  const code = String((error && error.code) || '');
+  if (!COLLECTION_LIMIT_CODES.includes(code)) return false;
+  // 提示落在点按钮的那一页:合集页与收藏页同用一个函数(收藏页没有自己的
+  // 处理器),所以不能写死 data-page="seasons"。
+  const page = (btn && btn.closest ? btn.closest('.page') : null)
+    || document.querySelector(`.page[data-page="${state.mode === 'fav' ? 'fav' : 'seasons'}"]`);
+  const head = page ? page.querySelector('.page-head') : null;
+  if (!head) return false;
+  let el = page.querySelector('.' + COLLECTION_LIMIT_WARN_CLASS);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = `page-warn warn ${COLLECTION_LIMIT_WARN_CLASS}`;
+    el.setAttribute('role', 'status');
+    const text = document.createElement('span');
+    text.className = COLLECTION_LIMIT_TEXT_CLASS;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'ghost warn-close';
+    close.setAttribute('aria-label', '关闭提示');
+    close.textContent = '×';
+    close.addEventListener('click', () => { el.hidden = true; });
+    el.append(text, close);
+    head.insertAdjacentElement('afterend', el);
+  }
+  const text = el.querySelector('.' + COLLECTION_LIMIT_TEXT_CLASS);
+  if (text) {
+    text.textContent = String((error && error.message)
+      || '该合集/收藏夹超过订阅上限，无法订阅');
+  }
+  el.hidden = false;
+  return true;
+}
+
 export async function collectionAutoPick(btn) {
   const row = btn.closest('.uc-auto-row');
   const kind = String((row || btn).dataset.kind || '');
@@ -132,8 +178,12 @@ export async function collectionAutoPick(btn) {
   } catch (error) {
     // 回滚到操作前的订阅状态,高亮跟手
     if (prevSub) _collSubs.set(key, prevSub); else _collSubs.delete(key);
+    // 超限(条目数 / 翻页读取上限)是「需要用户做点什么」的长期状态:
+    // 改成页内可关闭常驻条(含条数/上限/下一步),不再只给 3 秒 toast。
+    // 其余错误保持既有 toast + announce,不改变手感。
+    const persistent = collectionLimitNotice(btn, error);
     announce(error.message || '操作失败', true);
-    toast(error.message || '操作失败');
+    if (!persistent) toast(error.message || '操作失败');
   } finally {
     btn.disabled = false;
     if (row) delete row.dataset.busy;

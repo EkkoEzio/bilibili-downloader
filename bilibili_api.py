@@ -48,6 +48,30 @@ class NotLoggedInError(RuntimeError):
     """
 
 
+class PagedFetchTruncatedError(RuntimeError):
+    """分页预算用尽，但上游仍声明还有下一页。
+
+    PROD-03 同批修的静默截断：以前 `_paged_get` 在 `max_pages` 用尽且
+    `has_more` 仍为真时直接返回已取条数，调用方把它当完整列表——收藏夹
+    内容在 400 条处被裁掉却「通过」了 500 条的上限检查，等于静默裁剪。
+    `items` 只给仍需要「部分列表 + 显式 truncated 标记」的调用方
+    （`fetch_followings_all`）使用；其余调用方一律让它上抛。
+    """
+
+    def __init__(self, what: str, max_pages: int, ps: int,
+                 items: Optional[list] = None) -> None:
+        self.what = str(what)
+        self.max_pages = int(max_pages)
+        self.ps = int(ps)
+        self.limit = self.max_pages * self.ps
+        self.items = list(items or [])
+        self.fetched = len(self.items)
+        super().__init__(
+            f"{self.what}超过读取上限：已读取 {self.fetched} 条，"
+            f"读取上限 {self.limit} 条"
+            f"（最多 {self.max_pages} 页 × 每页 {self.ps} 条）")
+
+
 # 现有测试会把本模块符号替换成仅接受零参数的 lambda。替换时进入兼容模式，
 # 不读取/写入真实认证状态；生产路径仍自动绑定完整认证上下文。
 _ORIGINAL_GET_COOKIEJAR = get_cookiejar
@@ -232,7 +256,12 @@ def _video_item(it: dict, *, owner_key="owner", name_key="name", pic_key="pic",
 def _paged_get(url: str, base_params: dict, *, what: str, max_pages: int, ps: int,
                gap: float = 0.3, mid_param: str = "", parse,
                context=None, cookiejar=None) -> list:
-    """通用分页拉取；整轮分页固定使用一份认证快照。"""
+    """通用分页拉取；整轮分页固定使用一份认证快照。
+
+    页数预算用尽而上游仍声明 ``has_more`` 时抛 ``PagedFetchTruncatedError``
+    （PROD-03）：以前这里直接返回已取部分，调用方无法分辨「取完了」与
+    「被页数预算裁掉了」。静默截断会让上限判定、基线、追更去重全部失真。
+    """
     if cookiejar is None:
         context, cookiejar = _auth_session(context)
     else:
@@ -245,6 +274,7 @@ def _paged_get(url: str, base_params: dict, *, what: str, max_pages: int, ps: in
             raise RuntimeError("无法获取用户 ID")
         base_params = {**base_params, mid_param: mid}
     out = []
+    truncated = False
     for pn in range(1, max_pages + 1):
         resp = _get(url, cookies=cookiejar, headers=BROWSER_HEADERS,
                     params={**base_params, "pn": pn, "ps": ps}, timeout=12)
@@ -256,9 +286,17 @@ def _paged_get(url: str, base_params: dict, *, what: str, max_pages: int, ps: in
         out.extend(items)
         if not has_more:
             break
+        if pn >= max_pages:
+            truncated = True
+            break
         if gap:
             time.sleep(gap)
+    # 认证上下文校验先于截断判定:账号切换中途发生时,调用方应看到
+    # AuthContextChangedError(旧账号数据不得作为新账号结果返回),
+    # 而不是一条「读超上限」。
     _ensure_context_current(context)
+    if truncated:
+        raise PagedFetchTruncatedError(what, max_pages, ps, out)
     return out
 
 
@@ -435,9 +473,15 @@ def fetch_season_content(season_id: int, ps: int = 20, max_pages: int = 30,
                       max_pages=max_pages, ps=ps, parse=parse, context=context)
 
 
-def fetch_fav_content(media_id: int, ps: int = 20, max_pages: int = 20,
+def fetch_fav_content(media_id: int, ps: int = 20, max_pages: int = 26,
                       *, context=None) -> list[dict]:
-    """拉取某个收藏夹内的视频。"""
+    """拉取某个收藏夹内的视频。
+
+    max_pages=26（PROD-03）：单订阅去重上限 500 条 = 25 页 × 20 条，多留
+    1 页把 501–520 条也读出来交给上限判断；再多（>520）由 ``_paged_get``
+    抛 ``PagedFetchTruncatedError``，路由回 ``collection_page_limit``，
+    不再在 400 条处静默截断后假装通过。
+    """
     def parse(data, _fetched):
         items = [_video_item(media, owner_key="upper", pic_key="cover",
                              # 发布时间:收藏夹内容接口条目自带 pubtime
@@ -585,11 +629,19 @@ def fetch_followings_all(force: bool = False, max_pages: int = 10,
             box["has_more"] = has_more
             return items, has_more
 
-        all_items = _paged_get(
-            "https://api.bilibili.com/x/relation/followings",
-            {"order": "desc"}, what="关注列表", max_pages=max_pages, ps=50,
-            gap=0.2, mid_param="vmid", parse=parse,
-            context=context, cookiejar=cookiejar)
+        try:
+            all_items = _paged_get(
+                "https://api.bilibili.com/x/relation/followings",
+                {"order": "desc"}, what="关注列表", max_pages=max_pages, ps=50,
+                gap=0.2, mid_param="vmid", parse=parse,
+                context=context, cookiejar=cookiejar)
+        except PagedFetchTruncatedError as exc:
+            # 唯一保留「部分列表 + 显式 truncated」契约的调用方:关注 >500 时
+            # 前端已有「关注太多,仅加载了前 500 个」文案(关注页不是订阅,
+            # 整页失败等于把可用功能变成不可用)。拿回已取部分,并把
+            # truncated 如实置真——这不是静默截断。
+            all_items = exc.items
+            box["has_more"] = True
 
         def update(key):
             _followings_cache.update(items=all_items, total=box["total"],

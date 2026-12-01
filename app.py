@@ -433,6 +433,14 @@ def api_errors(f):
             return _capacity_error(exc, "up_list_capacity_exceeded")
         except auth.AuthContextChangedError as exc:
             return _json_error(str(exc), 409, "auth_context_changed")
+        except bapi.PagedFetchTruncatedError as exc:
+            # 翻页预算用尽而仍有下一页(PROD-03):不再是静默截断,也不再折叠成
+            # 500「服务器处理失败」。合集/收藏详情页遇到超大列表时如实说明
+            # 「读到哪、上限多少、没有返回不完整列表」。
+            # `/api/collection/add` 会先捕获并换成更具体的 collection_page_limit。
+            log.warning("路由 %s 分页超过预算:%s", f.__name__, exc)
+            return _json_error(f"{exc}；本次未返回不完整的列表", 400,
+                               "page_limit_exceeded")
         except bapi.NotLoggedInError as exc:
             # 未登录/凭据缺失是预期态:回 401 让前端提示「请先登录」,
             # 不能与真正的未知异常一起折叠成 500 + log.exception 噪音。
@@ -1087,6 +1095,14 @@ def collection_add():
         raise
     except auth.AuthContextChangedError:
         raise
+    except bapi.PagedFetchTruncatedError as exc:
+        # 翻页预算用尽仍有余量:能完整读到就按条数判断(501–520 条走
+        # collection_too_large),超过读取上限则明确失败——绝不把读到的
+        # 一部分当全集建基线(漏掉的条目会被下一轮当成「从没见过」整批下载)。
+        log.warning("合集订阅读取超过翻页上限 kind=%s id=%s:%s", kind, cid, exc)
+        raise ApiError(
+            400, "collection_page_limit",
+            f"{exc}；未建立订阅，可手动分批下载（不订阅）") from exc
     except Exception as exc:
         # 拉不到基线时明确失败:没有基线的订阅会把整个合集一次性下完
         log.exception("合集订阅建立基线失败 kind=%s id=%s", kind, cid)
@@ -1104,8 +1120,9 @@ def collection_add():
         entry = up_list.add_collection(kind, cid, title=title, cover=cover,
                                        seen_bvids=baseline, quality=quality)
     except up_list.UpListCapacityError as exc:
-        # 容量错误已由全局 handler 转成明确提示;这里补上"未建立订阅"的语境
-        raise ApiError(400, "collection_too_large", str(exc)) from exc
+        # 容量错误已由全局 handler 转成明确提示;这里补上"未建立订阅"的语境。
+        # 文案本身(up_list)已含当前条数 / 上限 / 下一步(减条目或手动分批下载)。
+        raise ApiError(400, "collection_too_large", f"{exc}；未建立订阅") from exc
     entry.pop("seen_bvids", None)
     return jsonify({"ok": True, "collection": entry,
                     "baseline_count": len(baseline)})

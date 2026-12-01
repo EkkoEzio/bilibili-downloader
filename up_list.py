@@ -52,8 +52,15 @@ class UpListCapacityError(RuntimeError):
         if self.capacity == "ups":
             detail = f"UP 清单容量不足（当前 {self.current}，上限 {self.limit}）"
         elif self.capacity == "collection_items":
-            detail = (f"该合集/收藏夹含 {self.current} 条，超过去重上限 "
-                      f"{self.limit}，无法建立基线")
+            # PROD-03:超限文案要能独立读懂——当前条数 / 上限 / 下一步。
+            # 「未建立订阅」由 /api/collection/add 的 collection_too_large 补在
+            # 外层,这里给的是同一条错误的核心事实。这条自带下一步,不再拼
+            # 通用后缀(否则「请先清理后重试」会与「减到上限以内」重复)。
+            super().__init__(
+                f"该合集/收藏夹含 {self.current} 条，超过单订阅去重上限 "
+                f"{self.limit} 条；请先在 B 站把条目减到 {self.limit} 条"
+                f"以内，或改为手动分批下载（不订阅）")
+            return
         elif self.capacity == "collections":
             detail = (f"合集/收藏夹订阅数已达上限（当前 {self.current}，"
                       f"上限 {self.limit}）")
@@ -308,7 +315,13 @@ COLLECTION_KINDS = ("season", "fav")
 # _norm_quality 归一——存量订阅里留着的旧精确标签(1080P60 等)映射到对应
 # 分辨率档,已下线档位回落最高;下载时 resolve_quality_label 按档位解析挑流。
 MAX_COLLECTIONS = 100
-COLLECTION_SEEN_MAX = 300
+# 单个合集/收藏夹的已见集合上限(PROD-03:300 → 500,2026-12-01)。
+# 单一事实源:订阅基线检查(本文件 add_collection)、每轮检查
+# (auto_refresh._refresh_collection)、存储提交的滚动截断
+# (commit_collection_seen)三处都引用它——别在别处再写字面量。
+# 放宽到 500 的前提:bilibili_api._paged_get 在页数预算用尽而仍有下一页时
+# 明确失败,否则收藏夹内容会在 400 条处静默截断后「通过」上限检查。
+COLLECTION_SEEN_MAX = 500
 
 
 def list_collections() -> list[dict]:
