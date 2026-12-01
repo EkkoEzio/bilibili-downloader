@@ -70,6 +70,9 @@ function parseUrl(url, reason) {
 }
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M14 8.5a4 4 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 const MUTE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 10v4h4l5 5V5L7 10H3z"/><path d="M16 9l5 5M21 9l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+/* 画中画图标:外框 + 右下角小窗;激活态把小小窗填实,与「正在浮窗」对应。 */
+const PIP_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1"/></svg>';
+const PIP_ACTIVE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>';
 
 let currentId = '';
 let currentMode = '';
@@ -246,6 +249,157 @@ function buildAutonextToggle() {
   else bar.appendChild(field);
   markAutonextToggle();
 }
+
+/* ---------- 画中画(PROD-07,2026-12-01) ----------
+
+   两条通道,按引擎实际能力择一(桌面壳是系统 WebView,两平台引擎不同):
+
+   · 标准:`document.pictureInPictureEnabled` +
+     `<video>.requestPictureInPicture()`(Chromium / Edge / WebView2;
+     Safari 13.1+ 也有);
+   · WebKit 回退:`<video>.webkitSetPresentationMode('picture-in-picture')`
+     (Safari 10+ / WKWebView;Apple 的官方写法是先问
+     `webkitSupportsPresentationMode('picture-in-picture')`)。
+
+   为什么不能只认 `document.pictureInPictureEnabled`:本机探针(macOS
+   WKWebView,pywebview 6.2.1 默认配置,媒体已就绪 readyState=4)实测
+   它是 true,但壳的 WKPreferences 默认关闭了 PiP,真正能不能弹浮窗由
+   `webkitSupportsPresentationMode('picture-in-picture')` 回答(返回
+   false)。只认标准开关会得到一个「点了没反应」的假按钮。
+   WKWebView 自己还要求媒体先就绪才回答得准(没源时一律 false),所以
+   WebKit 通道的判定推迟到 loadedmetadata 之后再定。
+
+   两通道都不可用 → 不生成按钮(不是置灰假按钮)。
+   调用失败一律静默:不弹错误、不影响播放;按钮状态只认实际事件
+   (enterpictureinpicture / leavepictureinpicture /
+   webkitpresentationmodechanged),不做乐观猜测。 */
+
+function pipActive(v) {
+  if (!v) return false;
+  if (typeof document !== 'undefined' && document.pictureInPictureElement === v) {
+    return true;
+  }
+  return v.webkitPresentationMode === 'picture-in-picture';
+}
+
+/* 当前引擎能走哪条通道;'' = 不可用。 */
+function pipChannel(v) {
+  if (!v || typeof document === 'undefined') return '';
+  const canProbeWebkit = typeof v.webkitSupportsPresentationMode === 'function';
+  // WebKit 在媒体未就绪时对 presentation mode 一律答 false,此时无法判定
+  // (Chrome 没有这个探测函数,不受影响)。等 loadedmetadata 后再评估。
+  if (canProbeWebkit && Number(v.readyState) < 1) return '';
+  if (canProbeWebkit) {
+    try {
+      if (!v.webkitSupportsPresentationMode('picture-in-picture')) return '';
+    } catch (error) {
+      return '';   // 探测函数自己抛错 = 这条路走不通
+    }
+  }
+  if (document.pictureInPictureEnabled && typeof v.requestPictureInPicture === 'function') {
+    return 'standard';
+  }
+  if (typeof v.webkitSetPresentationMode === 'function') return 'webkit';
+  return '';
+}
+
+function markPipToggle(active) {
+  const button = byId('pl-pip');
+  if (!button) return;
+  button.classList.toggle('on', active);
+  button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  button.setAttribute('aria-label', active ? '退出画中画' : '进入画中画');
+  button.title = active ? '退出画中画' : '画中画:浮在其他窗口之上播放';
+  button.innerHTML = active ? PIP_ACTIVE_ICON : PIP_ICON;
+}
+
+/* 复用全屏键那套圆形图标按钮(.pl-ic),插在它左边:同一类「窗口形态」
+   操作放一起。按钮动态创建——模板里没有它,能力不支持时也就不存在。 */
+function buildPipToggle() {
+  const bar = byId('pl-local-controls');
+  const v = video();
+  if (!bar || !v || byId('pl-pip')) return null;
+  if (!pipChannel(v)) return null;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'pl-ic';
+  button.id = 'pl-pip';
+  button.setAttribute('aria-pressed', 'false');
+  const full = byId('pl-full');
+  if (full && full.parentElement === bar) bar.insertBefore(button, full);
+  else bar.appendChild(button);
+  markPipToggle(pipActive(v));
+  return button;
+}
+
+function removePipToggle() {
+  const button = byId('pl-pip');
+  if (button && typeof button.remove === 'function') button.remove();
+}
+
+/* 媒体生命周期里重新评估一次:WebKit 通道要等 metadata 才说得准;
+   音频/无视频轨的文件在这里被判定为「不可画中画」,按钮随之收起。 */
+function refreshPipAvailability() {
+  const v = video();
+  if (!v) return;
+  if (!pipChannel(v)) { removePipToggle(); return; }
+  if (!byId('pl-pip')) buildPipToggle();
+  // 重新创建后按实际状态标一次(系统浮窗可能被用户从窗口管理器关掉)
+  markPipToggle(pipActive(v));
+}
+
+/* 全屏与画中画互斥:进入任一之前先退出另一个,不留两层浮层。 */
+function exitBrowserFullscreen() {
+  if (typeof document === 'undefined' || !document.fullscreenElement) return;
+  if (typeof document.exitFullscreen !== 'function') return;
+  try {
+    const exited = document.exitFullscreen();
+    if (exited && exited.catch) exited.catch(() => {});
+  } catch (error) { /* 退出全屏失败不阻断画中画 */ }
+}
+
+function exitPip() {
+  const v = video();
+  if (!v) return;
+  if (typeof document !== 'undefined'
+      && document.pictureInPictureElement === v
+      && typeof document.exitPictureInPicture === 'function') {
+    try {
+      const exited = document.exitPictureInPicture();
+      if (exited && exited.catch) exited.catch(() => {});
+    } catch (error) { /* 忽略 */ }
+    return;
+  }
+  if (v.webkitPresentationMode === 'picture-in-picture'
+      && typeof v.webkitSetPresentationMode === 'function') {
+    try { v.webkitSetPresentationMode('inline'); } catch (error) { /* 忽略 */ }
+  }
+}
+
+function togglePip() {
+  const v = video();
+  const channel = pipChannel(v);
+  if (!v || !channel) return;
+  if (pipActive(v)) { exitPip(); return; }
+  exitBrowserFullscreen();
+  try {
+    if (channel === 'standard') {
+      const started = v.requestPictureInPicture();
+      if (started && started.catch) {
+        started.catch((error) => {
+          // 引擎明确说不支持(壳禁用了 PiP):收起入口,别留一个假按钮。
+          // 其余失败(没有用户手势、被策略拦)保持可用,下次再试。
+          if (error && error.name === 'NotSupportedError') removePipToggle();
+        });
+      }
+      return;
+    }
+    v.webkitSetPresentationMode('picture-in-picture');
+  } catch (error) {
+    // 静默降级:任何失败都不影响播放、不弹错误
+  }
+}
+
 
 function readPosition(taskId) {
   try {
@@ -658,6 +812,8 @@ function wireVideoEvents() {
   v.onloadedmetadata = () => {
     setTimeLabel(v.currentTime, v.duration);
     syncSeekBar(v.currentTime, v.duration);
+    // 画中画按钮的 WebKit 通道要等 metadata 才判定得准(见 pipChannel)
+    refreshPipAvailability();
   };
   v.ondurationchange = () => setTimeLabel(v.currentTime, v.duration);
   /* 自动连播(PROD-06):只在开关打开时动作,且走一次就停——
@@ -682,6 +838,17 @@ function wireVideoEvents() {
       reportPlaybackEvent('resume', v, { stallMs, force: true });
     }
   });
+  /* 画中画状态(PROD-07):只认实际事件,不做乐观猜测。
+     标准通道有 enter/leave;WebKit 回退没有这两个事件,用
+     webkitpresentationmodechanged 读 webkitPresentationMode。
+     用户从系统窗口管理器关掉浮窗时同样会走到这里。 */
+  v.addEventListener('enterpictureinpicture', () => markPipToggle(true));
+  v.addEventListener('leavepictureinpicture', () => markPipToggle(false));
+  v.addEventListener('webkitpresentationmodechanged', () => {
+    markPipToggle(v.webkitPresentationMode === 'picture-in-picture');
+  });
+  // 部分音频/无视频轨的片源在 canplay 后才确定不可画中画,这里再评估一次
+  v.addEventListener('canplay', refreshPipAvailability);
   const a0 = audio();
   if (a0) {
     a0.addEventListener('waiting', () => {
@@ -721,6 +888,9 @@ export function openLocalPlayer(taskId, meta = {}, options = {}) {
   const v = video();
   if (!id || !v) return false;
 
+  // 画中画(PROD-07):换台/连播/直接点另一张卡之前,先退出上一张的
+  // 系统浮窗——否则浮窗里还挂着旧画面,而 <video> 已经被换源。
+  exitPip();
   currentId = id;
   currentMode = 'local';
   beginPlayQueue({ taskId: id, online: '' }, options);
@@ -974,6 +1144,8 @@ export function openOnlinePlayer(url, meta = {}, options = {}) {
   const v = video();
   if (!bv || !v) return false;
 
+  // 画中画(PROD-07):换台/连播前先退出上一张的系统浮窗(同 openLocalPlayer)
+  exitPip();
   // 已经开着一个在线视频就换台:先把上一台的位置存下来(不经 close,
   // 否则会把弹层关掉),并丢掉它的预热条目,下次打开才拿得到新进度。
   if (isOpen() && currentMode === 'online') {
@@ -1092,6 +1264,9 @@ export function closeLocalPlayer() {
   const v = video();
   const a = audio();
   if (!overlay || !isOpen()) return;
+  // 画中画(PROD-07):先退出系统浮窗再拆流。顺序反了会留一个没有画面的
+  // 浮窗(浏览器会自己关,但不该指望它)。
+  exitPip();
   // 本地封装的 error 监听:关闭时摘掉(2026-11-30 TECH-10)。
   // { once: true } 的旧写法正常播完不摘,之后在线播放出错会被覆盖成 mkv 文案。
   detachLocalErrorHandler();
@@ -1601,8 +1776,11 @@ function togglePlayback() {
 function toggleFullscreen() {
   const box = document.querySelector?.('.pl-stage')?.closest('.pl-box');
   if (!box) return;
-  if (document.fullscreenElement) document.exitFullscreen();
-  else if (box.requestFullscreen) box.requestFullscreen();
+  if (document.fullscreenElement) { document.exitFullscreen(); return; }
+  // 全屏与画中画互斥(PROD-07):先收起系统浮窗再全屏整盒,否则浮窗
+  // 仍压在全屏之上,舞台里只剩一块空画面。
+  exitPip();
+  if (box.requestFullscreen) box.requestFullscreen();
 }
 
 function currentVolume() {
@@ -1853,12 +2031,17 @@ document.addEventListener('click', (event) => {
   }
   if (event.target.closest('#pl-full')) {
     toggleFullscreen();
+    return;
+  }
+  if (event.target.closest('#pl-pip')) {
+    togglePip();
   }
 });
 
 wireVideoEvents();
 setPlayIcon(false);
 buildAutonextToggle();
+buildPipToggle();
 watchPageSwitches();
 
 if (typeof window !== 'undefined') {
