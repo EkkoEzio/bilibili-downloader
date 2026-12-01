@@ -666,6 +666,32 @@ body.dark .toast{background:#0c0e12;border:1px solid var(--line)}
 .tb-note b{color:var(--accent);font-family:var(--mono)}
 .auto-refresh-status{font-size:11.5px;color:var(--faint);font-family:var(--mono)}
 
+/* ---------- 下载记录筛选行(PROD-11) ----------
+   内容区第一行(不在吸顶页头里,取舍见 index.html 的说明):
+   状态分段(沙发形态)+ 按 UP 下拉 + 清除筛选。
+   分段复用 .uc-auto-row/.uc-auto-pill(UP 卡/合集卡/收藏卡同一套控件与
+   交互约定),但配色按**白卡面**那一档走——这行在页头下面的浅色画布上,
+   不是压在封面上,不能用暗底胶囊那一档。
+   下拉复用既有 <select> 形态(与设置抽屉里的下拉同一套样式),
+   不新造控件。
+   独占一行(flex-basis 100%):页头是 flex 换行容器,这一行不挤统计行。 */
+.dl-filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  margin:0 0 14px}
+.dl-filters .uc-auto-row{flex:0 1 auto;min-width:0}
+/* 白卡面配色:与 .up-list/.fc-head/.fav-folder 三处同一档(浅灰连条,
+   选中段实底粉)。这里单列一条而不是改那三处的并列规则——那三处被
+   tests/test_frontend.py 的对比度断言按标记串锁死,不能动。 */
+.dl-filters .uc-auto-pill{color:var(--text-soft);background:var(--bg-soft)}
+.dl-filters .uc-auto-pill:hover{color:var(--text-main);background:var(--bg-hover)}
+.dl-filters .uc-auto-pill.on{color:#fff;background:var(--accent-bright);border-color:transparent}
+/* 分段胶囊默认 22px 高,这一行里与 32px 的下拉/按钮并排会显得头轻脚重
+   (几何实测:胶囊 22px、下拉 32px,基线不齐)。抬到控件档同一档。 */
+.dl-filters .uc-auto-pill{height:var(--ctl-h);padding:0 12px;font-size:12.5px}
+.dl-filters select{height:var(--ctl-h);max-width:200px}
+/* 清除筛选:只在筛选生效时出现(display:flex 会盖掉 hidden 属性) */
+.dl-filters .dl-filter-clear{height:var(--ctl-h);padding:0 12px;font-size:12.5px}
+.dl-filter-clear[hidden]{display:none}
+
 /* ==================== 抽屉 ==================== */
 .drawer-mask{position:fixed;inset:0;z-index:80;background:rgba(16,20,26,.4);backdrop-filter:blur(2px);
   opacity:0;pointer-events:none;transition:opacity .2s}

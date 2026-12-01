@@ -154,6 +154,253 @@ function taskNeedsCardRebuild(previous, next) {
     !== JSON.stringify(next[field] ?? null));
 }
 
+/* ---------- 下载记录筛选(PROD-11) ----------
+
+   页头两枚控件:状态分段(全部 / 进行中 / 已完成 / 失败与中断)与「按 UP」
+   下拉。**纯前端过滤**:筛的是已经拿在手里的任务快照,不发任何请求。
+
+   叠加语义(三个维度彼此独立,AND 叠加):
+     状态分段 × UP 下拉 × 顶栏文本搜索
+   文本搜索由 lib.js 的 renderFilterQuery/visiblePairs 负责,本页的
+   itemFilter 谓词与它是**同一个 AND**里的两项。
+
+   排序不受筛选影响(硬要求):
+     - 「进行中置顶」照旧由 taskToItem 的 _sort 决定(state.items 的顺序);
+     - 切筛选**不重排**已完成列表的相对顺序——visiblePairs 只决定留哪些,
+       顺序永远沿用 state.items,列表不跳动。
+
+   本机记忆:bd_dl_filter_status / bd_dl_filter_up(localStorage),刷新后仍在。 */
+export const FILTER_STATUS_KEY = 'bd_dl_filter_status';
+export const FILTER_UP_KEY = 'bd_dl_filter_up';
+
+/* 状态分段字典:[value, 文案, 该段收哪些状态]。
+   'all' 收全部;'active' 收进行中(TASK_ACTIVE);'done' 只收 done;
+   'failed' 收失败与中断(failed / interrupted / cancelled)。
+   「失败与中断」把 cancelled 也带上:取消也是「没下成」,用户找失败时
+   会一并想看;文案不叫「失败」而叫「失败与中断」正是为了不误伤语义。 */
+export const STATUS_FILTER_SEGMENTS = [
+  ['all', '全部', null],
+  ['active', '进行中', 'active'],
+  ['done', '已完成', 'done'],
+  ['failed', '失败与中断', 'failed'],
+];
+
+const STATUS_BUCKET_ACTIVE = 'active';
+const STATUS_BUCKET_DONE = 'done';
+const STATUS_BUCKET_FAILED = 'failed';
+
+export function statusBucket(status) {
+  const value = normalizedStatus(status);
+  if (TASK_ACTIVE.includes(value)) return STATUS_BUCKET_ACTIVE;
+  if (value === 'done') return STATUS_BUCKET_DONE;
+  if (['failed', 'interrupted', 'cancelled'].includes(value)) return STATUS_BUCKET_FAILED;
+  return '';
+}
+
+/* 未在字典里的值一律回落 'all'——记忆里存了旧值/手改成脏值时不能白屏。 */
+export function normStatusFilter(value) {
+  const raw = String(value ?? '');
+  return STATUS_FILTER_SEGMENTS.some(([id]) => id === raw) ? raw : 'all';
+}
+
+/* 筛选状态(纯前端,无后端)。status 段 + UP 名,各自可为空(=不过滤)。 */
+export const dlFilter = {
+  status: 'all',
+  up: '',
+};
+
+function readMemory(key, fallback = '') {
+  try { return localStorage.getItem(key) ?? fallback; }
+  catch (error) { return fallback; }
+}
+
+function writeMemory(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch (error) { /* 无痕模式等,忽略 */ }
+}
+
+/* 从本机记忆恢复筛选状态。页面初始化时调一次。 */
+export function restoreFilterMemory() {
+  dlFilter.status = normStatusFilter(readMemory(FILTER_STATUS_KEY, 'all'));
+  dlFilter.up = String(readMemory(FILTER_UP_KEY, '') || '');
+  return dlFilter;
+}
+
+/* 写回本机记忆。UP 名留空 = 不过滤,不落盘(免得留一条空串占位)。 */
+export function persistFilterMemory() {
+  writeMemory(FILTER_STATUS_KEY, dlFilter.status === 'all' ? '' : dlFilter.status);
+  writeMemory(FILTER_UP_KEY, dlFilter.up || '');
+}
+
+/* 筛选是否生效(用于空态文案与「清除」按钮的启用态)。 */
+export function filterActive() {
+  return dlFilter.status !== 'all' || !!dlFilter.up;
+}
+
+/* 过滤器谓词:状态段 + UP 两个维度 AND。
+   UP 用**显示名**比对:任务表里的 uploader 就是卡上显示的 UP 名,
+   用户在卡上看到什么,下拉里就是什么。 */
+export function taskFilterPasses(item) {
+  const want = normStatusFilter(dlFilter.status);
+  if (want !== 'all') {
+    const segment = STATUS_FILTER_SEGMENTS.find(([id]) => id === want);
+    if (segment && segment[2] !== statusBucket(item && item.status)) return false;
+  }
+  if (dlFilter.up) {
+    if (String((item && item.uploader) || '') !== dlFilter.up) return false;
+  }
+  return true;
+}
+
+/* UP 列表:从**当前已渲染的任务卡**里取 UP 名去重。
+   「已渲染」= state.items(下载页的 state.items 就是全部任务快照的投影,
+   不是无限滚的可见窗口)——用户能想到的 UP 名都来自这里,不多发请求。 */
+export function collectUpNames(items) {
+  const names = [];
+  const seen = new Set();
+  for (const item of Array.isArray(items) ? items : []) {
+    const name = String((item && item.uploader) || '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
+}
+
+/* 「清除筛选」:一键回到「全部 / 不限 UP」。 */
+export function clearFilters() {
+  dlFilter.status = 'all';
+  dlFilter.up = '';
+  persistFilterMemory();
+  return dlFilter;
+}
+
+/* 空态文案:筛选生效时说清是「被筛选条件挡掉了」,不是「没有记录」。
+   否则用户会以为记录丢了,而去点「重试」或清空记录。
+   文本搜索与筛选叠加时,两边的条件都写出来——用户才知道要放宽哪一个。 */
+export function filterEmptyHint(baseHint, query = '') {
+  if (!filterActive()) return baseHint;
+  const parts = [];
+  if (dlFilter.status !== 'all') {
+    const segment = STATUS_FILTER_SEGMENTS.find(([id]) => id === dlFilter.status);
+    parts.push(segment ? segment[1] : dlFilter.status);
+  }
+  if (dlFilter.up) parts.push('UP：' + dlFilter.up);
+  const text = String(query || '').trim();
+  if (text) parts.push('搜索：' + text);
+  return `当前筛选（${parts.join(' · ')}）下没有匹配的记录——`
+    + '记录没有被删掉，只是被筛选条件挡住了。'
+    + '放宽条件或点「清除筛选」可看到全部记录';
+}
+
+/* ---------- 筛选控件(渲染与接线) ----------
+
+   状态分段用既有「沙发」形态(.uc-auto-row + .uc-auto-pill,与 UP 卡/合集卡/
+   收藏卡的自动下载档位同一套控件与交互约定:点一下切档、选中段实底、
+   aria-pressed 表达状态),不新造组件。
+
+   UP 筛选用既有 <select> 形态(设置抽屉里的下拉同一套样式),不新造下拉。
+
+   控件元素由模板静态提供(index.html),JS 只负责把当前状态渲染上去 +
+   挂一次 document 级委托(与 lib.js 的档位沙发同一模式:不用 window 桥)。 */
+
+/* 状态分段的 HTML。value 与 STATUS_FILTER_SEGMENTS 一致。 */
+export function statusSegmentsHtml(current) {
+  const value = normStatusFilter(current);
+  return STATUS_FILTER_SEGMENTS.map(([id, text]) => {
+    const on = id === value;
+    return `<button type="button" class="uc-auto-pill${on ? ' on' : ''}"`
+      + ` data-dl-filter-status="${escapeAttr(id)}" aria-pressed="${on ? 'true' : 'false'}"`
+      + `>${escapeHtml(text)}</button>`;
+  }).join('');
+}
+
+/* UP 下拉的选项:「全部 UP」+ 当前任务快照里去重后的 UP 名。
+   排序:按 UP 名升序(与列表顺序无关,下拉本身需要稳定的字典序)。
+   当前选中的 UP 即使暂时不在快照里(记录已被删),也保留在列表里,
+   否则 select 会退回第一项,用户以为筛选被清了。 */
+export function upOptionsHtml(names, current) {
+  const list = [...new Set((Array.isArray(names) ? names : [])
+    .map(name => String(name || '').trim()).filter(Boolean))].sort();
+  const chosen = String(current || '');
+  const options = ['<option value="">全部 UP</option>'];
+  for (const name of list) {
+    options.push(`<option value="${escapeAttr(name)}"${name === chosen ? ' selected' : ''}>`
+      + `${escapeHtml(name)}</option>`);
+  }
+  if (chosen && !list.includes(chosen)) {
+    options.push(`<option value="${escapeAttr(chosen)}" selected>${escapeHtml(chosen)}</option>`);
+  }
+  return options.join('');
+}
+
+/* 把当前筛选状态渲染到控件上。列表刷新后要调一次(UP 列表会变)。
+
+   幂等:SSE 每秒可能推一次 patch,控件只在**内容真的变了**时才重写
+   innerHTML——否则每秒重建 <select> 会打断用户正在打开的下拉。 */
+let _lastSegsHtml = '';
+let _lastUpHtml = '';
+
+export function syncFilterControls() {
+  const segs = document.getElementById('dl-status-segs');
+  if (segs) {
+    const html = statusSegmentsHtml(dlFilter.status);
+    if (html !== _lastSegsHtml) {
+      segs.innerHTML = html;
+      _lastSegsHtml = html;
+    }
+  }
+  const select = document.getElementById('dl-up-filter');
+  if (select) {
+    const names = collectUpNames(state.items);
+    const html = upOptionsHtml(names, dlFilter.up);
+    if (html !== _lastUpHtml) {
+      select.innerHTML = html;
+      _lastUpHtml = html;
+    }
+    select.value = dlFilter.up;
+  }
+  const clear = document.getElementById('dl-filter-clear');
+  if (clear) clear.hidden = !filterActive();
+}
+
+/* 切筛选后的统一收尾:落盘 → 重绘列表 → 同步控件。
+   重绘走 renderPage()(lib.js 的整表渲染),visiblePairs 只决定留哪些,
+   顺序沿用 state.items——已完成列表的相对顺序不变。 */
+export function applyFilters() {
+  persistFilterMemory();
+  syncFilterControls();
+  if (state.mode === 'downloads') renderPage();
+}
+
+/* 事件委托:点状态分段 / 选 UP / 点清除。注册一次,元素由模板静态提供。 */
+document.addEventListener('click', (event) => {
+  const seg = event.target.closest?.('[data-dl-filter-status]');
+  if (seg) {
+    const next = normStatusFilter(seg.dataset.dlFilterStatus);
+    if (next === dlFilter.status) return;
+    dlFilter.status = next;
+    applyFilters();
+    return;
+  }
+  const clear = event.target.closest?.('#dl-filter-clear');
+  if (clear) {
+    clearFilters();
+    applyFilters();
+  }
+});
+
+document.addEventListener('change', (event) => {
+  const select = event.target.closest?.('#dl-up-filter');
+  if (!select) return;
+  const next = String(select.value || '');
+  if (next === dlFilter.up) return;
+  dlFilter.up = next;
+  applyFilters();
+});
+
 /* 将任务快照投影到 UI。progress/speed/eta 变化只更新卡片；新增、删除、状态
    或排序字段变化才整体重绘。有可见勾选时延后重绘，但 Map 已按稳定 ID 更新，
    因此批量操作仍精确指向原任务。 */
@@ -174,6 +421,9 @@ function commitTaskCollection(tasks, options = {}) {
   } else {
     for (const task of options.changedTasks || []) updateTaskCard(task);
   }
+  /* UP 下拉的选项来自当前任务快照:任务集变了(新增/删除/换 UP)就跟着刷新。
+     只在下载页刷——切到别的页面时不去动别的页的控件。 */
+  if (state.mode === 'downloads') syncFilterControls();
   if (forceRender || (options.changedTasks || []).some(t => TASK_TERMINAL.includes(t.status))) {
     loadStats();
     // 任务结束时盘上占用变了:跟着刷新页头的剩余空间(后端 8 秒缓存,便宜)。
@@ -287,6 +537,8 @@ export async function loadDownloads(prefetchedTasks) {
   // 不产生上游请求)。不 await:提示条/空间行晚到不影响列表渲染。
   checkFfmpegNotice();
   loadDiskSpaceNotice();
+  // 筛选状态是本机记忆:进页面先恢复,渲染时按恢复后的条件过滤。
+  restoreFilterMemory();
   cancelDownloadLoad();
   const generation = _loadGeneration;
   const controller = new AbortController();
@@ -1216,14 +1468,35 @@ registerPage('downloads', {
   actionBar: 'delete',
   actionBarSync: syncRedownloadButton,
   emptyRetry: false,
-  emptyHint: (q) => q ? '没有匹配结果（试试其他关键词）' : '还没有下载记录，点右上角「新建下载」开始',
+  /* 筛选(PROD-11)与文本搜索叠加:两者都命中才算留下。
+     过滤只决定「留哪些」,顺序沿用 state.items(进行中置顶 + 其余按时间倒序),
+     切筛选不重排已完成列表。
+     itemFilterActive:当前真的在收窄列表时才走「命中即全展示」——
+     「全部」段要跟没筛选时一样走原窗口,否则一次渲染全部历史任务。 */
+  itemFilter: taskFilterPasses,
+  itemFilterActive: filterActive,
+  /* 空态文案:筛选生效时要说清「被筛选条件挡掉了」,不是「没有记录」;
+     只有文本搜索(没有筛选)时仍是既有的「没有匹配结果」。 */
+  emptyHint: (q) => {
+    if (!filterActive()) {
+      return q ? '没有匹配结果（试试其他关键词）' : '还没有下载记录，点右上角「新建下载」开始';
+    }
+    return filterEmptyHint('还没有下载记录，点右上角「新建下载」开始', q);
+  },
   /* 统计口径唯一由 metaText 提供,不再旁路直写 meta 行:旧 updateDownloadsMeta
      先写「已下载 N 条」,renderDefaultList 随后覆盖成「共 N 条」,SSE 增量路径
-     又写回——同一位置两种文案来回跳(2026-11-11 复现)。 */
+     又写回——同一位置两种文案来回跳(2026-11-11 复现)。
+
+     筛选生效时口径不变(「已下载 N 条」是全局口径,不随筛选变),
+     但要补一句「筛选后 N 条」,否则用户不知道眼前这屏是全部还是一部分。 */
   metaText: (q, pairs) => {
     if (q) return `共 ${state.items.length} 条 · 匹配 ${pairs.length}`;
     const done = state.items.filter(item => item.status === 'done').length;
     const active = state.items.filter(item => TASK_ACTIVE.includes(item.status)).length;
-    return `已下载 ${done} 条` + (active ? ` · 进行中 ${active}` : '');
+    const base = `已下载 ${done} 条` + (active ? ` · 进行中 ${active}` : '');
+    if (filterActive() && pairs.length !== state.items.length) {
+      return base + ` · 筛选出 ${pairs.length} 条`;
+    }
+    return base;
   },
 });

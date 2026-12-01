@@ -114,6 +114,22 @@
             </span>
           </div>
         </div>
+        <!-- 下载记录筛选(PROD-11):纯前端过滤,零新增请求。
+             状态分段复用既有「沙发」形态(.uc-auto-row/.uc-auto-pill,与 UP 卡/
+             合集卡/收藏卡的自动下载档位同一套控件与交互约定);
+             「按 UP」用既有 <select> 形态。选项由 downloads.js 渲染。
+
+             放在 page-head **之外**(内容区第一行)而不是页头里:页头是吸顶的,
+             放进去会让下载页首卡比其他页低一整行——而「所有页面首卡落在同一
+             水平线」是用户报障后定的不变量(见 test_frontend.py 的
+             test_sub_info_row_height_uniform_across_pages)。筛选控件因此
+             不随滚动常驻:下载记录页条目不多,滚回顶部即可再操作,
+             这个取舍比跨页错位划算。 -->
+        <div class="dl-filters" id="dl-filters">
+          <div class="uc-auto-row" id="dl-status-segs" role="group" aria-label="按状态筛选下载记录"></div>
+          <select id="dl-up-filter" aria-label="按 UP 主筛选下载记录"></select>
+          <button type="button" class="ghost dl-filter-clear" id="dl-filter-clear" hidden>清除筛选</button>
+        </div>
         <!-- ffmpeg 缺失提示:缺它绝大多数视频档位下载不了(2026-11-30 TECH-01)。
              由 downloads.js 检查 /api/app/info 后显示,可关闭。 -->
         <div class="page-warn warn" id="dl-ffmpeg-warn" hidden>

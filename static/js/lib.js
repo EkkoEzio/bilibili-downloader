@@ -269,14 +269,62 @@ function matchesQuery(it, q) {
   return t.includes(q) || u.includes(q);
 }
 
+/* ---------- 页级额外过滤(PROD-11 下载记录筛选) ----------
+
+   页控制器可注册 itemFilter(it) => boolean,与文本过滤**叠加**(AND)。
+   放在这里而不是各页自己写一遍,是为了让「过滤」与「排序」彻底分开:
+   visiblePairs 只决定**留哪些**,顺序永远由 state.items 决定——
+   切筛选不会把已完成列表按时间重排,列表不跳动。
+
+   itemFilterActive() 说明该过滤**当前是否真的在收窄列表**
+   (缺省:注册了 itemFilter 就算生效)。页面用它区分「筛选器开着但
+   当前是『全部』」与「正在按某条件筛」——前者要走原窗口语义,
+   不能把整页任务一次性全渲染出来。
+
+   当前页没注册 itemFilter 就没有额外过滤,其它页面行为一字不变。 */
+function activeItemFilter() {
+  const ctrl = page();
+  if (!ctrl || typeof ctrl.itemFilter !== 'function') return null;
+  if (typeof ctrl.itemFilterActive === 'function') {
+    return ctrl.itemFilterActive() ? ctrl.itemFilter : null;
+  }
+  return ctrl.itemFilter;
+}
+
+/* 有额外过滤时,命中项**已经全展示**了(见 visiblePairs 的窗口语义),
+   无限滚没有东西可再推进——不推进才不会白白重建 DOM。 */
+function hasActiveItemFilter() {
+  return !!activeItemFilter();
+}
+
+/* 谓词出错时**放行**而不是隐藏:过滤器的 bug 不该让用户的记录凭空消失
+   (宁可多显示几条,也不要静默吞掉记录)。 */
+function itemFilterPasses(it, filter) {
+  try { return !!filter(it); }
+  catch (error) { return true; }
+}
+
 /* 当前应渲染的 (条目, 稳定业务 ID) 对。遍历 state.items 只负责维持顺序，
-   选择与反查均不再依赖位置；搜索或刷新重排不会把操作转移到另一条记录。 */
+   选择与反查均不再依赖位置；搜索或刷新重排不会把操作转移到另一条记录。
+
+   额外过滤(PROD-11):页控制器注册的 itemFilter 与文本过滤**叠加**(AND),
+   但**绝不重排**——顺序永远由 state.items 给的那一套决定(下载页是
+   「进行中置顶 + 其余按时间倒序」)。切筛选不会把已完成列表按时间重排。
+
+   窗口语义(与既有文本过滤一致):
+   - 有任何过滤条件(文本 / itemFilter)→ 命中即全展示,不按 shown 窗口截断;
+     否则命中项落在原窗口之外时会被算成「没有记录」——用户明明还有
+     失败/中断的记录,却看到一句空态;
+   - 没有过滤条件 → 按原窗口(index < state.shown)截断。 */
 export function visiblePairs(q) {
   const pairs = [];
+  const filter = activeItemFilter();
+  const filtering = !!q || !!filter;
   state.items.forEach((it, index) => {
-    if (q ? matchesQuery(it, q) : index < state.shown) {
-      pairs.push({ it, id: itemBusinessId(it) });
-    }
+    if (!filtering && !(index < state.shown)) return;
+    if (q && !matchesQuery(it, q)) return;
+    if (filter && !itemFilterPasses(it, filter)) return;
+    pairs.push({ it, id: itemBusinessId(it) });
   });
   return pairs;
 }
@@ -346,6 +394,7 @@ function infiniteMode() {
 
 export function maybeFillScreen() {
   if (_filling || getLibSearchQuery()) return;
+  if (hasActiveItemFilter()) return;
   if (infiniteMode() === 'none') return;
   const sc = document.querySelector('.content');
   if (!sc || sc.scrollHeight > sc.clientHeight + 2) return;
@@ -359,6 +408,7 @@ export function maybeFillScreen() {
 
 export function maybeLoadMore() {
   if (getLibSearchQuery()) return;
+  if (hasActiveItemFilter()) return;
   if (infiniteMode() === 'none') return;
   advanceDefaultChunk();
 }
@@ -530,8 +580,15 @@ export function renderLibList(pairs, container, options = {}) {
   if (pairs.length === 0) {
     const ctrl = page();
     const q = getLibSearchQuery();
+    /* 空态按文案规范写「为什么空 + 下一步」。兜底话术(页面没给 emptyHint
+       时用)也必须带下一步:空态分支默认挂 data-lib-retry 的「重试」,
+       但 emptyRetry:false 的页面没有按钮——所以兜底话术不能把话说死在
+       「点某枚按钮」上,得给一个按钮在不在都成立的下一步(刷新重试)。
+       只写「暂无内容」等于把用户丢在一句状态描述上。
+       搜索态的 0 结果仍是「没有匹配结果」,语义归搜索,不归本页。 */
     const hint = ctrl.emptyHint ? ctrl.emptyHint(q)
-      : (q ? '没有匹配结果（试试其他关键词）' : '暂无内容（可能 B 站限流或账号无数据）');
+      : (q ? '没有匹配结果（试试其他关键词）'
+        : '这里还没有内容。可能是 B 站限流或账号无数据，可以刷新页面重试');
     if (isSearchMode(state.mode)) {
       /* 站内搜索 0 结果:原「重试」调的是页面 retry(首页会重载推荐流),
          点一下就把搜索结果冲掉了。给「清空搜索」退出搜索并让页面 exit
