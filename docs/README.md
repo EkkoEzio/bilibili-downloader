@@ -2,7 +2,7 @@
 doc: README
 title: 文档总入口
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 增删文档、调整阅读路径、改变文档职责
 ---
@@ -139,4 +139,4 @@ scripts/release.sh                               # 发版（bump → commit → 
 
 ## 版本
 
-当前文档对应应用 **2.14.0**（commit `de2c369`）。代码优先：文档与代码冲突时，以代码为准，并提 issue/改动记录修正文档。
+当前文档对应应用 **2.15.0**（commit `29f9c8f`）。代码优先：文档与代码冲突时，以代码为准，并提 issue/改动记录修正文档。

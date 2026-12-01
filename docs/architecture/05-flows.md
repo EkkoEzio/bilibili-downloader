@@ -2,7 +2,7 @@
 doc: architecture/05-flows
 title: 关键链路
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 改下载/播放/追更/登录主流程、加分支或失败路径
 ---

@@ -2,7 +2,7 @@
 doc: architecture/00-overview
 title: 系统全景
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 增删顶层模块、改变进程/线程模型、改变启动顺序、引入新外部依赖
 ---

@@ -2,7 +2,7 @@
 doc: AGENT-PLAYBOOK
 title: Agent 作业手册
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 工作流、验证命令、常见坑、禁区变化
 ---

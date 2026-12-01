@@ -2,7 +2,7 @@
 doc: product/05-optimization-plan
 title: 产品优化方案（2026-11）
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 条目状态变化、优先级调整、使用画像更新
 ---

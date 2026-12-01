@@ -2,7 +2,7 @@
 doc: architecture/06-runtime-limits
 title: 运行时、并发与容量
 status: current
-applies_to: 2.14.0
+applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 改线程模型、锁、容量上限、冷却参数、超时
 ---
