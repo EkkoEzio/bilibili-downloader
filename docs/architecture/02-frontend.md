@@ -220,6 +220,8 @@ startTaskUpdates()
 - 站内搜索 0 结果：空态动作是「清空搜索」（`data-search-exit`：清空输入并 `exitSearch`，页面 exit 还原列表），不再给会重载推荐流的「重试」；非搜索空态仍是 `data-lib-retry` 的「重试」，`emptyRetry:false` 的页面无按钮。动作复用既有 `.ghost` 按钮，不新增样式。
 
 - `search.js`：顶栏唯一搜索框。`home` / `subs` 回车走全站搜索（`/api/search`）；其余页是本地过滤。搜索响应带页面归属，切页后不得铺进目标页。
+- **搜索结果翻页**：`SEARCH_PAGE_SIZE=20` 与后端 `page_size` 同源；满页才认为可能还有下一页。点「加载更多」请求 `page+1` 并走目标的 `append(items, q)`（home 用 `appendItems` 按业务 ID 去重，subs 按 mid 去重）；**页码只在成功后推进**，失败保留按钮重试同一页。目标没实现 `append` 就不显示按钮（避免「加载更多」把已有结果替换掉）。
+- **UP 搜索关注态**：搜索接口本身不带关注关系（逐卡查 `/x/relation` 会撞风控）。`subscriptions.js` 在首屏与每次追加后用 `/api/relation/status?mids=` 批量回填（读关注列表 10 分钟缓存）；回填前记基线，**用户请求在途期间的点击不被慢响应撤销**。
 - `follow.js`：批量查 `/api/relation/status?mids=...`；点击关注/取关调 `/api/relation/modify`，成功后就地同步所有同 mid 胶囊（`syncFollowState`）。卡片渲染完必须 `refreshFollowChips()`。
 
 ## 10. 登录与账号代际
