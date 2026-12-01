@@ -2,8 +2,8 @@
 doc: decisions/README
 title: 架构决策记录（ADR）索引
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 新增 ADR、决策被取代
 ---
 

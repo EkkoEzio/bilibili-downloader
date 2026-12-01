@@ -2,8 +2,8 @@
 doc: architecture/09-optimization-plan
 title: 技术优化方案（2026-11）
 status: current
-applies_to: 2.13.0
-verified: 2026-11-30 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 工作包状态变化、基线重测、条目增删
 ---
 

@@ -2,8 +2,8 @@
 doc: architecture/02-frontend
 title: 前端架构
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 增删前端模块、改页控制器契约、改状态模型、改样式体系
 ---
 

@@ -2,8 +2,8 @@
 doc: standards/01-files
 title: 文件与目录规范
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 增删目录、改打包白名单、改命名约定、改清理口径
 ---
 

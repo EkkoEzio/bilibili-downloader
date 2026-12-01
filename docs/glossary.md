@@ -2,8 +2,8 @@
 doc: glossary
 title: 术语表
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 出现新领域词、上下游接口改名、档位/状态命名变化
 ---
 

@@ -2,8 +2,8 @@
 doc: README
 title: 文档总入口
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 增删文档、调整阅读路径、改变文档职责
 ---
 

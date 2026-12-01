@@ -2,8 +2,8 @@
 doc: architecture/04-api
 title: HTTP API 参考
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协议
 ---
 

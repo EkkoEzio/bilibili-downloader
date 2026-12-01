@@ -2,8 +2,8 @@
 doc: standards/02-docs
 title: 文档规范
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 文档体系、模板、ID 规则、维护流程变化
 ---
 
@@ -34,8 +34,8 @@ update_when: 文档体系、模板、ID 规则、维护流程变化
 doc: architecture/04-api        # 唯一文档 ID = 相对 docs/ 的路径（无 .md）
 title: HTTP API 参考
 status: current                 # current | draft | deprecated
-applies_to: 2.13.0              # 适用的应用版本
-verified: 2026-11-29 @ 794d197  # 最后核对日期 @ commit
+applies_to: 2.14.0              # 适用的应用版本
+verified: 2026-12-01 @ 2f1aa85  # 最后核对日期 @ commit
 update_when: 增删路由、改字段、改错误码
 ---
 ```

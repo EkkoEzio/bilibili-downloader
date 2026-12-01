@@ -2,8 +2,8 @@
 doc: architecture/03-data-and-state
 title: 数据与状态模型
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 改 tasks.json/up_list.json 字段、改状态机、改 manifest 结构、加持久化文件
 ---
 

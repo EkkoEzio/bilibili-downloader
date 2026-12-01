@@ -2,8 +2,8 @@
 doc: product/01-requirements
 title: 产品需求全集
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 新增/下线功能、改验收标准、改优先级
 ---
 

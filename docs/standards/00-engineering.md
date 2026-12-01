@@ -2,8 +2,8 @@
 doc: standards/00-engineering
 title: 工程规范
 status: current
-applies_to: 2.13.0
-verified: 2026-11-29 @ 794d197
+applies_to: 2.14.0
+verified: 2026-12-01 @ 2f1aa85
 update_when: 技术栈、测试策略、提交流程、依赖策略变化
 ---
 
