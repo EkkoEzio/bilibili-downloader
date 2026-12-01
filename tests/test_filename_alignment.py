@@ -5,6 +5,7 @@
 同名冲突拒绝覆盖,交用户在 UI 上处理。
 """
 from pathlib import Path
+import os
 
 import pytest
 import yt_dlp
@@ -100,7 +101,8 @@ def test_base_opts_multi_part_and_up_dir(monkeypatch):
     _mk_task("ot2", title="合集: 第一季", uploader="远古/野", page=2)
     try:
         o = downloader._base_opts("best", 2, "ot2")
-        assert o["outtmpl"].endswith("远古_野/合集_ 第一季 - P2.%(ext)s")
+        assert o["outtmpl"].endswith(
+            os.path.join("远古_野", "合集_ 第一季 - P2.%(ext)s"))
     finally:
         downloader._tasks.pop("ot2", None)
 

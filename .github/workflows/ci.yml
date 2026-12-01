@@ -146,7 +146,7 @@ jobs:
           # requirements*.txt 覆盖运行时与构建依赖;
           # desktop.py 与 runtime_paths.py 是打包进产物的两个源文件。
           if printf '%s\n' "$CHANGED" \
-              | grep -qE '^(packaging/|scripts/build_local\.sh$|requirements[^/]*\.txt$|desktop\.py$|runtime_paths\.py$)'; then
+              | grep -qE '^(packaging/|scripts/build_local\.sh$|scripts/fetch_ffmpeg\.py$|requirements[^/]*\.txt$|desktop\.py$|runtime_paths\.py$)'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "动了打包链路,跑演练"
           else

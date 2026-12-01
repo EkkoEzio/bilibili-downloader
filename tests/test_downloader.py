@@ -3,6 +3,7 @@
 不依赖 yt-dlp mock(易死锁),改用源码静态分析 + 简单业务测试。
 """
 import ast
+import os
 import inspect
 from pathlib import Path
 
@@ -1031,7 +1032,10 @@ def test_base_opts_sort_by_up_and_extras(monkeypatch):
     _mk_task("bo1", title="多P 视频", uploader="某UP", page=2)
     try:
         o = downloader._base_opts("30016+30280", 2, "bo1")
-        assert o["outtmpl"].endswith("某UP/多P 视频 - P2.%(ext)s")
+        # outtmpl 由产品代码用 os.path.join 拼,Windows 上是反斜杠:
+        # 期望值也走 os.path.join,否则 Windows CI 上必红。
+        assert o["outtmpl"].endswith(
+            os.path.join("某UP", "多P 视频 - P2.%(ext)s"))
         assert o["writethumbnail"] is True
         assert o["writesubtitles"] is True
         assert o["subtitleslangs"]

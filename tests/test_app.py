@@ -494,7 +494,9 @@ def test_task_reveal_opens_file(client, monkeypatch):
                         lambda p: revealed.append(str(p)) or True)
     r = client.post("/api/task/abc/reveal").get_json()
     assert r["ok"] and r["found"] is True
-    assert revealed == ["/dl/UP/视频.mp4"]
+    # 期望值也走 Path:Windows 上 str(Path("/dl/...")) 是反斜杠,
+    # 拿 POSIX 字面量比会在 Windows CI 上必红(2026-12-01 实测)。
+    assert revealed == [str(Path("/dl/UP/视频.mp4"))]
 
 
 def test_task_reveal_falls_back_to_download_dir(client, monkeypatch):
@@ -509,7 +511,7 @@ def test_task_reveal_falls_back_to_download_dir(client, monkeypatch):
     monkeypatch.setattr(app_module.config, "DOWNLOAD_DIR", Path("/dl"))
     r = client.post("/api/task/abc/reveal").get_json()
     assert r["ok"] and r["found"] is False
-    assert opened == ["/dl"]
+    assert opened == [str(Path("/dl"))]
 
 
 # ---------- 我追的合集(2026-08-18) ----------

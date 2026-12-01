@@ -73,10 +73,13 @@ def _fsync_file(path: Path) -> None:
     """
     fd = None
     try:
-        # 优先 O_RDONLY:fsync 刷的是「这个 inode 的脏页」,与 fd 的读写
-        # 模式无关(POSIX/Linux/macOS 均可)。少数网络文件系统对只读 fd 的
-        # fsync 返回 EBADF/EINVAL,那种卷退回 O_RDWR 再试一次。
-        for flags in (os.O_RDONLY, os.O_RDWR):
+        # POSIX 上优先 O_RDONLY(只读句柄也能 fsync,对网络盘更宽容);
+        # Windows 上必须 O_RDWR:os.fsync 走 FlushFileBuffers,只读句柄会
+        # 抛 EBADF,于是每次写敏感文件都报「fsync 失败」——断电保护形同
+        # 虚设,还让日志每次落盘刷一条 ERROR(2026-12-01 CI 实测)。
+        modes = ((os.O_RDWR, os.O_RDONLY) if os.name == "nt"
+                 else (os.O_RDONLY, os.O_RDWR))
+        for flags in modes:
             try:
                 fd = os.open(str(path), flags)
                 break
