@@ -935,3 +935,291 @@ document.addEventListener('click', (e) => {
 
 renderAbQuality();
 
+/* ---------- 批量提交的自动分批(PROD-09) ----------
+
+   后端单次批量请求的上限仍是 MAX_PLAYLIST_ITEMS(100 项;parsing.py 与
+   /api/batch/* 的硬边界,**不动**)。「超过 100 项」不再让用户回去重新分批:
+   一次用户操作在这里切成若干批、顺序提交,批间显示「第 i / n 批」。
+   新建下载抽屉(newdl.js)与列表页批量条(pages/downloads.js)共用这一份——
+   两处各抄一份,「重试哪一批」「失败怎么汇总」必然漂移。
+
+   三个不变量:
+   1. parse_busy(TECH-06 的解析并发闸排队超时,HTTP 429 + code=parse_busy)
+      是「现在排不上队」,不是「这一批坏了」:读 Retry-After 退避后**重试
+      同一批**,不把它计成「第 M 批失败」。重试次数(3 次)与累计等待
+      (60 秒)都有上限,耗尽才计入失败。
+   2. 某批失败默认停在那里并汇总「已提交几批、第几批失败、为什么」,
+      不为「凑完」继续往下打——风控/容量已经出手时继续只会更糟。
+   3. 提交前用 /api/tasks 做容量预检,装不下就在**开始前**说清楚,
+      而不是提交到一半才失败。 */
+
+/* 镜像后端硬边界(后端没有接口暴露这两个数,只能镜像 + 自纠正):
+   - BATCH_CHUNK_SIZE ← parsing.MAX_PLAYLIST_ITEMS;
+   - TASK_QUEUE_LIMIT / TASK_HISTORY_LIMIT ← taskstore.MAX_PENDING_TASKS /
+     MAX_TOTAL_TASKS。
+   tests/test_batch_chunking.py 会断言两侧相等:后端改了常量而这里没跟,
+   测试会红,不会让镜像长期悄悄骗人。另外服务端每次容量拒绝都会在 409 里
+   带回 capacity/limit/current,noteTaskCapacityError 用真实值覆盖镜像。 */
+export const BATCH_CHUNK_SIZE = 100;
+export const BATCH_RETRY_MAX = 3;
+export const BATCH_RETRY_FALLBACK_MS = 5000;      // 没带 Retry-After 时的退避基数
+export const BATCH_RETRY_WAIT_MAX_MS = 30000;     // 单次等待上限
+export const BATCH_RETRY_TOTAL_WAIT_MS = 60000;   // 一批累计等待上限
+export const TASK_QUEUE_LIMIT = 500;
+export const TASK_HISTORY_LIMIT = 10000;
+
+let _taskCapacityLimits = { pending: TASK_QUEUE_LIMIT, total: TASK_HISTORY_LIMIT };
+
+/* 当前生效的容量上限(镜像值,被服务端的真实值纠正过就取真实值)。 */
+export function batchCapacityLimits() {
+  return { pending: _taskCapacityLimits.pending, total: _taskCapacityLimits.total };
+}
+
+/* 服务端容量拒绝(409 task_capacity_exceeded)自带 capacity/limit/current,
+   比镜像值权威:收到就更新,后续预检用真实上限。 */
+export function noteTaskCapacityError(error) {
+  const payload = error && error.payload;
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.code !== 'task_capacity_exceeded') return;
+  const limit = Number(payload.limit);
+  if (!Number.isFinite(limit) || limit <= 0) return;
+  if (payload.capacity === 'pending') _taskCapacityLimits.pending = limit;
+  else if (payload.capacity === 'total') _taskCapacityLimits.total = limit;
+}
+
+/* 按 size 切片,保持原顺序(批内顺序就是用户看到的顺序)。 */
+export function batchChunks(items, size = BATCH_CHUNK_SIZE) {
+  const list = Array.isArray(items) ? items : [];
+  const step = Number.isFinite(size) && size > 0 ? Math.floor(size) : BATCH_CHUNK_SIZE;
+  const chunks = [];
+  for (let i = 0; i < list.length; i += step) chunks.push(list.slice(i, i + step));
+  return chunks;
+}
+
+/* parse_busy:HTTP 429 + code=parse_busy(见 app.api_errors)。两个来源都认:
+   HttpError 把响应体 code 拆到 error.code,兜底再看 payload.code。 */
+export function batchIsParseBusy(error) {
+  if (!error) return false;
+  if (error.code === 'parse_busy') return true;
+  const payload = error.payload;
+  return !!payload && typeof payload === 'object' && payload.code === 'parse_busy';
+}
+
+/* too_many_items:后端「这一批/这个链接超过 100 项」的明确拒绝。 */
+export function batchIsTooMany(error) {
+  if (!error) return false;
+  if (error.code === 'too_many_items') return true;
+  const payload = error.payload;
+  return !!payload && typeof payload === 'object' && payload.code === 'too_many_items';
+}
+
+/* 退避时长:Retry-After 是**响应头**(net.js 已读进 HttpError.retryAfter,
+   秒数字符串;parse_busy 的 JSON body 里没有这个字段),按 2^attempt 放大,
+   单次封顶 30 秒;没有头(或 HTTP-date 形态解析不成数字)就按 5 秒起步。 */
+export function batchRetryDelayMs(error, attempt = 0, fallbackMs = BATCH_RETRY_FALLBACK_MS) {
+  const raw = error && error.retryAfter != null ? Number(error.retryAfter) : NaN;
+  const base = Number.isFinite(raw) && raw > 0 ? raw * 1000 : fallbackMs;
+  const grown = base * (2 ** Math.max(0, attempt));
+  return Math.min(BATCH_RETRY_WAIT_MAX_MS, Math.max(0, Math.round(grown)));
+}
+
+function defaultBatchSleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, Math.max(0, ms)); });
+}
+
+/* 一次请求的 parse_busy 退避重试。只吃这一种错误:
+   风控(upstream_rate_limited)、容量、参数错都原样抛给调用方。 */
+export async function requestWithParseBusyRetry(action, options = {}) {
+  const {
+    sleep = defaultBatchSleep,
+    maxRetries = BATCH_RETRY_MAX,
+    totalWaitCapMs = BATCH_RETRY_TOTAL_WAIT_MS,
+    onRetry = null,
+  } = options;
+  let waited = 0;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await action(attempt);
+    } catch (error) {
+      if (!batchIsParseBusy(error) || attempt >= maxRetries) throw error;
+      const delay = batchRetryDelayMs(error, attempt);
+      if (waited + delay > totalWaitCapMs) throw error;
+      waited += delay;
+      if (onRetry) onRetry(delay, attempt + 1);
+      await sleep(delay);
+    }
+  }
+}
+
+/* 进度文案的唯一出口:「第 i / n 批」。 */
+export function batchProgressText(index, count) {
+  return `第 ${index} / ${count} 批`;
+}
+
+/* 失败原因:容量拒绝用服务端带回的真实数字说清,其余用服务端文案。 */
+export function batchErrorText(error) {
+  const payload = error && error.payload;
+  if (payload && payload.code === 'task_capacity_exceeded') {
+    const label = payload.capacity === 'pending' ? '等待队列' : '任务记录';
+    return `${label}装不下（上限 ${payload.limit} 条，已有 ${payload.current} 条，`
+      + `本批 ${payload.requested} 条）`;
+  }
+  const message = error && error.message ? String(error.message) : '';
+  return message || '请求失败';
+}
+
+/* 单个链接解析出超过 100 项:后端 resolve_playlist 的 playlistend 就卡在
+   101、也没有翻页/偏移参数,前端无法把一个链接切成两半——只能给一条
+   **能走通**的出路。label 是出问题的链接(多行粘贴时指出是哪一条)。 */
+export function batchParseOverflowText(label = '') {
+  const which = label ? `链接「${label}」` : '这个链接';
+  return `${which}一次解析出超过 100 项，单个链接无法自动分批：`
+    + '请把要下的视频逐条复制、分行粘贴（每行一条），多行会自动按每 100 条分批。';
+}
+
+/* 成功文案。分多批时把批数说出来,用户知道刚才点了 250 项 = 3 批。
+   count:实际入队条数(后端会把「同一视频同一档位正在下载」的重复项跳过并
+   不计进 task_ids,用提交条数会虚报),缺省退回提交条数。
+   「（跳过 N 个已下载）」由各入口自己拼(两个入口的过滤谓词与计数不同)。 */
+export function batchSuccessText(summary, count = null) {
+  const sent = Number(summary && summary.submittedCount) || 0;
+  const added = count == null ? sent : Math.max(0, Number(count) || 0);
+  const batches = Number(summary && summary.submittedBatches) || 0;
+  return `已加入 ${added} 个下载任务${batches > 1 ? `（分 ${batches} 批提交）` : ''}`;
+}
+
+/* 失败汇总:已提交几批、第几批失败、为什么、还剩几批没提交。
+   一批都没提交时不编「已提交 0 批」的废话;整次操作只有一批时也不加
+   「第 1 / 1 批」——那种前缀对用户没有信息量(一条链接解析失败也走这里)。
+   reasonOverride:调用方知道更具体的原因时(例如「某条链接自己就超 100 项」)
+   用它替换错误原文,批数信息仍然保留。 */
+export function batchFailureText(summary, reasonOverride = '') {
+  const info = summary || {};
+  const batchCount = Number(info.batchCount) || 0;
+  const done = Number(info.submittedBatches) || 0;
+  const failed = Math.max(0, Number(info.failedIndex) || 0) + 1;
+  const reason = reasonOverride || batchErrorText(info.error);
+  const head = batchCount <= 1 ? reason : `第 ${failed} / ${batchCount} 批失败：${reason}`;
+  if (done <= 0) return head;
+  const rest = Math.max(0, batchCount - done);
+  return `已提交 ${done} / ${batchCount} 批（${Number(info.submittedCount) || 0} 项）；`
+    + `${head}；其余 ${rest} 批未提交`;
+}
+
+/* 容量预检的判定(纯函数):tasks 是 /api/tasks 的快照。装不下就返回
+   一句能照着做的说明,装得下返回空串。两道口子对齐
+   taskstore.create_tasks_if_absent:总记录数封顶 + 等待队列(queued)封顶。
+   这是**保守**估计:后端还会跳过「同一视频同一档位正在下载」的重复项,
+   预检按全量算——宁可早说一句,也不要提交到一半才 409。 */
+export function batchCapacityNotice(tasks, count, limits = _taskCapacityLimits) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const add = Math.max(0, Number(count) || 0);
+  if (!add) return '';
+  const queueLimit = Number(limits && limits.pending) || TASK_QUEUE_LIMIT;
+  const historyLimit = Number(limits && limits.total) || TASK_HISTORY_LIMIT;
+  if (list.length + add > historyLimit) {
+    return `任务记录放不下：上限 ${historyLimit} 条，已有 ${list.length} 条，本次 ${add} 条。`
+      + '请先在下载页清除已结束的记录，再回来提交。';
+  }
+  const queued = list.filter(task => task && task.status === 'queued').length;
+  if (queued + add > queueLimit) {
+    return `等待队列放不下：上限 ${queueLimit} 条，已排队 ${queued} 条，本次 ${add} 条。`
+      + '请等队列消化一些，或少选一些再提交。';
+  }
+  return '';
+}
+
+/* 提交前预检:只打本地 /api/tasks(零上游请求)。
+   读不到任务表就**跳过**预检——一次读失败不该挡住用户本来能做的下载;
+   真正装不下时后端仍会 409,那条路径有 batchFailureText 兜底。 */
+export async function batchPreflight(count, options = {}) {
+  const { fetchTasks = () => getJSON('/api/tasks'), limits = _taskCapacityLimits } = options;
+  let tasks = null;
+  try {
+    const response = await fetchTasks();
+    tasks = response && Array.isArray(response.tasks) ? response.tasks : null;
+  } catch (error) {
+    tasks = null;
+  }
+  if (!tasks) return { ok: true, skipped: true, notice: '' };
+  const notice = batchCapacityNotice(tasks, count, limits);
+  return { ok: !notice, skipped: false, notice };
+}
+
+/* 顺序分批提交。options:
+     submit(chunk, meta)  提交一批,返回该批结果(下载=接口响应,解析=解析响应)
+     onProgress(meta)     每批开始前(用于「第 i / n 批」)
+     onBatch(results, meta) 一批成功后收到**结果数组**(默认 1 项;拆分溢出后可能多项)
+     splitOnOverflow      true 时,一批因 too_many_items 被拒且批内不止 1 项,
+                          就拆半重试(多链接粘贴里某个合集自身超 100 条的形状)
+   summary.ok 为 true 表示全部提交完;否则 failedIndex 是 0 基的失败批序号,
+   已成功的批不会被回滚(任务已经入队,如实汇报比假装没发生诚实)。 */
+export async function submitBatched(items, options = {}) {
+  const {
+    submit,
+    onProgress = null,
+    onBatch = null,
+    splitOnOverflow = false,
+    size = BATCH_CHUNK_SIZE,
+    sleep = defaultBatchSleep,
+    maxRetries = BATCH_RETRY_MAX,
+  } = options;
+  const list = Array.isArray(items) ? items : [];
+  const chunks = batchChunks(list, size);
+  const summary = {
+    ok: false,
+    total: list.length,
+    batchCount: chunks.length,
+    submittedBatches: 0,
+    submittedCount: 0,
+    failedIndex: -1,
+    error: null,
+    retries: 0,
+  };
+  if (!chunks.length) {
+    summary.ok = true;
+    return summary;
+  }
+
+  const retryOptions = {
+    sleep,
+    maxRetries,
+    onRetry: () => { summary.retries += 1; },
+  };
+
+  /* 一批内部可能因为溢出被拆成多次请求:结果按顺序收集,对外仍是「一批」。 */
+  const runChunk = async (chunk, meta) => {
+    try {
+      return [await requestWithParseBusyRetry(() => submit(chunk, meta), retryOptions)];
+    } catch (error) {
+      if (splitOnOverflow && chunk.length > 1 && batchIsTooMany(error)) {
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await runChunk(chunk.slice(0, mid), meta);
+        const right = await runChunk(chunk.slice(mid), meta);
+        return [...left, ...right];
+      }
+      throw error;
+    }
+  };
+
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index];
+    const meta = { index: index + 1, count: chunks.length, size: chunk.length };
+    if (onProgress) onProgress(meta);
+    let results;
+    try {
+      results = await runChunk(chunk, meta);
+    } catch (error) {
+      summary.error = error;
+      summary.failedIndex = index;
+      noteTaskCapacityError(error);
+      return summary;   // 默认停止:不在风控/容量下继续打
+    }
+    summary.submittedBatches = index + 1;
+    summary.submittedCount += chunk.length;
+    if (onBatch) onBatch(results, meta);
+  }
+  summary.ok = true;
+  return summary;
+}
+

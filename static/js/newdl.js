@@ -2,7 +2,9 @@
 import { postJSON, isAbortError } from './net.js';
 import { escapeHtml, escapeAttr, formatDuration, pageFromUrl,
          safeHttpUrl, nonNegativeInt } from './util.js';
-import { goPage, isUrlDownloaded, itemBusinessId } from './lib.js';
+import { goPage, isUrlDownloaded, itemBusinessId, submitBatched, batchPreflight,
+         batchIsTooMany, batchParseOverflowText, batchSuccessText, batchFailureText,
+         batchProgressText } from './lib.js';
 import { closeDrawer } from './drawer.js';
 import { announce, setBusy, toast, withPending } from './confirm.js';
 import { subscribeProgress } from './pages/downloads.js';
@@ -261,6 +263,18 @@ export async function startDownload(button = null) {
   }
 }
 
+/* 失败说明里只放链接的前半段:收藏夹/合集链接带长长的查询串,
+   整条塞进提示会把「怎么解决」挤出可视区。 */
+function shortLink(url, max = 42) {
+  const text = String(url || '');
+  return text.length > max ? text.slice(0, max - 1) + '…' : text;
+}
+
+/* 批量解析:多行粘贴超过 100 条链接时自动分批(PROD-09)。
+   单个链接解析出 >100 项(合集/收藏夹/多 P 视频)是后端的硬边界
+   (resolve_playlist 的 playlistend 卡在 101、没有翻页参数),前端切不开,
+   只能给一条能走通的出路(batchParseOverflowText)。
+   解析并发闸排队超时(parse_busy)由 submitBatched 退避后重试同一批。 */
 async function batchParse(lines) {
   const { generation, controller } = beginParseRequest();
   const box = document.getElementById('batch-result');
@@ -272,25 +286,68 @@ async function batchParse(lines) {
   _singleInfo = null;
   replaceBatchItems([]);
   const isSingleList = lines.length === 1;
+  const collected = [];
+  let title = '';
+  let summary = null;
   try {
-    const r = isSingleList
-      ? await postJSON('/api/batch/parse', { url: lines[0] }, { signal: controller.signal })
-      : await postJSON('/api/batch/parse', { urls: lines }, { signal: controller.signal });
-    if (!parseRequestIsCurrent(generation, controller)) return;
-    if (!r.ok) throw new Error(r.error || '解析失败');
-    replaceBatchItems(r.items || []);
-    renderBatchList(r.title || (isSingleList ? '收藏夹/合集' : '多链接'));
+    summary = await submitBatched(lines, {
+      splitOnOverflow: true,
+      submit: async (chunk) => {
+        // 单链接模式带上 url(后端会展开成整个合集并回标题);
+        // 多链接模式走 urls,批内条目数由这里保证 ≤ 100。
+        const body = isSingleList && chunk.length === 1 ? { url: chunk[0] } : { urls: chunk };
+        try {
+          const r = await postJSON('/api/batch/parse', body, { signal: controller.signal });
+          if (!r.ok) throw new Error(r.error || '解析失败');
+          // 成功即收:一批因溢出被拆半时,前半的成功结果不能因为后半失败丢掉。
+          // 重复项由 replaceBatchItems 按业务 ID 去重,不必在这里判重。
+          if (r.title) title = r.title;
+          if (Array.isArray(r.items)) collected.push(...r.items);
+          return r;
+        } catch (error) {
+          // 批内只剩一条链接还报「超过 100 项」,就是**这条链接自己**超了:
+          // 记下来,失败汇总才能指名道姓(否则 100 行粘贴里用户无从下手)。
+          if (chunk.length === 1 && batchIsTooMany(error)) error.overflowLink = chunk[0];
+          throw error;
+        }
+      },
+      onProgress: (meta) => {
+        if (!parseRequestIsCurrent(generation, controller)) return;
+        if (meta.count <= 1) return;
+        const label = '解析中… ' + batchProgressText(meta.index, meta.count);
+        if (btn) btn.textContent = label;
+        box.innerHTML = `<div class="empty"><span class="spinner"></span>${escapeHtml(label)}</div>`;
+      },
+    });
   } catch (error) {
     if (isAbortError(error) || !parseRequestIsCurrent(generation, controller)) return;
     const message = error.message || '请求失败';
     box.innerHTML = '<div class="empty">' + escapeHtml(message) + '</div>';
     announce(message, true);
+    return;
   } finally {
     if (parseRequestIsCurrent(generation, controller)) setBusy(btn, false);
   }
+  if (!parseRequestIsCurrent(generation, controller)) return;
+  replaceBatchItems(collected);
+  /* 失败说明:链接自己超 100 项时点名那条链接(这是唯一走不通的形状);
+     其余按「已提交几批 / 第几批 / 为什么」汇总。 */
+  const overflowLink = summary.error && summary.error.overflowLink;
+  const notice = summary.ok ? '' : batchFailureText(
+    summary,
+    overflowLink ? batchParseOverflowText(shortLink(overflowLink)) : '',
+  );
+  if (!_batchItems.length && notice) {
+    // 一项都没解析出来:沿用既有「错误占位」形态,不留一张空列表。
+    box.innerHTML = '<div class="empty">' + escapeHtml(notice) + '</div>';
+    announce(notice, true);
+    return;
+  }
+  renderBatchList(title || (isSingleList ? '收藏夹/合集' : '多链接'), notice);
+  if (notice) announce(notice, true);
 }
 
-function renderBatchList(title) {
+function renderBatchList(title, notice = '') {
   const box = document.getElementById('batch-result');
   if (_batchItems.length === 0) {
     box.innerHTML = '<div class="empty">未解析出任何视频</div>';
@@ -307,7 +364,10 @@ function renderBatchList(title) {
       ${it.error ? `<span class="bc-meta" style="color:var(--red);">${escapeHtml(it.error)}</span>` : ''}
     </label>`;
   }).join('');
+  /* notice:部分批次失败时的常驻说明(不参与列表重建,放在列表上方)。
+     用既有 .warn 形态,不新造浮层。 */
   box.innerHTML = `
+    ${notice ? `<div class="warn">${escapeHtml(notice)}</div>` : ''}
     <div class="batch-head">「${escapeHtml(title)}」共 ${_batchItems.length} 项</div>
     <div class="toolbar tight">
       <button type="button" class="quiet" onclick="batchToggleAll(true)">全选</button>
@@ -321,7 +381,7 @@ function renderBatchList(title) {
       <select id="batch-quality" aria-label="批量下载清晰度">${QUALITY_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
       <button type="button" class="primary" id="batch-download-btn" onclick="batchDownload(this)">批量下载</button>
     </div>
-    <div class="hint">批量下载按设置的并发数同时进行，其余排队；已下载过的项会自动跳过。</div>`;
+    <div class="hint">批量下载按设置的并发数同时进行，其余排队；已下载过的项会自动跳过。超过 100 项时自动分批提交。</div>`;
   document.querySelectorAll('input[data-bid]').forEach(cb => cb.addEventListener('change', updateBatchCount));
   updateBatchCount();
 }
@@ -335,6 +395,22 @@ function updateBatchCount() {
   const count = document.querySelectorAll('input[data-bid]:checked').length;
   const el = document.getElementById('batch-count');
   if (el) el.textContent = count;
+}
+
+/* 抽屉内的一次失败/部分失败说明:常驻在批量列表上方(不靠 3 秒 toast)。
+   重新解析会整块重建列表(自然清掉),下一次提交开始时也显式清一次。 */
+function setBatchNotice(text) {
+  const box = document.getElementById('batch-result');
+  if (!box) return;
+  let el = document.getElementById('batch-notice');
+  if (!text) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'batch-notice';
+    el.className = 'warn';
+    box.insertBefore(el, box.firstChild);
+  }
+  el.textContent = text;
 }
 
 export async function batchDownload(button = null) {
@@ -360,20 +436,55 @@ export async function batchDownload(button = null) {
     return;
   }
   const submitButton = button || document.getElementById('batch-download-btn');
+  let created = 0;
+  setBatchNotice('');
+  setBusy(submitButton, true, '提交中…');
   try {
-    const r = await withPending(submitButton, '提交中…', async () => {
-      const result = await postJSON('/api/batch/download', { items, label });
-      if (!result.ok) throw new Error(result.error || '启动失败');
-      return result;
+    /* 提交前预检队列/任务史容量:装不下就在**开始前**说清,不提交到一半才失败。 */
+    const pre = await batchPreflight(items.length);
+    if (!pre.ok) {
+      setBatchNotice(pre.notice);
+      announce(pre.notice, true);
+      toast(pre.notice);
+      return;
+    }
+    const summary = await submitBatched(items, {
+      submit: async (chunk) => {
+        const result = await postJSON('/api/batch/download', { items: chunk, label });
+        if (!result.ok) throw new Error(result.error || '启动失败');
+        return result;
+      },
+      onProgress: (meta) => {
+        if (!submitButton || meta.count <= 1) return;
+        submitButton.textContent = `提交中…（${batchProgressText(meta.index, meta.count)}）`;
+      },
+      onBatch: (results) => {
+        for (const result of results) {
+          const ids = result.task_ids || [];
+          created += ids.length;
+          ids.forEach(subscribeProgress);
+        }
+      },
     });
-    const message = `已加入 ${r.count} 个下载任务${skipped ? `（跳过 ${skipped} 个已下载）` : ''}`;
-    announce(message);
-    toast(message);
-    r.task_ids.forEach(subscribeProgress);
-  } catch (error) {
-    const message = error.message || '启动失败';
+    if (summary.ok) {
+      const message = batchSuccessText(summary, created)
+        + (skipped ? `（跳过 ${skipped} 个已下载）` : '');
+      announce(message);
+      toast(message);
+      return;
+    }
+    // 部分失败:如实告知「已提交几批、第几批失败、为什么」,不静默停止。
+    const message = batchFailureText(summary);
+    setBatchNotice(message);
     announce(message, true);
     toast(message);
+  } catch (error) {
+    const message = error.message || '启动失败';
+    setBatchNotice(message);
+    announce(message, true);
+    toast(message);
+  } finally {
+    setBusy(submitButton, false);
   }
 }
 

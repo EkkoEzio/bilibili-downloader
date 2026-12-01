@@ -1,12 +1,14 @@
 /* 下载记录页：稳定任务 ID 状态 + 单一聚合 SSE + 断线兜底轮询。 */
 import { registerPage, state, libDom, renderPage, setItemExtras, LIB_PAGES,
-         goPage, replaceItems, selectedVisibleItems, metaRowHtml } from '../lib.js';
+         goPage, replaceItems, selectedVisibleItems, metaRowHtml,
+         submitBatched, batchPreflight, batchSuccessText, batchFailureText,
+         batchProgressText } from '../lib.js';
 import { getJSON, postJSON, postEmpty, isAbortError } from '../net.js';
 import { emptyStateHtml, loadingStateHtml } from '../lib.js';
 import { icon } from '../icons.js';
 import { escapeHtml, escapeAttr, formatBytes, formatDuration, bvFromUrl, dlKey,
          pageFromUrl, safeHttpUrl, safeDecimalId } from '../util.js';
-import { announce, confirmAction, toast, withPending } from '../confirm.js';
+import { announce, confirmAction, setBusy, toast, withPending } from '../confirm.js';
 
 const TASK_ACTIVE = ['queued', 'downloading', 'merging', 'cancelling', 'retrying'];
 const TASK_STATUS_CN = {
@@ -768,7 +770,55 @@ async function loadStats() {
   } catch (error) { /* 统计失败不影响任务列表 */ }
 }
 
+/* ---------- 批量提交的常驻结果条(PROD-09) ----------
+
+   分批提交是长动作(250 项 = 3 批)。中途某一批失败时只弹 3 秒 toast,
+   用户刚被带到下载页就看不到「第几批失败了、为什么」。这里复用页面既有
+   的 .page-warn 形态(与 ffmpeg 提示同款、可关闭)把结果留在页面上,
+   不新造浮层;关闭按钮用 addEventListener 接线,不走 window 桥。 */
+const BATCH_NOTICE_ID = 'dl-batch-notice';
+const BATCH_NOTICE_TEXT = 'dl-batch-notice-text';
+
+function createBatchNotice() {
+  const page = document.querySelector('.page[data-page="downloads"]');
+  const head = page ? page.querySelector('.page-head') : null;
+  if (!head) return null;
+  const el = document.createElement('div');
+  el.id = BATCH_NOTICE_ID;
+  el.className = 'page-warn warn';
+  el.setAttribute('role', 'status');
+  const text = document.createElement('span');
+  text.className = BATCH_NOTICE_TEXT;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'ghost warn-close';
+  close.setAttribute('aria-label', '关闭提示');
+  close.textContent = '×';
+  close.addEventListener('click', () => { el.hidden = true; });
+  el.append(text, close);
+  head.insertAdjacentElement('afterend', el);
+  return el;
+}
+
+function setBatchNotice(message) {
+  const body = String(message || '');
+  let el = document.getElementById(BATCH_NOTICE_ID);
+  if (!body && !el) return;
+  if (!el) el = createBatchNotice();
+  if (!el) return;
+  const text = el.querySelector('.' + BATCH_NOTICE_TEXT);
+  if (text) text.textContent = body;
+  el.hidden = !body;
+}
+
+function clearBatchNotice() {
+  setBatchNotice('');
+}
+
 /* ---------- 所有内容页共用的批量下载 ---------- */
+/* 超过 100 项时按 100 切批、顺序提交(后端单请求上限不变);批间显示
+   「第 i / n 批」,parse_busy 退避重试同一批,容量不够在开始前就说明。
+   分批/重试/汇总的实现只有一份,在 lib.js(PROD-09)。 */
 export async function libDownload() {
   const selected = selectedVisibleItems();
   if (selected.length === 0) { toast('请至少勾选一项'); return; }
@@ -783,13 +833,58 @@ export async function libDownload() {
   const skipped = items.filter(it => isDownloaded(it.url)).length;
   items = items.filter(it => !isDownloaded(it.url));
   if (items.length === 0) { toast('所选项均已下载过'); return; }
+  const submitButton = document.getElementById('ab-download-btn');
+  let created = 0;
+  clearBatchNotice();
+  setBusy(submitButton, true, '提交中…');
   try {
-    const response = await postJSON('/api/batch/download', { items, label });
-    if (!response.ok) throw new Error(response.error || '启动失败');
-    toast(`已加入 ${response.count} 个下载任务${skipped ? `（跳过 ${skipped} 个已下载）` : ''}`);
-    response.task_ids.forEach(subscribeProgress);
-    goPage('downloads');
-  } catch (error) { toast(error.message); }
+    const pre = await batchPreflight(items.length);
+    if (!pre.ok) {
+      setBatchNotice(pre.notice);
+      toast(pre.notice);
+      announce(pre.notice, true);
+      return;
+    }
+    const summary = await submitBatched(items, {
+      submit: async (chunk) => {
+        const response = await postJSON('/api/batch/download', { items: chunk, label });
+        if (!response.ok) throw new Error(response.error || '启动失败');
+        return response;
+      },
+      onProgress: (meta) => {
+        if (!submitButton || meta.count <= 1) return;
+        submitButton.textContent = `提交中…（${batchProgressText(meta.index, meta.count)}）`;
+      },
+      onBatch: (results) => {
+        for (const response of results) {
+          const ids = response.task_ids || [];
+          created += ids.length;
+          ids.forEach(subscribeProgress);
+        }
+      },
+    });
+    if (summary.ok) {
+      const message = batchSuccessText(summary, created)
+        + (skipped ? `（跳过 ${skipped} 个已下载）` : '');
+      toast(message);
+      announce(message);
+      goPage('downloads');
+      return;
+    }
+    // 部分失败:如实汇总「已提交几批、第几批、为什么」,并把已提交的批次带到下载页核对。
+    const message = batchFailureText(summary);
+    setBatchNotice(message);
+    toast(message);
+    announce(message, true);
+    if (summary.submittedBatches > 0) goPage('downloads');
+  } catch (error) {
+    const message = error.message || '启动失败';
+    setBatchNotice(message);
+    toast(message);
+    announce(message, true);
+  } finally {
+    setBusy(submitButton, false);
+  }
 }
 
 /* (BV, 分P) → 已完成任务的本地播放入口。标题是否变成「点一下本地播放」,
