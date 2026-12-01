@@ -452,8 +452,15 @@ function statusText(status, nowMs = Date.now()) {
   // 这个计数同时包含 UP 与合集/收藏夹订阅的失败,文案不写死「UP」。
   if (failed > 0) parts.push(`上轮 ${failed} 项失败`);
   const nextIn = minutesUntil(s.next_run_at, nowMs);
+  const nextAt = Number(s.next_run_at) || 0;
   if (!throttled && nextIn > 0) parts.push(`下次检查：约 ${nextIn} 分钟后`);
   else if (!throttled && !s.running && !s.scheduler_running) parts.push('后台定时检查未启动');
+  // 到点却没在跑:调度线程可能被系统节流/拖住了。以前这里什么都不显示,
+  // 用户看到的是「上次检查 34 分钟前」却不知道下一轮早该开始了——
+  // 如实说出来(2026-12-01 浏览器实测:nohup 起的后台进程定时器被延迟)。
+  else if (!throttled && !s.running && nextAt > 0 && nextIn <= 0) {
+    parts.push('下次检查：已到点，等待执行');
+  }
   return parts.join(' · ');
 }
 

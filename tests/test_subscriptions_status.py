@@ -305,6 +305,21 @@ check('失败计数为 0 时不显示', !statusText({
   next_run_at: nowS + 60,
 }, now).includes('项失败'), '不应出现 0 项失败');
 
+/* 4b. 到点却没在跑:调度线程可能被系统节流,必须如实说,不能静默省略
+       (2026-12-01 浏览器实测:nohup 起的后台进程定时器被延迟 5 分钟,
+       旧文案把「下次检查」整段吞掉,用户看不出异常)。 */
+const overdue = statusText({
+  running: false,
+  scheduler_running: true,
+  last_rate_limited: false,
+  last_finished_at: nowS - 35 * 60,
+  last_enqueued: 0,
+  next_run_at: nowS - 5 * 60,
+}, now);
+check('已到点未执行要明说', overdue.includes('已到点，等待执行'), overdue);
+check('已到点仍显示上次检查', overdue.includes('35 分钟前'), overdue);
+check('未到点不出现已到点文案', !normal.includes('已到点'), normal);
+
 /* 5. 正在检查:给出进行中文案,不假装「没有新视频」 */
 const running = statusText({ running: true, scheduler_running: true,
   last_finished_at: nowS - 3600, last_enqueued: 5 }, now);
