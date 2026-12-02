@@ -2269,34 +2269,38 @@ def test_search_results_belong_to_current_page():
     lib_src = (_js_dir() / "lib.js").read_text(encoding="utf-8")
     assert "isSearchMode(state.mode)) exitSearch" not in lib_src, \
         "goPage 必须无条件走 exitSearch(在途请求也要中止),不能只在搜索态才走"
-def test_app_icon_assets_exist_and_are_vector_first():
-    """应用图标资产要齐,且源文件是矢量(小尺寸不糊)。
+def test_app_icon_assets_exist_with_raster_master():
+    """应用图标资产要齐,源文件是吉祥物位图主图。
 
-    2026-11-22:顶栏 logo 原是 2px 细描边小电视,30px 下细碎发虚。
-    改为手写矢量 packaging/icon.svg,同一份源文件出 16px–1024px 全尺寸。
+    2026-11-22:顶栏 logo 原是 2px 细描边小电视,30px 下细碎发虚,
+    改为手写矢量 packaging/icon.svg。
+    2026-12-02:品牌形象换成 AI 生成的吉祥物少女(位图无法矢量手绘),
+    源改为 packaging/icon.png(1024 RGBA,圆角方块外透明),全尺寸由
+    Pillow 缩放生成,管线不再依赖 rsvg-convert;旧矢量源退役删除。
     """
     import os as _os
     base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 
-    svg_path = _os.path.join(base, "packaging", "icon.svg")
-    assert _os.path.isfile(svg_path), "图标矢量源文件要在 packaging/icon.svg"
-    svg = open(svg_path, encoding="utf-8").read()
-    assert "<svg" in svg and "viewBox" in svg, "源文件要是矢量 SVG"
-    assert "#fb7299" in svg, "图标要用 B 站粉做品牌色"
+    master = _os.path.join(base, "packaging", "icon.png")
+    assert _os.path.isfile(master), "图标位图源文件要在 packaging/icon.png"
+    from PIL import Image as _Image
+    with _Image.open(master) as _im:
+        assert _im.size == (1024, 1024), "源图要 1024×1024"
+        assert _im.mode == "RGBA", "源图要带透明通道(圆角方块外透明)"
 
     for name in ("icon.icns", "icon.ico"):
         path = _os.path.join(base, "packaging", name)
         assert _os.path.isfile(path), f"打包需要的 {name} 要提交进仓库"
         assert _os.path.getsize(path) > 1000, f"{name} 看起来是空文件"
 
-    assert _os.path.isfile(_os.path.join(base, "static", "icons", "app-icon.png")), \
-        "界面用的图标 PNG 要在"
+    for name in ("app-icon.png", "app-icon-32.png"):
+        assert _os.path.isfile(_os.path.join(base, "static", "icons", name)), \
+            f"界面用的图标 {name} 要在"
 
-    # 顶栏 logo 用的是同一套字形,不能再是旧的细描边版本
+    # 顶栏 logo 与未登录头像占位共用同一份图标 PNG,旧字形要移除
     html = _tpl()
-    assert "M7.55 7.92" in html, "顶栏 logo 要换成新的小电视字形"
-    assert 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"' not in \
-        html.split('class="logo"')[1][:600], "顶栏 logo 不该再是旧的细描边版本"
+    assert "/static/icons/app-icon-32.png" in html, "顶栏 logo 要用应用图标 PNG"
+    assert "M7.55 7.92" not in html, "旧的小电视字形要移除"
 def test_desktop_shell_keeps_running_after_window_close():
     """桌面壳:关窗口要收进后台,不能退出进程。
 

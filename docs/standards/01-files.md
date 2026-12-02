@@ -89,7 +89,7 @@ b站视频下载/
 
 - `packaging/`：spec、iss、pkg 资源、图标源、扫描器。
 - `packaging/bin/` 放内置 ffmpeg/ffprobe，**不入库**（体积 + 许可）。
-- 图标源是 `packaging/icon.svg`；`.icns`/`.ico` 由 `scripts/build_icon.sh` 生成后入库（Windows CI 没有 rsvg-convert）。
+- 图标源是 `packaging/icon.png`（吉祥物位图主图，1024×1024 RGBA，圆角方块外透明）；`.icns`/`.ico` 由 `scripts/build_icon.sh`（Pillow 缩放）生成后入库，iconutil 仅 macOS 可用，Windows CI 不现生成。
 
 ## 3. 命名规范
 
@@ -174,7 +174,7 @@ docs/
 
 | 资源 | 规格 |
 |---|---|
-| `packaging/icon.svg` | 矢量源，B 站粉渐变 + 白色小电视 + 下载箭头 |
+| `packaging/icon.png` | 位图主图，AI 生成原创吉祥物（粉发蓝眼少女），1024 透明底 |
 | `packaging/icon.icns` | mac，按 Apple 规范留边 |
 | `packaging/icon.ico` | Windows，6 档 |
 | `static/icons/app-icon.png` | 界面/账号占位，512 内 |
