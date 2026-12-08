@@ -6,6 +6,7 @@
 
 <!-- 下一版的改动写在这一段;发版脚本会把它转成「## [vX.Y.Z] - 日期」。 -->
 
+## [v2.17.0] - 2026-12-08
 ### 🐛 修复
 
 - **在线播放不再出现声音超前、倒带重播和音画不同步**：画面因网络缓冲停住时，声音以前会继续往前走，等画面恢复又把声音拉回去，听感就是声音重复播放。现在画面停住时声音一起停，画面恢复后在同一位置接着播。
@@ -1128,6 +1129,7 @@
 详见 `docs/BACKLOG.md` 与 git 历史。本版本之前的项目使用「订阅追更 + 待确认」
 的旧交互范式。
 
+[v2.17.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.17.0
 [v2.16.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.16.0
 [v2.15.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.15.0
 [v2.14.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.14.0
