@@ -474,16 +474,29 @@ def test_self_check_runs_green_on_this_machine():
 
 def test_self_check_turns_red_when_scanner_is_blind(monkeypatch):
     """扫描器对自己的家目录失明时,--self-check 必须返回 1(让构建失败)。"""
+    import os
     import pathlib
 
-    monkeypatch.setattr(pathlib.Path, "home",
-                        lambda: pathlib.Path("/Users/some-developer"))
+    # 桩必须是「平台原生可用」的家目录形态(2026-12-08 发版 CI 实测):
+    # Windows 上 pathlib.Path("/Users/some-developer") 是 WindowsPath,str()
+    # 得到不带盘符的 \Users\some-developer —— HOME_PATH_PATTERNS 的 POSIX
+    # 模式(要前导 /)与 Windows 模式(要盘符)都抓不到,canary 变成谁也
+    # 匹配不上的字符串,self_check 在「应拦下」分支反而报失明。POSIX 用
+    # /Users 形态、Windows 用带盘符形态,与真实两平台一致。
+    if os.name == "nt":
+        fake_home = pathlib.Path("C:\\Users\\some-developer")
+        fake_prefix = "C:\\Users\\some-developer\\"
+    else:
+        fake_home = pathlib.Path("/Users/some-developer")
+        fake_prefix = "/Users/some-developer/"
+
+    monkeypatch.setattr(pathlib.Path, "home", lambda: fake_home)
     mod = _load_scanner()
     assert mod.self_check() == 0
 
     # 复现旧实现的失明:把本机家目录硬塞回豁免前缀
     mod.DEFAULT_ALLOW_PREFIXES = list(mod.DEFAULT_ALLOW_PREFIXES) + [
-        "/Users/some-developer/"]
+        fake_prefix]
     assert mod.self_check() == 1
 
 
