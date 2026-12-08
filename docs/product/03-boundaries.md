@@ -2,8 +2,8 @@
 doc: product/03-boundaries
 title: 产品边界与合规
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 2f1aa85
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 增加新能力、改变使用前提、法规/平台条款变化
 ---
 

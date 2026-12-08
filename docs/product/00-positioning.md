@@ -2,8 +2,8 @@
 doc: product/00-positioning
 title: 产品定位与用户
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 2f1aa85
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 目标用户、核心场景、价值主张发生变化
 ---
 

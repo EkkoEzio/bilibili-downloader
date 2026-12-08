@@ -2,8 +2,8 @@
 doc: product/02-ux-spec
 title: 界面与交互规范
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 2f1aa85
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 增删页面/组件、改交互规则、改视觉令牌
 ---
 

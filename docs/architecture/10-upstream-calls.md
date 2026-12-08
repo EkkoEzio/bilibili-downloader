@@ -2,8 +2,8 @@
 doc: architecture/10-upstream-calls
 title: 上游调用清单
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 82f9333
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 增删上游端点、改 governor 分类、改触发时机或频率量级、改新增调用前的算账清单
 ---
 

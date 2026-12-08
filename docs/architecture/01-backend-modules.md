@@ -2,8 +2,8 @@
 doc: architecture/01-backend-modules
 title: 后端模块手册
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 2f1aa85
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 增删模块、改公开函数签名、改模块不变量、改锁纪律
 ---
 

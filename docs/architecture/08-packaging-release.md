@@ -2,8 +2,8 @@
 doc: architecture/08-packaging-release
 title: 打包与发版
 status: current
-applies_to: 2.15.0
-verified: 2026-12-01 @ 2f1aa85
+applies_to: 2.16.0
+verified: 2026-12-08 @ f811696
 update_when: 改构建脚本、CI 矩阵、产物命名、发版流程
 ---
 
