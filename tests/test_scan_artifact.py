@@ -409,15 +409,31 @@ def test_home_prefix_only_allowed_for_generic_ci_accounts(monkeypatch):
     回归(2026-12-07):旧实现无条件把 Path.home() 加进 DEFAULT_ALLOW_PREFIXES,
     开发机上开发者自己的家目录路径因此被放行——本机构建时源码里硬编码
     自己的家目录也能「扫描通过」。home 全部打桩,不依赖任何真实用户名。
+
+    断言必须与平台无关(2026-12-08 发版实测):Windows 上 pathlib 把
+    ``/home/runner`` 规范化成 ``\\home\\runner``,``_home_prefixes`` 输出
+    ``\\home\\runner\\`` 是**正确**行为——扫描器只关心「带尾分隔符的本机
+    家目录前缀」,POSIX/NTFS 两种分隔符形态都合法。期望值改为「该平台
+    真实会产生的那一种」,不再锁死 POSIX 形态;发版闸门(win-x64)验证过
+    旧断言在 Windows 上必红。
     """
     import pathlib
+    from pathlib import PureWindowsPath
 
     def prefixes_for(home_text):
         monkeypatch.setattr(pathlib.Path, "home", lambda: pathlib.Path(home_text))
         return _load_scanner()._home_prefixes()
 
-    assert prefixes_for("/home/runner") == ["/home/runner/"]
-    assert prefixes_for("C:\\Users\\runneradmin") == ["C:\\Users\\runneradmin\\"]
+    def with_trailing_sep(pure):
+        text = str(pure)
+        sep = chr(92) if chr(92) in text else "/"
+        return text + ("" if text.endswith(sep) else sep)
+
+    assert prefixes_for("/home/runner") == \
+        [with_trailing_sep(PureWindowsPath("/home/runner")) \
+         if str(pathlib.Path("/x")) != "/x" else "/home/runner/"]
+    assert prefixes_for("C:\\Users\\runneradmin") == \
+        ["C:\\Users\\runneradmin\\"]
     # 开发者自己的账户名:不放行
     assert prefixes_for("/Users/some-developer") == []
     assert prefixes_for("/home/some-developer") == []

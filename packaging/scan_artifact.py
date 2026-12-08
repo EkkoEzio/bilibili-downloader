@@ -635,8 +635,14 @@ def self_check() -> int:
     generic = (home.name or "").lower() in GENERIC_HOME_NAMES
     with tempfile.TemporaryDirectory(prefix="bd-scan-selfcheck-") as tmp:
         root = Path(tmp)
+        # canary 路径必须用平台原生的 pathlib 拼接(2026-12-08 发版实测):
+        # Windows 上 f"{home}/probe/..." 会产出「反斜杠家目录 + 正斜杠子路径」
+        # 的混合分隔符形态,而豁免前缀是纯反斜杠 —— _allowed_hit 的子串匹配
+        # 匹配不上,CI 通用账户的自检误报「应被放行却报命中」。真实产物里
+        # PyInstaller 写的也是平台原生形态,pathlib 拼接与之一致。
+        probe = str(home / "probe" / "secret")
         (root / "probe.txt").write_text(
-            f'LEAK = "{home}/probe/secret"\n', encoding="utf-8")
+            'LEAK = "' + probe + '"\n', encoding="utf-8")
         problems = scan_text(root, [], DEFAULT_ALLOW_PREFIXES)
     if generic and problems:
         print("[失败] 扫描器自检:CI 通用账户的家目录应被放行,却报了命中",
