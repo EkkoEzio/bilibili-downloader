@@ -168,6 +168,7 @@ update_when: 新增/下线功能、改验收标准、改优先级
 | FR-APP-08 | 国际化 | 界面与稳定 API 文案抽 i18n 字典 | ○（规划） |
 | FR-APP-09 | 诊断快照与导出 | 账号抽屉「诊断」区展示版本行（应用 / yt-dlp / ffmpeg / Python）；可复制诊断 JSON、导出 JSON；**导出不含 Cookie / 凭据 / 账号指纹 / UP UID / 本机路径**（家目录折叠为 `~`）；**整个诊断不产生任何上游请求**（`GET /api/diagnostics` 是纯聚合层） | ✅ |
 | FR-APP-10 | 检查更新 | 账号抽屉「检查更新」按钮，仅点击时向 `api.github.com` 发一次匿名请求（ADR-0013）；显示「已是最新」/「有新版本 vX.Y.Z + Release 链接」/ 按 `reason` 翻译的失败文案；**不经 B 站的请求 governor** | ✅ |
+| FR-APP-11 | 服务器模式（Docker/NAS） | `BD_HOST`+`BD_ACCESS_TOKEN`+`BD_TRUSTED_HOSTS` 显式开启（ADR-0014）：非回环监听缺任一拒绝启动；口令经 Bearer/cookie/`?token=` 兑换；桌面默认行为零变化；提供 Dockerfile 与 compose 示例 | ✅ |
 
 ---
 

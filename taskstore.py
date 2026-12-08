@@ -509,8 +509,21 @@ def _backup_semantically_invalid(path: Path, reason: str) -> None:
     try:
         path.rename(backup)
         log.error("%s 内容无效(%s)，原文件已备份到 %s", path, reason, backup)
+        # 与 storage.read_json 的语法损坏同一契约:「备份过」必须进启动自检
+        # (/api/health → 下载页页头警示条)。只写日志的话,用户的下载历史
+        # 「凭空消失」时界面上没有任何线索(2026-12-07 审查)。
+        storage.record_startup_notice(
+            "corrupt_backup",
+            f"{path.name} 内容无效({reason})，已备份为 {backup.name}",
+            file=str(path), backup=str(backup),
+        )
     except OSError:
         log.exception("%s 内容无效(%s)且备份失败", path, reason)
+        storage.record_startup_notice(
+            "corrupt_backup_failed",
+            f"{path.name} 内容无效({reason})且备份失败",
+            file=str(path),
+        )
 
 
 def _infer_artifact_root(task: dict) -> Optional[Path]:

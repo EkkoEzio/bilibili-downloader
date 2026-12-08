@@ -135,6 +135,10 @@ if "$PYTHON" "$STAGE/packaging/scan_artifact.py" "$CANARY_DIR" \
   exit 1
 fi
 echo "    canary 已按预期被拦下"
+# 第二枚 canary(上一枚的假用户名测不出它):构建机**自己的**家目录。
+# 账户名不通用(开发机)时必须被拦——否则本机构建的「扫描通过」是假绿灯
+# (2026-12-07:旧实现把本机家目录无条件放进了豁免前缀)。
+"$PYTHON" "$STAGE/packaging/scan_artifact.py" --self-check
 # canary 用完即删:不留文件、不进仓库、不进产物。
 rm -rf "$CANARY_DIR" 2>/dev/null || true
 CANARY_DIR=""

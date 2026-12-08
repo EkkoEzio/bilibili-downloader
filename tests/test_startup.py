@@ -182,6 +182,38 @@ def test_schema_migration_records_startup_notice(tmp_path, monkeypatch):
         "写回后文件仍是合法 JSON"
 
 
+@pytest.mark.parametrize("payload", [
+    {"not": "a list"},                             # 顶层不是 list
+    [1, 2],                                        # 条目不是 dict
+    [{"task_id": "dup"}, {"task_id": "dup"}],      # 重复 task_id
+])
+def test_semantic_corruption_records_startup_notice(tmp_path, monkeypatch,
+                                                    payload):
+    """tasks.json 是合法 JSON 但语义不对:备份后同样要进启动自检。
+
+    语法损坏(storage.read_json)早就补录 corrupt_backup;语义损坏在 taskstore
+    层按同一 .corrupt-* 契约备份,却只写了日志——下载历史「凭空消失」时,
+    /api/health 的启动自检里没有任何线索(2026-12-07 审查)。
+    """
+    import taskstore
+
+    src = tmp_path / "tasks.json"
+    src.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(taskstore, "TASKS_FILE", src)
+
+    taskstore._load_persisted()
+
+    assert not src.exists(), "语义损坏的原文件必须改名备份"
+    backups = list(tmp_path.glob("tasks.json.corrupt-*"))
+    assert len(backups) == 1, backups
+    notices = [n for n in storage.get_startup_notices()
+               if n["kind"] == "corrupt_backup"]
+    assert len(notices) == 1, "语义损坏备份必须留下可展示的自检条目"
+    assert "tasks.json" in notices[0]["detail"]
+    assert backups[0].name in notices[0]["detail"]
+    assert notices[0].get("backup") == str(backups[0])
+
+
 def test_fsync_failure_still_reports_success(tmp_path, monkeypatch):
     """fsync 失败不等于写入失败:内容已落盘,只失去断电保护。
 

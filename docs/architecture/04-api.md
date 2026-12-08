@@ -32,9 +32,10 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 
 | code | HTTP | 触发 |
 |---|---:|---|
-| `local_only` | 403 | Host 不是 loopback |
+| `local_only` | 403 | Host 不是 loopback，也不在 `BD_TRUSTED_HOSTS` 白名单 |
 | `cross_site_request` | 403 | `Sec-Fetch-Site` 不是 same-origin/none |
 | `origin_mismatch` | 403 | Origin/Referer 与 Host 不同源 |
+| `access_token_required` | 401 | 设置了 `BD_ACCESS_TOKEN` 而请求未持 `Authorization: Bearer` 头或 `bd_access` cookie（ADR-0014） |
 | `bad_request` / `invalid_field` / `missing_field` | 400 | 参数缺失/类型/范围错误 |
 | `too_many_items` | 400 | 批量/播放列表超过 100 |
 | `invalid_state` | 400 | 当前任务状态不允许该操作 |
@@ -65,6 +66,7 @@ update_when: 增删路由、改请求/响应字段、改错误码、改 SSE 协�
 | `invalid_upstream_response` | 502 | 扫码成功但上游未返回登录凭据 |
 | `no_stream` | 502 | 解析不到可播档位 |
 | `stream_host_not_allowed` | 502 | 回源主机不在白名单 |
+| `upstream_error` | 502 | 上游解析/接口失败（附截断到 300 字的上游原文；裸 `RuntimeError` 之外的未知异常仍回 500 `internal_error`） |
 | `parse_failed` | 502 | 重新下载时重解析失败 |
 | `relation_unavailable` | 502 | 关注状态暂时查不到 |
 | `sse_capacity_exceeded` | 503 | SSE 16 槽已满 |
@@ -228,7 +230,7 @@ data: {"code":"task_stream_failed","message":"任务事件流中断"}
 | GET | `/api/app/update-check` | — | `{ok, update_available, current_version, latest_version, latest_is_prerelease, release_url, reason, message, checked_at, from_cache}`。**仅在用户主动触发时出网**；失败也回 200 + `{ok:false, reason}`（`timeout` / `network_error` / `rate_limited` / `redirect_blocked` / `invalid_version` / `unavailable` …）。不经 B 站的请求 governor |
 | GET | `/api/app/info` | — | `{ok, app_version, yt_dlp_version, ffmpeg {ok, version}, python_version, packaged}`；ffmpeg 检测由桌面壳提供（路由层不起子进程），结果不含可执行文件路径 |
 | POST | `/api/app/quit` | — | `{ok}`；仅打包版；写 `quit.request` |
-| GET | `/api/health` | — | `{ok, version, packaged, notices[], notice_count, ffmpeg}`；启动自检（损坏备份 / 容量超限 / schema 迁移 / fsync 失败）只进内存、不落盘，由本接口暴露 |
+| GET | `/api/health` | — | `{ok, version, packaged, notices[], notice_count, ffmpeg}`；启动自检（损坏备份 / 语义损坏备份 / 容量超限 / schema 迁移 / fsync 失败 / 下载目录不可用回退）只进内存、不落盘，由本接口暴露 |
 | GET | `/api/diagnostics` | — | 诊断快照（纯聚合层）：应用/yt-dlp/ffmpeg/Python 版本、启动告警、认证来源与是否登录（**不含 fingerprint/incarnation/generation**）、governor 冷却与计数、追更最近一轮、任务统计、下载目录可写性与剩余空间、最近若干条**脱敏**错误。**零上游请求、零出站**；家目录折叠为 `~`；凭据参数、16 位以上 hex、9 位以上数字在错误文本里一律替换 |
 
 **配置写语义**：未知键忽略；任一字段非法则整体不写；写盘成功后才切换运行时值。

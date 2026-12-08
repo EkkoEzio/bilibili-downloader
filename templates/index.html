@@ -139,6 +139,14 @@
           <button type="button" class="ghost warn-close" id="dl-ffmpeg-warn-close"
                   onclick="dismissFfmpegWarn()" aria-label="关闭提示">×</button>
         </div>
+        <!-- 启动自检警示条(2026-12-08 复盘 F2):状态文件损坏备份/下载目录回退等
+             只进 /api/health 的内存自检,界面上没有任何出口。downloads.js 进页
+             时读一次,有条目就显示;关闭只藏本次(自检是每次启动重新判定的)。 -->
+        <div class="page-warn warn" id="dl-health-warn" role="status" hidden>
+          <span id="dl-health-warn-text"></span>
+          <button type="button" class="ghost warn-close" id="dl-health-warn-close"
+                  onclick="dismissHealthWarn()" aria-label="关闭提示">×</button>
+        </div>
         <div id="list-downloads" class="lib-list"></div>
       </div>
 

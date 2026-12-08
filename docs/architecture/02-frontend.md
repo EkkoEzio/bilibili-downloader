@@ -263,6 +263,7 @@ startTaskUpdates()
 - `tests/test_app.py` 把**整个前端拼接串**做子串断言：改 CSS/模板/JS 前先 grep 断言字符串，否则改对了也会红。
 - 关键断言包括：`.uc-auto-pill.on` 的 `color:#fff` 前缀、`background:var(...)`、`.pl-seg.on`、`minmax` 轨道公式、顶栏顺序、搜索归属等。
 - `tests/js_runner/pilot_session_test.mjs`：Node + 最小 DOM 桩，真实执行 `player.js/search.js`，验证「迟到响应不落地」。由 pytest 子进程驱动，不得依赖 npm 包。
+- `tests/js_runner/player_robustness_test.mjs`（断流恢复/双轨单飞/切号清预热/本地文件缺失提示等 12 场景）与 `tests/js_runner/ui_hygiene_test.mjs`（角标显隐、解析按钮复位、live region 值变才写等 5 场景）：同款行为驱动，静态断言只锁接线、行为断言锁语义，二者配套。
 - 新增带 `.vi-follow` 的卡片后，渲染器末尾必须 `refreshFollowChips()`。
 
 ## 13. 新增页面 / 卡片 / 控件的检查清单

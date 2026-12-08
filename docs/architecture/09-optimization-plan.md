@@ -1,13 +1,15 @@
 ---
 doc: architecture/09-optimization-plan
 title: 技术优化方案（2026-11）
-status: current
+status: deprecated
 applies_to: 2.15.0
 verified: 2026-12-01 @ 2f1aa85
 update_when: 工作包状态变化、基线重测、条目增删
 ---
 
 # 技术优化方案
+
+> **本文已完结降级（2026-12-07）**：17 个工作包全部完成（§8 状态表）；「明确不做」与触发条件已迁回 [BACKLOG](../BACKLOG.md)。以下内容保留为 2026-11 的历史方案，执行口径以 [Agent 作业手册](../AGENT-PLAYBOOK.md) 为准；文中数字是当时基线，不再更新。
 
 > **结论**：代码底子是健康的——471 个函数中位数 11 行、530 个测试 19 秒全绿、锁序与持久化协议没有反向路径。
 > 真正的缺口集中在三类：**已发布形态的功能缺陷**（安装包不带 ffmpeg 且不检测）、**缺少自动化护栏**
@@ -395,4 +397,4 @@ TECH-08 与 TECH-11 都改 `pages/downloads.js`，TECH-01 与 TECH-08 都改 `ap
 
 - 已完成（2026-11-30）：`status` 为 `current`，`docs/README.md` 的地图已登记。
 - 涉及决策的包落地时补 ADR（至少：TECH-01 内置 ffmpeg、TECH-08 fsync、TECH-17 新增出站目标）。
-- 全部完成或撤销后，本文降级为 `deprecated`，未做项迁回 [BACKLOG](../BACKLOG.md) 并保留触发条件。
+- 已完成（2026-12-07）：本文降级为 `deprecated`，「明确不做」与触发条件已迁回 [BACKLOG](../BACKLOG.md)。「真发版流程未实跑」由维护者下次发版时验证。

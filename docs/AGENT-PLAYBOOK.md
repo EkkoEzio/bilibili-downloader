@@ -93,8 +93,8 @@ PY
 2. 全量测试绿。
 3. `scripts/release.sh [版本号]`（不带参数 = minor +1）。
 4. 复核 diff：VERSION/CHANGELOG/README/iss 四处一致。
-5. 确认 Actions 三个 job 绿、五个产物在。
-6. 发版后补 Release 标题与正文（`gh release edit`）。
+5. 确认 Actions 构建与 release job 全绿、五个产物在。
+6. Release 标题与正文由 CI 从 CHANGELOG 自动生成；想换标题才手动 `gh release edit`。
 
 ## 3. 验证矩阵
 
@@ -108,12 +108,13 @@ PY
 | 文档 | `pytest tests/test_docs.py -q` | 全量 |
 | 前端会话行为 | `pytest tests/test_app.py -q -k pilot` | 全量 |
 | 打包 | `ARCH=arm64 scripts/build_local.sh` | 全量 + 构建 |
+| Docker 资产 | `pytest tests/test_docker_assets.py -q` | 全量 |
 
 **判定标准**：以**落盘后的最终状态**跑全量；不接受「改之前是绿的」「局部绿」。
 
 ## 4. 禁区（红线）
 
-1. 不要把监听地址改成 `0.0.0.0`，不要加远程访问开关。
+1. 桌面默认监听保持 `127.0.0.1`，不要加其他远程访问开关；远程访问只走 ADR-0014 服务器模式（`BD_HOST` + `BD_ACCESS_TOKEN` + `BD_TRUSTED_HOSTS` 显式环境变量，缺一拒绝启动），不要放宽它的校验或白名单语义；反代信任只走显式 `BD_TRUST_PROXY=1`，不要默认信任 `X-Forwarded-*`。
 2. 不要让用户输入进入回源白名单；两份清单不得合并。
 3. 不要在 `data/` 之外持久化运行数据；不要提交 `data/`。
 4. 不要在 `_tasks_lock` 内做慢 IO；不要反向锁序。

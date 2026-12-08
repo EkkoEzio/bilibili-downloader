@@ -129,3 +129,92 @@ def test_resolved_profile_is_cached_and_reused(tmp_path, monkeypatch):
     assert browser_cookies.resolved_profile() == "Default"
     assert browser_cookies.resolved_profile() == "Default"
     assert len(calls) == 1  # 第二次命中缓存,不再重复解密
+
+
+def test_extract_cookies_sticks_to_previous_profile_across_mtime_flip(tmp_path, monkeypatch):
+    """粘滞成立:上次成功的 profile 仍带登录态时,不随另一 profile 的 mtime 反超而切换。
+
+    复刻 2026-12-07 的抖动:同一账号在 Default 与 Profile 2 都登录,
+    Cookies 库 mtime 随浏览器使用互相反超;纯 mtime 序每轮缓存过期就换
+    一套会话(实测一天切 16 次),设备身份不稳。粘滞后必须钉在原 profile。
+    """
+    root = _make_edge(tmp_path / "Edge", ["Default", "Profile 2"])
+    for name in ("Default", "Profile 2"):
+        (root / name / "Cookies").write_bytes(b"x")
+    import os
+    os.utime(root / "Default" / "Cookies", (2000, 2000))
+    os.utime(root / "Profile 2" / "Cookies", (1000, 1000))
+    monkeypatch.setattr(browser_cookies, "browser_root", lambda browser="edge": root)
+
+    sess = ("SESSDATA", ".bilibili.com")
+    uid = ("DedeUserID", ".bilibili.com")
+    jars = {
+        "Default": _jar(sess, uid),
+        "Profile 2": _jar(sess, uid),
+    }
+    tried = []
+
+    def fake_extract(browser, profile):
+        tried.append(profile)
+        return jars[profile]
+
+    monkeypatch.setattr(browser_cookies, "_extract", fake_extract)
+
+    jar, profile = browser_cookies.extract_cookies()
+    assert profile == "Default"  # 首次无粘滞记录,按 mtime 序选中 Default
+
+    # Profile 2 的 Cookies 库 mtime 反超(真实世界里它就是抖动触发器)
+    os.utime(root / "Profile 2" / "Cookies", (9000, 9000))
+    tried.clear()
+
+    jar, profile = browser_cookies.extract_cookies()
+    assert profile == "Default"  # 粘滞:仍用上次的 profile,不切换
+    assert tried == ["Default"]  # 只探测粘滞 profile,不按 mtime 全扫
+    assert browser_cookies.has_bilibili_session(jar)
+    assert browser_cookies.cached_profile() == "Default"
+
+
+def test_extract_cookies_reselects_by_mtime_after_sticky_profile_loses_login(tmp_path, monkeypatch):
+    """粘滞失效回退:粘滞 profile 失去登录态后按 mtime 序重选,并更新粘滞记录。"""
+    root = _make_edge(tmp_path / "Edge", ["Default", "Profile 2"])
+    for name in ("Default", "Profile 2"):
+        (root / name / "Cookies").write_bytes(b"x")
+    import os
+    os.utime(root / "Default" / "Cookies", (2000, 2000))
+    os.utime(root / "Profile 2" / "Cookies", (1000, 1000))
+    monkeypatch.setattr(browser_cookies, "browser_root", lambda browser="edge": root)
+
+    uid = ("DedeUserID", ".bilibili.com")
+    sess = ("SESSDATA", ".bilibili.com")
+    jars = {
+        "Default": _jar(uid),
+        "Profile 2": _jar(sess, uid),
+    }
+    tried = []
+
+    def fake_extract(browser, profile):
+        tried.append(profile)
+        return jars[profile]
+
+    monkeypatch.setattr(browser_cookies, "_extract", fake_extract)
+
+    jar, profile = browser_cookies.extract_cookies()
+    assert profile == "Profile 2"  # 最新 mtime 的 Default 没登录态,继续找到 Profile 2
+
+    # Profile 2 登出(失去登录态),登录态只剩 Default;Default 的库同时
+    # 刷新成最新 mtime——重选必须落在它身上
+    jars["Profile 2"] = _jar(uid)
+    jars["Default"] = _jar(sess, uid)
+    os.utime(root / "Default" / "Cookies", (9000, 9000))
+    tried.clear()
+
+    jar, profile = browser_cookies.extract_cookies()
+    assert profile == "Default"
+    assert tried == ["Profile 2", "Default"]  # 先探测粘滞,失效后按 mtime 序选中 Default
+    assert browser_cookies.cached_profile() == "Default"
+
+    # 粘滞记录已更新:后续调用直接用 Default,不再碰 Profile 2
+    tried.clear()
+    jar, profile = browser_cookies.extract_cookies()
+    assert profile == "Default"
+    assert tried == ["Default"]

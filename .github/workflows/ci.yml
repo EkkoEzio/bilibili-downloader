@@ -144,9 +144,11 @@ jobs:
           # 打包链路的边界:打包脚本白名单里改了什么,产物就可能变。
           # packaging/ 覆盖 spec / iss / pkg 资源 / 扫描器;
           # requirements*.txt 覆盖运行时与构建依赖;
-          # desktop.py 与 runtime_paths.py 是打包进产物的两个源文件。
+          # desktop.py 与 runtime_paths.py 是打包进产物的两个源文件;
+          # Dockerfile / .dockerignore / docker-compose.yml / docker-entrypoint.sh
+          # 是服务器模式镜像的全部构建输入(本机没有 docker,只能在 CI 验)。
           if printf '%s\n' "$CHANGED" \
-              | grep -qE '^(packaging/|scripts/build_local\.sh$|scripts/fetch_ffmpeg\.py$|requirements[^/]*\.txt$|desktop\.py$|runtime_paths\.py$)'; then
+              | grep -qE '^(packaging/|scripts/build_local\.sh$|scripts/fetch_ffmpeg\.py$|requirements[^/]*\.txt$|desktop\.py$|runtime_paths\.py$|Dockerfile$|\.dockerignore$|docker-compose\.yml$|docker-entrypoint\.sh$|tests/test_docker_assets\.py$)'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "动了打包链路,跑演练"
           else
@@ -191,3 +193,80 @@ jobs:
           chmod +x "$BIN" 2>/dev/null || true
           "$BIN" --selftest
           echo "selftest 通过(exit=$?)"
+
+  # 服务器模式镜像(Docker/NAS,ADR-0014):构建 + 白名单核对 + 启动检查。
+  # 本机没有 docker,这条链路只能在 CI 上验。与打包演练共用同一个触发判定:
+  # 只有构建输入(Dockerfile / .dockerignore / compose / 入口脚本 / 打包链路)
+  # 变了才跑,普通业务改动不占 runner。
+  docker-smoke:
+    name: 服务器模式镜像(Docker 构建 + 启动检查)
+    needs: detect-package-changes
+    runs-on: ubuntu-latest
+    if: needs.detect-package-changes.outputs.changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -t bili-downloader:ci .
+
+      # 进镜像的文件由 Dockerfile 的 COPY 白名单决定;.dockerignore 只是兜底。
+      # 这里直接核对 /app 的实际内容:回潮成「COPY .」或漏排本机杂物都会红。
+      - name: 镜像内容必须等于白名单
+        run: |
+          docker run --rm --entrypoint ls bili-downloader:ci -A1 /app \
+            | sort > "$RUNNER_TEMP/app-entries.txt"
+          echo "镜像 /app 内容:"
+          cat "$RUNNER_TEMP/app-entries.txt"
+          unexpected="$(grep -vE '^([A-Za-z_][A-Za-z0-9_]*\.py|templates|static|VERSION|requirements\.txt)$' \
+            "$RUNNER_TEMP/app-entries.txt" || true)"
+          if [ -n "$unexpected" ]; then
+            echo "::error::镜像 /app 里出现白名单之外的条目(见下),可能是 COPY 回潮或 .dockerignore 漏排"
+            echo "$unexpected"
+            exit 1
+          fi
+
+      # 启动检查:绑定挂载目录由 root 建出来(模拟 compose 首次 up;runner 自己
+      # 的 uid 是 1001)也必须起得来;起来后口令门生效、应用进程不是 root、
+      # uid 1000 对两个挂载目录可写。卡住按失败处理(2026-12-01 有过 50 分钟挂起)。
+      - name: 启动检查(首启权限 + 口令门 + 降权)
+        timeout-minutes: 5
+        run: |
+          set -eu
+          sudo mkdir -p /tmp/bd-ci/data /tmp/bd-ci/downloads
+          docker run -d --name bd-ci -p 5050:5050 \
+            -v /tmp/bd-ci/data:/data -v /tmp/bd-ci/downloads:/downloads \
+            -e BD_HOST=0.0.0.0 -e BD_ACCESS_TOKEN=ci-token \
+            -e BD_TRUSTED_HOSTS=127.0.0.1 \
+            bili-downloader:ci
+          code="000"
+          for _ in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H 'Authorization: Bearer ci-token' http://127.0.0.1:5050/api/stats || true)"
+            if [ "$code" = "200" ]; then break; fi
+            sleep 1
+          done
+          if [ "$code" != "200" ]; then
+            echo "::error::容器 60 秒内没有就绪(最后一次 HTTP $code),容器日志:"
+            docker logs bd-ci
+            exit 1
+          fi
+          anonymous="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5050/api/stats)"
+          if [ "$anonymous" != "401" ]; then
+            echo "::error::不带口令的请求应回 401,实际 $anonymous"
+            exit 1
+          fi
+          docker exec bd-ci sh -c "grep -E '^Uid:' /proc/1/status"
+          docker exec bd-ci sh -c "grep -qE '^Uid:[[:space:]]+1000' /proc/1/status" \
+            || { echo "::error::应用进程(pid 1)不是以 uid 1000 运行,入口脚本没有降权"; exit 1; }
+          docker exec bd-ci sh -c "test \"\$(stat -c %u /data)\" = 1000 && test \"\$(stat -c %u /downloads)\" = 1000" \
+            || { echo "::error::挂载根目录属主不是 1000:"; docker exec bd-ci stat -c '%u %n' /data /downloads; exit 1; }
+          docker exec --user 1000:1000 bd-ci sh -c \
+            "touch /data/.ci-write && rm /data/.ci-write && touch /downloads/.ci-write && rm /downloads/.ci-write" \
+            || { echo "::error::uid 1000 对挂载目录不可写"; exit 1; }
+          echo "容器启动检查通过"
+
+      - name: 清理容器
+        if: always()
+        run: |
+          docker rm -f bd-ci 2>/dev/null || true
+          sudo rm -rf /tmp/bd-ci || true

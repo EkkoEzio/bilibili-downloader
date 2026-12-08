@@ -22,7 +22,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Optional
+from typing import Optional, Sequence
 from urllib.parse import urlparse
 
 import requests
@@ -86,7 +86,16 @@ _UNAVAILABLE_MESSAGE = ("这个视频已失效,或在你当前网络所在的地
                         "可以点右上角「B 站」在原站观看")
 
 
-def _cleanup(now: float) -> None:
+_UNSET = object()
+
+
+def _cleanup(now: float, current=_UNSET) -> None:
+    """回收过期 token / 解析缓存 / 重签记录,并淘汰不属于当前账号的 token。
+
+    调用方必须已持 ``_lock``。``current`` 是**进锁之前**读好的当前认证上下文
+    (见 _purge_stale);省略时才由这里现读——那会持着 ``_lock`` 去等
+    bilibili_auth 的会话锁,只有不占取流热路径的调用方(测试)可以这么做。
+    """
     for store in (_tokens, _parse_cache):
         for key in [k for k, v in store.items() if v.get("expires", 0) <= now]:
             store.pop(key, None)
@@ -97,14 +106,33 @@ def _cleanup(now: float) -> None:
     # 认证已失效的 token 一并淘汰:token 里锁的是解析时的上游直链,切换
     # 账号/登出后不该再被取用(2026-11-23 审查)。切换期间旧 token 只保留
     # 到 TTL,不做强制全局清空,避免正在播的会话被硬断。
-    try:
-        current = bilibili_auth.get_auth_context()
-    except Exception:
-        return
+    if current is _UNSET:
+        try:
+            current = bilibili_auth.get_auth_context()
+        except Exception:
+            return
     for token, item in list(_tokens.items()):
         ctx = item.get("context")
         if ctx is not None and ctx != _context_key_of(current):
             _tokens.pop(token, None)
+
+
+def _purge_stale(now: float) -> None:
+    """锁外读认证上下文,再持锁清理(调用方不持 ``_lock``)。
+
+    读认证上下文要等 bilibili_auth 的会话锁:浏览器来源下 cookie jar 每
+    300 秒过期一次,重建(解密浏览器 Cookie,约 2 秒)期间那把锁被占着。
+    旧写法把这次读取放在 ``with _lock`` 里面,于是取流热路径上的每个
+    ``lookup()``(每个 Range 请求都要过)跟着一起等——正在播的视频卡顿
+    数秒(2026-12-07 实测:lookup 阻塞 1 秒)。先读上下文、再进锁,``_lock``
+    里只剩纯内存比较。
+    """
+    try:
+        current = bilibili_auth.get_auth_context()
+    except Exception:
+        current = None
+    with _lock:
+        _cleanup(now, current)
 
 
 def _context_key_of(context) -> str:
@@ -512,12 +540,47 @@ def stream_url_allowed(url: str) -> bool:
     return _host_allowed(url, _STREAM_HOST_SUFFIXES)
 
 
+def _filter_backups(url: str, backups: Optional[Sequence[str]]) -> tuple:
+    """备用直链去重、去掉主直链,并逐条过回源白名单(与主直链同一道闸)。
+
+    playurl 的每个 DASH 条目除 baseUrl 外还带 2 条 backupUrl(2026-12-07 探针:
+    分别在 mirroralib / mirrorcos / mirrorhwb 等别的 CDN 主机上,Range 请求回
+    206 且总长与主直链一致——同一条轨的镜像)。以前只取 baseUrl、把备用
+    直链丢掉:主直链落在坏节点上时,10 分钟解析缓存会一直下发它。
+    """
+    out: list = []
+    for candidate in backups or ():
+        if (not isinstance(candidate, str) or not candidate
+                or candidate == url or candidate in out):
+            continue
+        if not stream_url_allowed(candidate):
+            try:
+                host = urlparse(candidate).hostname or ""
+            except ValueError:
+                host = "<无法解析>"
+            log.warning("跳过白名单外的备用直链主机 %s", host)
+            continue
+        out.append(candidate)
+    return tuple(out)
+
+
+def _backup_urls(entry: dict) -> list:
+    """playurl 条目里的备用直链(backupUrl / backup_url 两种键名是同一份内容)。"""
+    raw = entry.get("backupUrl") or entry.get("backup_url") or []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str) and item]
+
+
 def _register(url: str, headers: dict, context=None, source: str = "",
-              track: Optional[dict] = None) -> str:
-    """登记一条上游直链并发放 token。
+              track: Optional[dict] = None,
+              backups: Optional[Sequence[str]] = None) -> str:
+    """登记一条上游直链(连同它的备用直链)并发放 token。
 
     source 是这条轨所属的视频链接,track 说明是哪条轨(视频档位名/音频):
     直链被 CDN 拒绝时凭这两项按当前网络重新签发同一条轨(见 _reissue)。
+    backups 是同一条轨在别的 CDN 主机上的镜像:主直链的节点连不上时按序
+    切换(见 open_upstream),每条都单独过回源白名单。
     """
     if not stream_url_allowed(url):
         # fail-loud:白名单外的 URL 一定不是 B 站 API 给的直链,宁可这一轨
@@ -530,12 +593,14 @@ def _register(url: str, headers: dict, context=None, source: str = "",
         _tokens[token] = {"url": url, "headers": headers, "created": now,
                           "expires": now + TOKEN_TTL_SECONDS,
                           "context": _context_key_of(context),
-                          "source": source, "track": dict(track or {})}
+                          "source": source, "track": dict(track or {}),
+                          "backups": _filter_backups(url, backups)}
     return token
 
 
 def _register_track(url: str, headers: dict, context=None, source: str = "",
-                    track: Optional[dict] = None) -> str:
+                    track: Optional[dict] = None,
+                    backups: Optional[Sequence[str]] = None) -> str:
     """登记一条轨;主机族不在回源白名单内时跳过这一条,返回空串。
 
     不抛异常:一条轨被拒不该让整次解析崩掉。旧实现直接抛 ValueError,
@@ -547,7 +612,7 @@ def _register_track(url: str, headers: dict, context=None, source: str = "",
         return ""
     try:
         return _register(url, headers, context=context, source=source,
-                         track=track)
+                         track=track, backups=backups)
     except ValueError:
         host = ""
         try:
@@ -703,7 +768,8 @@ def _resolve_via_api_with_context(url: str, context) -> Optional[dict]:
             token = _register_track(
                 entry.get("baseUrl") or entry.get("base_url") or "",
                 headers, context=context, source=url,
-                track={"kind": "video", "label": label})
+                track={"kind": "video", "label": label},
+                backups=_backup_urls(entry))
             if not token:
                 rejected += 1
                 continue
@@ -731,7 +797,8 @@ def _resolve_via_api_with_context(url: str, context) -> Optional[dict]:
         if best_audio:
             audio_token = _register_track(
                 best_audio.get("baseUrl") or best_audio.get("base_url") or "",
-                headers, context=context, source=url, track={"kind": "audio"})
+                headers, context=context, source=url, track={"kind": "audio"},
+                backups=_backup_urls(best_audio))
 
         payload = {
             "ok": True,
@@ -794,15 +861,12 @@ def resolve(url: str) -> dict:
     if payload is None:
         payload = _resolve_via_ytdlp(url, context=context)
 
+    # 过期项照常回收(与缓存写入无关);清理在锁外读认证上下文,见 _purge_stale。
+    _purge_stale(now)
     if cacheable:
         with _lock:
-            _cleanup(now)
             _parse_cache[(ctx_key, url)] = {
                 "payload": payload, "expires": now + PARSE_TTL_SECONDS}
-    else:
-        # 仍然做一次清理:过期 token 与重签记录要照常回收(与缓存写入无关)。
-        with _lock:
-            _cleanup(now)
     return payload
 
 
@@ -986,30 +1050,92 @@ def _reissue(token: str) -> bool:
             return False
         with _lock:
             current.update(url=fresh["url"], headers=fresh.get("headers") or {},
-                           context=fresh.get("context"))
+                           context=fresh.get("context"),
+                           backups=tuple(fresh.get("backups") or ()))
         return True
+
+
+# 节点级失败的状态码:同一条轨在别的 CDN 主机上还有镜像,换一条可能就好了。
+# 403 不在其中——直链签名被拒时全部主机共用同一份签名,换主机没用,走重签。
+_NODE_FAILURE_STATUSES = (404, 410)
+
+
+def _fetch_alive(item: dict, range_header: Optional[str]):
+    """按「当前直链 → 备用直链」逐条向 CDN 取一跳,直到某条拿到 200/206。
+
+    返回 (response, error, status, host, used_url):
+      * 成功:response 非 None,used_url 是真正响应的那条直链;
+      * 失败:response 为 None——全部候选都连不上时 error 是传输层错误;
+        否则 status / host 是最后一条候选的非 2xx 应答(403 交给重签)。
+    """
+    primary = item["url"]
+    candidates = [primary] + [b for b in item.get("backups") or () if b != primary]
+    transport_error = None
+    status = None
+    host = ""
+    for url in candidates:
+        upstream, error = _fetch_upstream(url, _upstream_headers(item, range_header))
+        if error:
+            transport_error = error
+            continue
+        if upstream.status_code in (200, 206):
+            if url != primary:
+                log.info("在线播放直链节点不可用,已切到备用直链 [%s]",
+                         urlparse(url).hostname or "")
+            return upstream, None, None, "", url
+        status = upstream.status_code
+        host = urlparse(url).hostname or ""
+        upstream.close()
+        if status == 403 or not (status >= 500 or status in _NODE_FAILURE_STATUSES):
+            break
+        log.warning("在线播放直链节点返回 %s [%s],改试备用直链", status, host)
+    if transport_error is not None and status is None:
+        return None, transport_error, None, "", ""
+    return None, None, status, host, ""
+
+
+def _promote_backup(token: str, failed_url: str, working_url: str) -> None:
+    """把备用直链提升为 token 的当前直链(粘性切换)。
+
+    后续 Range 请求直接用好用的那条,不再每次先撞坏节点;失败的主直链退到
+    备用队尾(节点恢复后仍可用)。并发请求已经切换或重签过就什么都不做。
+    """
+    with _lock:
+        item = _tokens.get(token)
+        if not item or item.get("url") != failed_url:
+            return
+        rest = [failed_url] + [b for b in item.get("backups") or ()
+                               if b not in (failed_url, working_url)]
+        item["url"] = working_url
+        item["backups"] = tuple(rest)
 
 
 def open_upstream(token: str, range_header: Optional[str]):
     """把一条轨的请求转发给 CDN。返回 (response, error)。
 
-    CDN 回 403 时先自愈一次再认输:B 站直链与签发时的网络出口绑定,换节点/
-    换网络后解析缓存里的直链全部作废(2026-11-23 用户报障:解析全 200、取流
-    全 502,前端断流自恢复拿到的还是同一份缓存)。按当前网络重新解析,把新
-    直链换到同一个 token 上再试一跳——浏览器继续请求原 URL,无感恢复。
+    两层自愈,先便宜后昂贵:
+      1. 节点级失败(连不上 / SSL EOF / 超时 / 5xx / 404):同一条轨的备用
+         直链在别的 CDN 主机上,按序切一条再试;切换是粘性的——后续 Range
+         请求直接用好用的那条,不再每次先撞坏节点(2026-12-03 日志:同一个
+         PCDN 节点 107 秒内 SSL EOF 12 次,旧实现只能原样回 502,10 分钟
+         解析缓存还继续下发它)。
+      2. CDN 回 403:B 站直链与签发时的网络出口绑定,换节点/换网络后解析
+         缓存里的直链全部作废(2026-11-23 用户报障:解析全 200、取流全 502,
+         前端断流自恢复拿到的还是同一份缓存)。按当前网络重新解析,把新直链
+         换到同一个 token 上再试一跳——浏览器继续请求原 URL,无感恢复。
     """
     item = lookup(token)
     if not item:
         return None, ("播放地址已过期,请重新打开", "token_expired")
-    upstream, error = _fetch_upstream(item["url"], _upstream_headers(item, range_header))
+    previous_url = item["url"]
+    upstream, error, status, host, used_url = _fetch_alive(item, range_header)
     if error:
         return None, error
-    if upstream.status_code in (200, 206):
+    if upstream is not None:
+        if used_url != previous_url:
+            _promote_backup(token, previous_url, used_url)
         return upstream, None
 
-    status = upstream.status_code
-    upstream.close()
-    host = urlparse(item["url"]).hostname or ""
     if status == 403 and _reissue(token):
         item = lookup(token)
         if item:

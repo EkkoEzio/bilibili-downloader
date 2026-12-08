@@ -10,9 +10,12 @@ profile(本机实测:Default「娱乐」/ Profile 2「工作」),B 站的 SESSDA
 分工:解密仍然交给 yt-dlp(它对 macOS 钥匙串、Chromium v10/v20 的处理最
 完整,自己重写风险高),这里只负责「把对的 profile 选出来」。
 
-规则:按 Cookies 库 mtime 从新到旧依次尝试每个 profile,取第一个真的带
-B 站 SESSDATA 的;都没有就退回 yt-dlp 的默认行为(读最新的那个),保证
-不比原来更差。
+规则:粘滞优先——上次解析到登录态的 profile 只要还带 B 站 SESSDATA 就
+继续用它,失效(失去登录态/提取失败)才按 Cookies 库 mtime 从新到旧重选;
+都没有登录态就退回 yt-dlp 的默认行为(读最新的那个),保证不比原来更差。
+粘滞是为了压住「同一账号在多个 profile 都登录」时的会话抖动:Cookies 库
+mtime 会随浏览器使用互相反超,纯 mtime 序等于每轮缓存过期换一套
+SESSDATA/buvid(2026-12-07 实测一天切换 16 次)。
 
 平台说明:macOS/Linux 的 Chromium 系 Cookie 用钥匙串里的 Safe Storage
 密码解密,yt-dlp 可解;Windows 上 Edge 自 127 起对 Cookie 做了 App-Bound
@@ -34,8 +37,10 @@ BROWSER = "edge"
 
 # 解析结果缓存:界面状态与下载/解析路径必须用同一个 profile,
 # 否则会出现「界面显示已登录、下载却带着另一个 profile 的 Cookie」。
+# "sticky" 是粘滞记录:上次解析到 B 站登录态的 profile 名,与 "profile"
+# (最近一次解析结果,可能是无登录态的兜底)分开记。
 _PROFILE_TTL = 300.0
-_profile_cache: dict = {"profile": "", "ts": 0.0}
+_profile_cache: dict = {"profile": "", "ts": 0.0, "sticky": ""}
 
 
 def browser_root(browser: str = BROWSER) -> Path:
@@ -130,7 +135,28 @@ def cached_profile() -> str:
 
 
 def extract_cookies(browser: str = BROWSER):
-    """返回 (cookiejar, 命中的 profile 名);全都没有登录态时退回默认行为。"""
+    """返回 (cookiejar, 命中的 profile 名);全都没有登录态时退回默认行为。
+
+    profile 选择粘滞优先:先单独探测上次解析到登录态的 profile
+    (_profile_cache["sticky"]),仍带 B 站 SESSDATA 就直接复用,不按 mtime
+    重扫;失效(失去登录态/提取失败)才走下面的 mtime 序,选中新 profile
+    时更新粘滞记录。无登录态的兜底结果不进入粘滞——否则「没人登录」
+    的稳态每轮会多做一次探测。
+    """
+    sticky = _profile_cache.get("sticky", "")
+    if sticky:
+        try:
+            jar = _extract(browser, sticky)
+        except Exception as exc:
+            log.debug("粘滞 profile %s 提取失败: %s", sticky, exc)
+            _profile_cache.pop("sticky", None)
+        else:
+            if has_bilibili_session(jar):
+                log.info("浏览器登录态来自 profile: %s(粘滞)", sticky)
+                _remember_profile(sticky)
+                return jar, sticky
+            log.debug("粘滞 profile %s 已失去 B 站登录态,按 mtime 重选", sticky)
+            _profile_cache.pop("sticky", None)
     fallback = None
     for profile_dir in list_profiles(browser):
         profile = profile_dir.name
@@ -141,6 +167,7 @@ def extract_cookies(browser: str = BROWSER):
             continue
         if has_bilibili_session(jar):
             log.info("浏览器登录态来自 profile: %s", profile)
+            _profile_cache["sticky"] = profile
             _remember_profile(profile)
             return jar, profile
         if fallback is None:

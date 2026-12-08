@@ -44,6 +44,18 @@ class UpstreamRateLimitError(RuntimeError):
         self.endpoint = endpoint
 
 
+class UpstreamError(RuntimeError):
+    """上游/解析侧的预期失败:不是服务端故障,message 可以直接给用户看。
+
+    覆盖三类——B 站返回业务错误(「对方把你拉黑了」「操作频繁」)、网络不通
+    (已重试仍失败)、链接解析不出内容(稿件失效、格式不支持)。它们以前是
+    裸 ``RuntimeError``,路由层没有对应分支,一律落成 500 ``internal_error``
+    + 整段 traceback:用户看到「服务器处理失败,请查看应用日志」,B 站的原话
+    丢了(2026-12-07 审查:test_client 实测关注、/api/parse、在线解析三处)。
+    路由层把它翻成 502 + 原文(见 app.api_errors)。
+    """
+
+
 class RequestGovernor:
     """单进程、单账号的请求闸门。
 

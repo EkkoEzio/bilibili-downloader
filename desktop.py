@@ -950,8 +950,21 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def entry(argv=None) -> int:
+    """打包产物的入口:先判 --selftest,再装会弹窗的异常钩子。
+
+    顺序不能反。自检内部装的是「只记日志不弹窗」的钩子,而钩子只装一次:
+    先装默认钩子(notify=True)再进自检,自检里的
+    ``install_excepthooks(notify=False)`` 会因为「已装过」直接返回,弹窗钩子
+    留在原地——CI 上没有图形会话,自检主线程一旦抛出未捕获异常,osascript
+    弹窗就把构建挂住(2026-12-07 审查)。
+    """
+    args = sys.argv if argv is None else argv
+    if "--selftest" in args:
+        return selftest()
     install_excepthooks()
-    if "--selftest" in sys.argv:
-        raise SystemExit(selftest())
-    raise SystemExit(main())
+    return main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(entry())

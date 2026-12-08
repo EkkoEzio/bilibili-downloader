@@ -522,3 +522,58 @@ def test_read_local_version_matches_version_file():
     expected = version_file.read_text(encoding="utf-8").strip()
     assert expected
     assert update_check.read_local_version() == expected
+
+
+# ---------------------------------------------------------------------------
+# 7. 请求卫生:netrc 凭据与代理环境
+# ---------------------------------------------------------------------------
+
+def test_http_get_never_sends_netrc_credentials(tmp_path, monkeypatch):
+    """匿名检查更新不得带上 ~/.netrc 里 api.github.com 的 GitHub 凭据。
+
+    requests 默认 trust_env:没给 auth 时会读 netrc,把匹配主机的账号拼成
+    Basic Auth 发出去(2026-12-07 审查)。
+    """
+    import os
+
+    netrc_file = tmp_path / "netrc"
+    netrc_file.write_text(
+        "machine api.github.com\nlogin someone\npassword ghp_secret\n",
+        encoding="utf-8")
+    os.chmod(netrc_file, 0o600)  # netrc 模块要求仅属主可读
+    monkeypatch.setenv("NETRC", str(netrc_file))
+    sent = []
+
+    def capture(self, prepared, **kwargs):
+        sent.append((prepared, kwargs))
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(requests.Session, "send", capture)
+    url = "https://api.github.com/repos/x/y/releases/latest"
+
+    # 对照:裸 requests.get 在同样的环境下确实会带 netrc 凭据(断言才有效)。
+    with pytest.raises(requests.exceptions.ConnectionError):
+        requests.get(url, timeout=3)
+    assert sent[-1][0].headers.get("Authorization", "").startswith("Basic ")
+
+    sent.clear()
+    with pytest.raises(requests.exceptions.ConnectionError):
+        update_check._http_get(url, timeout=3)
+    assert "Authorization" not in sent[-1][0].headers
+
+
+def test_http_get_keeps_proxy_environment(monkeypatch):
+    """挡 netrc 不能靠 trust_env=False:那会连 HTTPS_PROXY 一起关掉,
+    经代理访问 GitHub 的部署会直接断网。"""
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    sent = []
+
+    def capture(self, prepared, **kwargs):
+        sent.append(kwargs.get("proxies") or {})
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(requests.Session, "send", capture)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        update_check._http_get(
+            "https://api.github.com/repos/x/y/releases/latest", timeout=3)
+    assert sent[-1].get("https") == "http://127.0.0.1:9", sent[-1]

@@ -1949,3 +1949,65 @@ def test_run_download_cancel_still_skips_retry(monkeypatch, tmp_path):
 
     assert len(calls) == 1, f"取消后不得重试,实际 {len(calls)} 次"
     assert t["status"] == "cancelled", f"应为 cancelled,实际 {t['status']}"
+
+
+def _parse_failure_harness(monkeypatch, tmp_path, on_parse):
+    """formats 为空的 _run_download:解析由 on_parse 桩决定成败。"""
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    _reset_dl_config(monkeypatch)
+    monkeypatch.setattr(downloader, "parse_video", on_parse)
+    monkeypatch.setattr(downloader, "parse_part", on_parse)
+
+
+def test_run_download_cancelled_during_parse_ends_cancelled(monkeypatch,
+                                                             tmp_path):
+    """解析期间用户取消 + 解析恰好失败:终态是 cancelled,不是 failed。
+
+    写成 failed 的话,自动来源的失败重试(auto_refresh._retry_items 只认
+    failed / interrupted)会把用户取消过的任务重新入队(2026-12-07 审查)。
+    """
+    import auto_refresh
+
+    def cancel_then_fail(url):
+        downloader._tasks["pc1"]["cancel"] = True
+        downloader._tasks["pc1"]["status"] = "cancelling"  # cancel_download 的写法
+        raise RuntimeError("稿件已失效")
+
+    _parse_failure_harness(monkeypatch, tmp_path, cancel_then_fail)
+    monkeypatch.setattr(downloader, "is_downloaded", lambda url: False)
+    t = _mk_task("pc1", title="解析期取消", status="downloading",
+                 source="auto_refresh", uploader_mid=1)
+    try:
+        downloader._run_download("pc1", t["url"], "", [], 1)
+        assert t["status"] == "cancelled", \
+            f"应为 cancelled,实际 {t['status']}"
+        assert t["error"] == "", "取消不是失败,不该留失败原因"
+        assert auto_refresh._retry_items(1, now=10 ** 12,
+                                         tasks_snapshot=[dict(t)]) == [], \
+            "取消过的自动任务不得进入失败重试"
+
+        # 翻转锚点:同一条任务若落成 failed,重试清单就会收它——证明上面的
+        # 「不收」是因为终态正确,而不是重试逻辑本身不看这条任务。
+        t["status"] = "failed"
+        t["finished_at"] = 0
+        assert len(auto_refresh._retry_items(
+            1, now=10 ** 12, tasks_snapshot=[dict(t)])) == 1
+    finally:
+        downloader._tasks.pop("pc1", None)
+
+
+def test_run_download_parse_failure_without_cancel_stays_failed(monkeypatch,
+                                                                 tmp_path):
+    """没人取消时解析失败照旧落 failed(既有语义不变)。"""
+    def fail(url):
+        raise RuntimeError("稿件已失效")
+
+    _parse_failure_harness(monkeypatch, tmp_path, fail)
+    t = _mk_task("pf1", title="解析失败", status="downloading")
+    try:
+        downloader._run_download("pf1", t["url"], "", [], 1)
+        assert t["status"] == "failed"
+        assert "稿件已失效" in t["error"]
+    finally:
+        downloader._tasks.pop("pf1", None)

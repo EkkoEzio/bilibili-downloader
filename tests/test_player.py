@@ -7,7 +7,9 @@
 3. 关闭播放器时音轨也 load(),释放 /online/stream 连接;
 4. 拖动进度条期间 timeupdate 不回写滑块;
 5. 预热条目带时间戳,过期(20 分钟)重新预热;切页清空预热队列;
-6. 本地播放的 error 监听改为打开时挂、关闭时摘,不再用 { once: true }。
+6. 本地播放的 error 监听改为打开时挂、关闭时摘,不再用 { once: true };
+7. (2026-12-07 复盘)双轨同时出错只恢复一次;auth:changed 清预热;
+   本地文件缺失(404)与封装不支持分开提示。
 
 行为级断言在 tests/js_runner/player_robustness_test.mjs(Node 最小 DOM 桩,
 零 npm 依赖),由本文件的 pytest 以 node 子进程驱动:退出码 0 = 全部通过。
@@ -100,6 +102,9 @@ def test_player_robustness_behavior(driver_run):
     "stale_prefetch_is_refreshed",
     "page_switch_cancels_warm_queue",
     "local_error_listener_detached",
+    "dual_track_error_recovers_once",
+    "auth_change_clears_prefetch",
+    "local_missing_file_says_so",
 ])
 def test_player_robustness_case_ran(driver_run, case_name):
     """每个场景都要真的跑到(防止脚本被改成空跑也报 ALL PASS)。"""
@@ -160,6 +165,44 @@ def test_player_recovery_budget_has_cooldown():
         "onplay 回满的是额度常量,不是硬编码数字"
     assert "recoverTimestamps = []" in src, \
         "新会话要重置恢复冷却窗口"
+
+
+def test_player_recovery_is_single_flight_per_session():
+    """音视频两条轨同时出错只恢复一次(2026-12-07 复盘)。
+
+    DASH 的音视频是两条独立流,token 一起过期时两条轨各报一次 error;以前会
+    并发两次恢复——扣两次额度、发两次解析,第二次换源把第一次的续播打断。
+    在途标志按会话序号记:旧会话挂着的恢复不挡新会话。
+    """
+    src = _player_js()
+    body = _js_func_body(src, "recoverOnlineStream")
+    guard = body.index("recoverInFlightSeq === onlineSessionSeq")
+    # 在途判断必须先于冷却与额度:第二次 error 既不扣额度,也不该把
+    # 「正在自动恢复」的提示改写成冷却/请重新打开。
+    assert guard < body.index("RECOVER_MAX_IN_WINDOW") < body.index("RECOVER_COOLDOWN_TIP")
+    assert "recoverInFlightSeq = seq;" in body, "发起恢复时要登记在途的会话"
+    assert ".finally(" in body and "recoverInFlightSeq = -1" in body, \
+        "恢复落地/失败后必须释放在途标志,否则之后再也恢复不了"
+    assert "let recoverInFlightSeq = -1;" in src
+
+
+def test_player_clears_prefetch_on_auth_change():
+    """预热结果绑定「当时的登录态」:切号后必须清掉,不得跨账号复用。"""
+    src = _player_js()
+    start = src.index("document.addEventListener('auth:changed'")
+    block = src[start:start + 200]
+    assert "prefetched.clear();" in block, "auth:changed 要清空预热缓存"
+    assert "cancelWarmQueue();" in block, "在途的静默预热队列也要作废"
+
+
+def test_local_error_distinguishes_missing_file():
+    """本地播放出错要先问后端文件还在不在:404 不归因到封装。"""
+    src = _player_js()
+    body = _js_func_body(src, "attachLocalErrorHandler")
+    assert "method: 'HEAD'" in body, "出错后用 HEAD 探测 /api/stream/<id>(不带响应体)"
+    assert "status === 404" in body and "LOCAL_FILE_GONE_TIP" in body
+    assert "if (localErrorHandler !== handler) return;" in body, \
+        "探测回来时播放器可能已换台/关闭,旧结果不得覆盖新提示"
 
 
 def test_player_close_releases_audio_track():

@@ -19,9 +19,10 @@ from typing import Optional
 
 import yt_dlp
 
-from bilibili_auth import get_auth_context, get_ytdlp_cookie_arg
+from bilibili_auth import (AuthContextChangedError, get_auth_context,
+                            get_ytdlp_cookie_arg)
 from quality import classify_formats
-from request_governor import UpstreamRateLimitError, governor
+from request_governor import UpstreamError, UpstreamRateLimitError, governor
 
 import bilibili_api
 import config
@@ -164,11 +165,13 @@ def _extract_info(url: str, opts: dict, error_prefix: str) -> dict:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        raise RuntimeError(f"{error_prefix}:{e}") from e
+        # 链接解析不出来(稿件失效/格式不支持/网络)是预期失败,不是服务端故障:
+        # 用 UpstreamError 让路由翻成 502 + 原因,而不是 500 + traceback。
+        raise UpstreamError(f"{error_prefix}:{e}") from e
     finally:
         _parse_gate.release()
     if not isinstance(info, dict):
-        raise RuntimeError(f"{error_prefix}:返回数据格式无效")
+        raise UpstreamError(f"{error_prefix}:返回数据格式无效")
     return info
 
 
@@ -282,7 +285,7 @@ def parse_video_with_info(url: str, context: Optional[dict] = None) -> tuple[dic
                 "duration": entry.get("duration") or 0,
             })
         if not parts:
-            raise RuntimeError("未找到可用分 P 条目")
+            raise UpstreamError("未找到可用分 P 条目")
         summary = {
             "title": playlist_title,
             "uploader": info.get("uploader", ""),
@@ -383,7 +386,7 @@ def resolve_playlist(url: str, context: Optional[dict] = None) -> dict:
                 uploader_mid=entry.get("uploader_id") or "",
             ))
         if not items:
-            raise RuntimeError("未找到可用播放列表条目")
+            raise UpstreamError("未找到可用播放列表条目")
     else:
         items.append(_list_item(
             str(info.get("title") or "(无标题)"), url,
@@ -492,9 +495,10 @@ def _resolve_video_items_light(url: str,
     bvid = match.group(1)
     try:
         view = bilibili_api.fetch_video_view(bvid, context=context)
-    except UpstreamRateLimitError:
+    except (UpstreamRateLimitError, AuthContextChangedError):
         # 防御:风控异常若从上游透传出来,不回落(回落只会再撞一次风控并
-        # 白烧一次 2.5s CPU 提取)。
+        # 白烧一次 2.5s CPU 提取)。账号正在切换同理:带着失效上下文回落
+        # yt-dlp 等于匿名解析却不回 409(INV-AUTH-02,2026-12-07 审查)。
         raise
     except Exception:
         log.warning("轻路径 view 失败,回落 yt-dlp bvid=%s", bvid,

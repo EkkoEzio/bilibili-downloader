@@ -101,6 +101,7 @@ let autonextOn = null;   // null = 尚未从 localStorage 读
    onplay 回满的是 onlineRecoverLeft(连续断流的次数),冷却看的是这个
    时间窗——两者并存,回满不等于绕过冷却。 */
 let recoverTimestamps = [];
+let recoverInFlightSeq = -1;   // 正在恢复的在线会话序号;-1 = 空闲(同会话只许一次在途恢复)
 /* 拖动进度条守卫(2026-11-30 TECH-10):timeupdate 约 4Hz 回写滑块值,
    拖动时与用户抢(滑块被拽回去)。scrubbing 期间不回写,松手后同步一次。
    scrubPointerDown 记「指针正按在滑块上」:键盘操作没有 pointerup,
@@ -868,12 +869,30 @@ function wireVideoEvents() {
    这条残留监听会把提示覆盖成 mkv 文案,让人以为在线流也有封装问题。 */
 let localErrorHandler = null;
 
+const CONTAINER_TIP = '浏览器播不了这个封装(常见于 mkv),点右上角「Finder」用系统播放器打开';
+const LOCAL_FILE_GONE_TIP = '本地文件已经不在了（可能被删除、移动或换了下载目录），重新粘贴链接可以再下一份';
+
 function attachLocalErrorHandler(v) {
   detachLocalErrorHandler();
-  localErrorHandler = () => {
-    setTip('浏览器播不了这个封装(常见于 mkv),点右上角「Finder」用系统播放器打开');
+  const handler = () => {
+    const streamUrl = String(v.src || '');
+    if (!streamUrl.includes('/api/stream/')) { setTip(CONTAINER_TIP); return; }
+    // 浏览器对「文件不存在(后端 404)」和「封装播不了(mkv)」给的是同一个
+    // error 事件,靠 error.code 分不出来。出错后问一次后端:404 就是文件已经
+    // 不在了(被手动删/移走/换了下载目录),该提示去重新下载,而不是让人去
+    // 怪封装(2026-12-07 审查)。探测只在出错时发,正常播放零开销。
+    fetch(streamUrl, { method: 'HEAD' })
+      .then((response) => {
+        if (localErrorHandler !== handler) return;   // 期间已换台/关闭
+        setTip(response && response.status === 404 ? LOCAL_FILE_GONE_TIP : CONTAINER_TIP);
+      })
+      .catch(() => {
+        if (localErrorHandler !== handler) return;
+        setTip(CONTAINER_TIP);
+      });
   };
-  v.addEventListener('error', localErrorHandler);
+  localErrorHandler = handler;
+  v.addEventListener('error', handler);
 }
 
 function detachLocalErrorHandler() {
@@ -1099,6 +1118,10 @@ function recoverOnlineStream() {
     setTip('播放流断开了,请重新打开这个视频');
     return;
   }
+  // 音视频两条轨常常同时断(token 一起过期):两条轨各报一次 error,以前会
+  // 并发两次恢复——扣两次额度、发两次解析,第二次换源还把第一次的续播打断
+  // (2026-12-07 审查)。同一会话内只允许一次在途恢复;它换的是两条轨的新 token。
+  if (recoverInFlightSeq === onlineSessionSeq) return;
   const now = Date.now();
   recoverTimestamps = recoverTimestamps.filter(at => now - at < RECOVER_WINDOW_MS);
   if (recoverTimestamps.length >= RECOVER_MAX_IN_WINDOW) {
@@ -1115,6 +1138,7 @@ function recoverOnlineStream() {
   recoverTimestamps.push(now);
   const url = onlineUrl;
   const seq = onlineSessionSeq;
+  recoverInFlightSeq = seq;
   const signal = onlineSessionAbort ? onlineSessionAbort.signal : undefined;
   setTip('播放中断,正在自动恢复…');
   fetch(parseUrl(url, 'recover'),
@@ -1136,7 +1160,8 @@ function recoverOnlineStream() {
     .catch(() => {
       if (seq !== onlineSessionSeq || currentMode !== 'online') return;
       setTip('自动恢复失败,请重新打开这个视频');
-    });
+    })
+    .finally(() => { if (recoverInFlightSeq === seq) recoverInFlightSeq = -1; });
 }
 
 export function openOnlinePlayer(url, meta = {}, options = {}) {
@@ -1516,6 +1541,15 @@ document.addEventListener('pointerenter', (event) => {
   const button = event.target.closest?.('.vi-play-main[data-play-online]');
   if (button) prefetchOnline(button.dataset.playOnline || '', 'hover');
 }, true);
+
+/* 账号切换:预热结果是按「当时的登录态」解析的——档位(大会员的 4K/HDR)和
+   token 都绑定那个账号。切号后继续复用,新账号会顶着旧账号的档位起播,
+   要等服务端重签才发现对不上(2026-12-07 审查)。与 follow.js / app.js 监听
+   同一个全站事件;下一次悬停或整页渲染会按新登录态重新预热。 */
+document.addEventListener('auth:changed', () => {
+  prefetched.clear();
+  cancelWarmQueue();
+});
 
 /* 静默预热:一页只做前几张(首屏可见的那些),串行、间隔 400ms。
    自直连快速路径上线后,一次预热解析是 view + playurl 两个轻接口

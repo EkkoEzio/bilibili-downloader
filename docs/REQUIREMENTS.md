@@ -171,6 +171,7 @@
 ### R15 扫描、游标与恢复
 
 - 后台轮询间隔可配置但下限为 10 分钟；UP 之间请求间隔至少 5 秒。
+- 网络异常（连接失败/超时，非限流）单轮只记 WARNING 不中断本轮；连续 2 轮异常才短路本轮剩余订阅。
 - 手动与定时触发共享同一个非阻塞原子 reservation；忙时直接跳过，不排队补跑，且不得改写上一轮 `last_*` 状态。
 - `/api/up-list/check` 必须先成功预约业务锁，再登记并启动 worker、返回 `started=true`；线程启动失败必须释放预约。仅检查线程登记或先调用 `is_running()` 不构成原子启动保证。
 - 状态包装器继续调用模块级零参数 `refresh_once()`，保留 monkeypatch / scheduler 契约；直接调用 `refresh_once()` 仍保持非阻塞锁语义。
@@ -203,6 +204,7 @@
 ### R17 本机同源边界
 
 - Host 只允许 `localhost`、`127.0.0.1`、`[::1]` 及合法端口。
+- 服务器模式例外（ADR-0014）：`BD_HOST` 非回环时必须同时设置 `BD_ACCESS_TOKEN` 与 `BD_TRUSTED_HOSTS`（缺一拒绝启动）；`BD_TRUST_PROXY=1` 才开启反代信任，仅可与非回环监听同时出现，且只信任 `X-Forwarded-Proto` / `X-Forwarded-Host`（不信任 `X-Forwarded-For`）。
 - 浏览器发送 Origin、Referer 或 Sec-Fetch-Site 时必须严格同源；三者都缺失时允许本机脚本和测试客户端。
 - Cookie 导入体及全局请求体受大小限制；二维码图片只允许 B 站自己的 HTTPS 域名（`bilibili.com` 及其子域，含上游在 `passport.bilibili.com` / `account.bilibili.com` 之间切换的情况），其余一律拒绝。
 
@@ -297,6 +299,7 @@
 - 每张内容卡封面提供播放入口；已下载任务播放本地文件，未下载任务在线播放，两者共用同一个弹层播放器。
 - 本地回放走 `/api/stream/<task_id>`，支持 Range 请求（可拖进度条）；倍速与音量由前端提供。
 - 在线播放由后端用应用登录态解析 B 站 DASH 直链（`/api/online/qualities` + `/online/stream/<token>`）：解析优先 B 站 view + playurl 轻接口，失败回落 yt-dlp；媒体地址经短时 token 转发，不向页面暴露登录 Cookie 或长期直链。
+- playurl 每轨携带的备用直链按顺序回落：主直链节点级失败切到备用节点并粘住（403 仍走重签，不走回落）。
 - 两道主机白名单必须分开：输入闸门只接受 B 站视频页地址（用户能喂进来的东西），回源闸门只接受 B 站自家 CDN 主机族（上游能下发的直链）。回源清单随 B 站换 CDN 供应商增补，不得与输入闸门共用一份——共用会让每补一个 CDN 域就等于开放一个可被 generic 提取器解析的站点。
 - 白名单外的主机不得让整次解析失败：单条轨被拒时跳过该轨并记录主机名，其余轨照常可用；全部视频轨被拒时返回明确错误（502 `stream_host_not_allowed`），不返回 500，也不白跑一次 yt-dlp 回落。
 - 前端用 `<video>` + `<audio>` 双轨按同一时间轴同步，切清晰度保留播放位置；进度、倍速、音量按本机记忆，本地视频支持从上次位置续播。

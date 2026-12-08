@@ -103,8 +103,12 @@ function updateBadge(tasks) {
   const active = tasks.filter(t => TASK_ACTIVE.includes(t.status)).length;
   const badge = document.getElementById('dl-badge');
   if (badge) {
-    badge.style.display = active ? '' : 'none';
-    badge.textContent = active > 99 ? '99+' : active;
+    // 样式表里 .nav-badge{display:none}:写 '' 等于删掉行内样式、退回样式表的
+    // 隐藏,徽标永远出不来(2026-12-07 审查)。要显示必须写一个具体值。
+    const display = active > 0 ? 'inline-block' : 'none';
+    if (badge.style.display !== display) badge.style.display = display;
+    const text = String(active > 99 ? '99+' : active);
+    if (badge.textContent !== text) badge.textContent = text;
   }
 }
 
@@ -415,6 +419,11 @@ function commitTaskCollection(tasks, options = {}) {
   const forceRender = options.forceRender === true;
   if (forceRender && hasVisibleChecks()) {
     _dirty = true;
+    // 整页重绘推迟到取消勾选,但已存在卡片的就地更新不能一起停:否则只要
+    // 用户勾着东西,任意一条任务换了状态(触发重建),其余任务的进度条就
+    // 全部冻结(2026-12-07 审查)。就地更新只改卡片里的数值与状态标签,
+    // 不碰勾选框。
+    for (const task of options.changedTasks || []) updateTaskCard(task);
   } else if (forceRender) {
     _dirty = false;
     renderPage();
@@ -492,6 +501,60 @@ export function dismissFfmpegWarn() {
   if (warn) warn.hidden = true;
 }
 
+/* ---------- 启动自检警示条(2026-12-08 复盘 F2) ----------
+   状态文件损坏备份、下载目录不可用回退等自检条目只进 /api/health 的内存
+   notices,前端此前没有任何出口——health 路由的 docstring 承诺的「下载页
+   警示条」从未实现,用户只在导出 JSON 里才能看到「历史被备份到了哪」。
+   进下载页读一次(只读本地接口,零上游请求),有条目就显示;按 kind 翻译成
+   人话,未知 kind 兜底显示 detail。关闭只藏本次会话:自检每次启动重新
+   判定,没有「已读」记忆——它不是常驻噪音,是本次启动的事实。 */
+const HEALTH_WARN_KINDS = {
+  corrupt_backup: (n) => `启动时发现 ${n.file || '状态文件'} 已损坏，原文件已备份为 ${n.backup || '.corrupt-* 备份'}；本次以空记录启动，如需找回历史请从备份文件恢复。`,
+  corrupt_backup_failed: (n) => `启动时发现 ${n.file || '状态文件'} 已损坏且备份失败，原文件可能仍在原位；请手动检查 ${n.backup || '同目录'} 后再操作。`,
+  capacity_exceeded: (n) => `${n.file || '状态文件'} 超出安全上限，本次启动已失败保留原文件；请先备份后手动清理。`,
+  schema_migrated: (n) => `任务记录是旧版本格式，本次启动已自动升级（记录不受影响）。`,
+  fsync_failed: () => `部分数据落盘后未能完成断电保护（fsync 失败）：内容已写入，但极端断电时可能丢失最新写入。`,
+  download_dir_fallback: (n) => `配置的下载目录 ${n.configured_folding || n.configured || '' } 不可用，本次已回退到默认目录 ${n.fallback || ''}；目录恢复后重启应用即可回到原目录。`,
+};
+
+function healthWarnText(notice) {
+  const fn = HEALTH_WARN_KINDS[notice && notice.kind];
+  const raw = (notice && (notice.detail || '')).trim();
+  return fn ? fn(notice) : (raw || '启动自检发现异常，详情见诊断导出。');
+}
+
+export async function checkStartupNotices() {
+  let info;
+  try {
+    info = await getJSON('/api/health');
+  } catch (error) {
+    return;   // 拿不到就别添乱
+  }
+  const warn = document.getElementById('dl-health-warn');
+  const text = document.getElementById('dl-health-warn-text');
+  if (!warn || !text) return;
+  const notices = (info && info.notices) || [];
+  if (!notices.length) {
+    warn.hidden = true;
+    return;
+  }
+  const seen = new Set();
+  const lines = [];
+  for (const notice of notices) {
+    const line = healthWarnText(notice);
+    if (seen.has(line)) continue;
+    seen.add(line);
+    lines.push(line);
+  }
+  text.textContent = lines.join(' ');
+  warn.hidden = false;
+}
+
+export function dismissHealthWarn() {
+  const warn = document.getElementById('dl-health-warn');
+  if (warn) warn.hidden = true;
+}
+
 /* ---------- 下载目录剩余空间(PROD-12) ----------
    数据源是本机只读的 /api/disk-space(shutil.disk_usage,8 秒短缓存);
    零上游请求。文案两段式「剩余 12.3 GB / 共 460 GB」;拿不到就静默隐藏
@@ -536,6 +599,7 @@ export async function loadDownloads(prefetchedTasks) {
   // 进页面时查一次 ffmpeg 可用性与下载目录剩余空间(都是本地接口,
   // 不产生上游请求)。不 await:提示条/空间行晚到不影响列表渲染。
   checkFfmpegNotice();
+  checkStartupNotices();
   loadDiskSpaceNotice();
   // 筛选状态是本机记忆:进页面先恢复,渲染时按恢复后的条件过滤。
   restoreFilterMemory();
@@ -752,7 +816,9 @@ function updateTaskCard(task) {
   if (bar) bar.style.width = pct + '%';
   const set = (selector, value) => {
     const el = card.querySelector(selector);
-    if (el && value != null) el.textContent = value;
+    // 值没变就不写:状态标签所在的 .dp-status-live 是 aria-live 区,SSE 每秒
+    // 推一次,原样重写会让读屏反复播报同一句(2026-12-07 审查)。
+    if (el && value != null && el.textContent !== value) el.textContent = value;
   };
   set('.dp-pct', pct + '%');
   // 断流/卡顿时 speed/eta 会归零:必须显式清写,否则卡片一直挂着
@@ -769,8 +835,10 @@ function updateTaskCard(task) {
   const status = normalizedStatus(task.status);
   const tag = card.querySelector('.status-tag');
   if (tag) {
-    tag.className = 'status-tag ' + status;
-    tag.textContent = TASK_STATUS_CN[status] || status;
+    const className = 'status-tag ' + status;
+    if (tag.className !== className) tag.className = className;
+    const label = TASK_STATUS_CN[status] || status;
+    if (tag.textContent !== label) tag.textContent = label;
   }
 }
 

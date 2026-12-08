@@ -66,6 +66,13 @@ function renderAutoRefreshStatus(status) {
   return lines.join(' · ');
 }
 
+/* 往 role="status" 的 live region 写文案:值没变就不写。
+   下面这两处状态行在账号抽屉打开期间每 5 秒轮询一次,原样重写会让读屏
+   反复播报同一句话(2026-12-07 审查)。 */
+function setTextIfChanged(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 export async function loadAutoRefreshStatus() {
   const targets = [
     document.getElementById('auto-refresh-status'),
@@ -75,12 +82,11 @@ export async function loadAutoRefreshStatus() {
   try {
     const status = await getJSON('/api/auto-refresh/status');
     const text = renderAutoRefreshStatus(status);
-    targets.forEach((element) => { element.textContent = text; });
+    targets.forEach((element) => setTextIfChanged(element, text));
     return status;
   } catch (error) {
-    targets.forEach((element) => {
-      element.textContent = `自动检查状态读取失败：${error.message || '请求失败'}`;
-    });
+    const text = `自动检查状态读取失败：${error.message || '请求失败'}`;
+    targets.forEach((element) => setTextIfChanged(element, text));
     return null;
   }
 }

@@ -200,13 +200,30 @@ def read_local_version() -> str:
 # HTTP
 # ---------------------------------------------------------------------------
 
+class _NoAuth(requests.auth.AuthBase):
+    """空认证:显式占住 auth 位,requests 才不会去读 ~/.netrc。
+
+    requests 只在「trust_env 且没给 auth」时才把 ~/.netrc 里匹配
+    api.github.com 的账号拼成 Basic Auth 发出去——匿名的检查更新会带着
+    开发者/用户的 GitHub 凭据出门(2026-12-07 审查)。不能用
+    ``Session.trust_env = False``:那会连 HTTPS_PROXY / CA 环境变量一起
+    关掉,经代理访问 GitHub 的部署会直接断网。
+    """
+
+    def __call__(self, request):
+        return request
+
+
+_NO_AUTH = _NoAuth()
+
+
 def _http_get(url: str, **kwargs):
     """本模块**唯一**的出网入口。
 
     单独包一层是为了可测:测试替换这个函数即可拦截请求,不必去改
     全局 ``requests.get``(那会波及同进程里其它模块的桩)。
     """
-    return requests.get(url, **kwargs)
+    return requests.get(url, auth=_NO_AUTH, **kwargs)
 
 
 def _get_header(headers: Any, name: str) -> str:

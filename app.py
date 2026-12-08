@@ -1,5 +1,6 @@
 """Flask 路由层。薄,业务委托给 bilibili_auth / downloader。"""
 import functools
+import hmac
 import io
 import ipaddress
 import json
@@ -25,8 +26,8 @@ try:
 except AlreadyRunningError as exc:
     raise SystemExit(f"启动失败：{exc}") from exc
 
-from flask import (Flask, request, jsonify, render_template, Response, make_response,
-                   send_file, stream_with_context)
+from flask import (Flask, request, jsonify, redirect, render_template, Response,
+                   make_response, send_file, stream_with_context)
 from werkzeug.exceptions import HTTPException
 
 import qrcode
@@ -38,7 +39,7 @@ import qrcode
 import config  # DOWNLOAD_DIR 运行时可变,用 config.DOWNLOAD_DIR 实时读
 from config import PORT, BROWSER_COOKIE_SOURCE
 import storage
-from request_governor import UpstreamRateLimitError, governor
+from request_governor import UpstreamError, UpstreamRateLimitError, governor
 
 # 日志:控制台 + 有界轮转文件，避免无人值守运行时 app.log 无限增长。
 logging.basicConfig(
@@ -142,6 +143,32 @@ if getattr(sys, "frozen", False):
 else:
     app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+
+# 服务器模式经反向代理(TLS 在代理层终止)访问时,后端看到的请求是 http,而
+# 浏览器发出的 Origin/Referer 是 https → 守卫一律判 origin_mismatch:首页能
+# 打开,第一个 API 请求就 403(2026-12-07 审查)。只在显式开启 BD_TRUST_PROXY
+# 时信任 X-Forwarded-Proto / X-Forwarded-Host;桌面默认关闭,守卫语义不变
+# (validate_server_mode() 保证它不会与回环监听同时出现)。
+def trusted_proxy_wsgi(wsgi_app, enabled=None):
+    """按需给 WSGI 应用套 ProxyFix;未开启时原样返回(桌面默认)。
+
+    只信任 X-Forwarded-Proto / X-Forwarded-Host 各一跳,不信任
+    X-Forwarded-For:应用不按来源 IP 做任何判定,多信一个头只会让日志里的
+    客户端地址变成可伪造的值。``enabled`` 显式传值时以它为准——测试对
+    同一个 wsgi_app 开/关各包一次即可对比守卫行为,不必重新 import app。
+    """
+    if enabled is None:
+        enabled = config.TRUST_PROXY
+    if not enabled:
+        return wsgi_app
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    # x_for 必须显式写 0:werkzeug 默认 x_for=1,不写就等于顺手信了
+    # X-Forwarded-For(2026-12-07 测试实测)。
+    return ProxyFix(wsgi_app, x_for=0, x_proto=1, x_host=1)
+
+
+app.wsgi_app = trusted_proxy_wsgi(app.wsgi_app)
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _MAX_URL_LENGTH = 8192
@@ -297,11 +324,47 @@ def _account_call(func, *args, context=None, **kwargs):
     return func(*args, context=context, **kwargs)
 
 
-def _loopback_authority(authority: str):
-    """严格解析 Host/URL authority，只接受本机三个显式名称。
+def _host_allowed(host: str) -> bool:
+    """回环三名永远放行;之外只放行 BD_TRUSTED_HOSTS 显式白名单成员。
+
+    白名单由 config 解析期归一化(IP 压缩、主机名小写),这里只做字符串
+    比对;桌面默认白名单为空,行为与纯本机模式完全一致。
+    """
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    return host in config.TRUSTED_HOSTS
+
+
+def _supplied_access_token():
+    """从请求里取访问口令:Authorization: Bearer 头或 bd_access cookie。"""
+    header = request.headers.get("Authorization", "")
+    if header[:7].lower() == "bearer ":
+        candidate = header[7:].strip()
+        if candidate:
+            return candidate
+    return request.cookies.get("bd_access", "") or None
+
+
+def _access_denied_response():
+    """401:API 回 JSON;页面回极简 HTML,引导用 ?token= 换 cookie。"""
+    if request.path.startswith("/api/"):
+        return _json_error("需要访问口令", 401, "access_token_required")
+    return Response(
+        '<!doctype html><html lang="zh"><meta charset="utf-8">'
+        "<title>需要访问口令</title>"
+        "<p>本应用开启了访问口令。请在网址后加 <code>?token=你的口令</code> "
+        "打开一次，浏览器会记住登录；或让客户端在请求头带 "
+        "<code>Authorization: Bearer 口令</code>。</p>",
+        status=401, content_type="text/html; charset=utf-8")
+
+
+def _allowed_authority(authority: str):
+    """严格解析 Host/URL authority，host 必须是回环三名或可信白名单成员。
 
     不用 ``startswith('localhost')``，避免 localhost.evil、userinfo、路径和
     非法端口绕过；IPv6 必须使用方括号形式。返回规范化 host 与可选端口。
+    白名单来自 BD_TRUSTED_HOSTS(服务器模式，Docker/NAS 远程访问用);
+    桌面默认白名单为空，判定结果与原来的纯回环一致。
     """
     raw = str(authority or "")
     if not raw or raw != raw.strip():
@@ -343,11 +406,11 @@ def _loopback_authority(authority: str):
         try:
             address = ipaddress.ip_address(host_lower)
         except ValueError:
-            return None
-        if address not in (ipaddress.ip_address("127.0.0.1"),
-                           ipaddress.ip_address("::1")):
-            return None
-        normalized = address.compressed
+            normalized = host_lower  # 主机名:仅当命中白名单时放行
+        else:
+            normalized = address.compressed
+    if not _host_allowed(normalized):
+        return None
     return normalized, port
 
 
@@ -367,7 +430,7 @@ def _origin_key(value: str, *, allow_path: bool = False):
         if not allow_path and (parsed.path not in ("", "/")
                                or parsed.query or parsed.fragment):
             return None
-        authority = _loopback_authority(parsed.netloc)
+        authority = _allowed_authority(parsed.netloc)
     except (TypeError, ValueError):
         return None
     if authority is None:
@@ -380,7 +443,7 @@ def _request_origin_key():
     scheme = str(request.scheme or "").lower()
     if scheme not in _DEFAULT_PORTS:
         return None
-    authority = _loopback_authority(request.headers.get("Host", ""))
+    authority = _allowed_authority(request.headers.get("Host", ""))
     if authority is None:
         return None
     host, port = authority
@@ -389,10 +452,12 @@ def _request_origin_key():
 
 @app.before_request
 def local_request_guard():
-    """阻断 DNS rebinding 与跨站页面调用本机有副作用的 API。
+    """阻断 DNS rebinding 与跨站页面调用，并执行访问口令校验。
 
-    Host 对所有请求都强制为 loopback；浏览器来源头存在时必须严格同源。
-    三类来源头都缺失仍允许，以兼容 Flask test_client、curl 和本机脚本。
+    Host 必须是回环三名或 BD_TRUSTED_HOSTS 白名单成员(服务器模式);
+    浏览器来源头存在时必须严格同源。三类来源头都缺失仍允许(兼容
+    test_client、curl 和本机脚本)，但设置了 BD_ACCESS_TOKEN 后仍须持口令:
+    Authorization: Bearer 头或 bd_access cookie，GET / 可用 ?token= 换取。
     """
     expected = _request_origin_key()
     fetch_site = request.headers.get("Sec-Fetch-Site")
@@ -407,6 +472,28 @@ def local_request_guard():
     referer = request.headers.get("Referer")
     if referer is not None and _origin_key(referer, allow_path=True) != expected:
         return _json_error("请求来源与本机服务不同源", 403, "origin_mismatch")
+
+    if config.ACCESS_TOKEN:
+        supplied = _supplied_access_token()
+        valid = bool(supplied) and hmac.compare_digest(
+            supplied.encode("utf-8"), config.ACCESS_TOKEN.encode("utf-8"))
+        if not valid:
+            # GET / 允许用 ?token= 一次性换取 HttpOnly cookie(书签可用);
+            # 其余路径不收查询串口令，避免口令进日志与 Referer。
+            query_token = request.args.get("token", "") if (
+                request.method == "GET" and request.path == "/") else ""
+            if query_token and hmac.compare_digest(
+                    query_token.encode("utf-8"),
+                    config.ACCESS_TOKEN.encode("utf-8")):
+                resp = redirect("/")
+                # 经 TLS 反向代理访问时补 Secure(只走 https 回传);
+                # 纯 http 的局域网直连不带,否则 cookie 发不出去、永远 401。
+                resp.set_cookie("bd_access", config.ACCESS_TOKEN,
+                                max_age=365 * 86400, httponly=True,
+                                samesite="Lax", path="/",
+                                secure=request.is_secure)
+                return resp
+            return _access_denied_response()
     return None
 
 
@@ -468,6 +555,13 @@ def api_errors(f):
             response = _json_error(str(exc), 429, "parse_busy")
             response.headers["Retry-After"] = "5"
             return response
+        except UpstreamError as exc:
+            # 上游业务错误(「对方把你拉黑了」)/ 网络不通 / 链接解析不出内容:
+            # 都是预期内的失败,原文可以直接给用户看,不甩 500 + traceback。
+            # 以前它们是裸 RuntimeError,落进下面的兜底分支,前端只能显示
+            # 「服务器处理失败,请查看应用日志」,B 站的原话丢了(2026-12-07 审查)。
+            log.warning("路由 %s 上游/解析失败:%s", f.__name__, str(exc)[:200])
+            return _json_error(str(exc)[:300], 502, "upstream_error")
         except Exception:
             log.exception("路由 %s 异常", f.__name__)
             return _json_error("服务器处理失败，请查看应用日志", 500,
@@ -1047,6 +1141,11 @@ def batch_parse():
                 additions = result["items"]
             except UpstreamRateLimitError:
                 raise
+            except auth.AuthContextChangedError:
+                # 解析途中切换了账号:整批如实失败(409)。不能把剩余链接按失效
+                # 上下文匿名解析完还不告诉用户(INV-AUTH-02,2026-12-07 审查:
+                # 轻路径曾把它吞成「回落 yt-dlp」)。
+                raise
             except parsing.ParseBusyError:
                 # 闸门排队超时是「现在做不了」,不是「这条链接坏了」:
                 # 整批如实失败,别把它降级成一条「解析失败」条目继续跑。
@@ -1530,14 +1629,12 @@ def search():
     page = _integer(request.args.get("page"), "page", minimum=1,
                     maximum=50, default=1)
     context = _request_auth_context()
-    try:
-        if kind == "video":
-            items = _account_call(bapi.search_videos, keyword, page, context=context)
-        else:
-            items = _account_call(bapi.search_users, keyword, page, context=context)
-    except UpstreamRateLimitError:
-        return _json_error("B 站搜索暂时被限流,请稍后再试", 429,
-                           "upstream_rate_limited")
+    # 风控/上游业务错误都交给 api_errors 统一翻译:本地捕获会丢掉 Retry-After
+    # (前端批量分批靠它退避),还会让同一类失败在不同路由有不同的 code。
+    if kind == "video":
+        items = _account_call(bapi.search_videos, keyword, page, context=context)
+    else:
+        items = _account_call(bapi.search_users, keyword, page, context=context)
     return jsonify({"ok": True, "type": kind, "q": keyword, "items": items})
 
 
@@ -1581,6 +1678,9 @@ def relation_status():
         return jsonify({"ok": True, "logged_in": False, "statuses": {}})
     except UpstreamRateLimitError:
         return _json_error("B 站限流中,关注状态稍后再试", 429, "upstream_rate_limited")
+    except auth.AuthContextChangedError:
+        # 账号切换不是「暂时查不到」:必须以 409 回到前端,让在途响应作废。
+        raise
     except Exception:
         return _json_error("关注状态暂时查不到,请稍后重试", 502, "relation_unavailable")
     followed = {int(item.get("mid") or 0) for item in payload.get("items") or []}
@@ -1748,11 +1848,18 @@ def task_reveal(task_id):
     """在文件管理器中定位任务产物；找不到时打开下载目录。"""
     task_id = _string(task_id, "task_id", required=True, max_length=_MAX_TEXT_LENGTH)
     task_files = downloader.find_task_files(task_id)
+    # 唤起文件管理器可能失败(服务器模式的容器里没有 xdg-open、也没有桌面
+    # 会话)。以前返回值被忽略、照回 ok:true——用户点了按钮什么都没发生
+    # (2026-12-07 审查)。打不开就如实说。
     if task_files:
-        downloader.reveal_path(task_files[0])
-        return jsonify({"ok": True, "found": True})
-    downloader.open_dir(config.DOWNLOAD_DIR)
-    return jsonify({"ok": True, "found": False})
+        if downloader.reveal_path(task_files[0]):
+            return jsonify({"ok": True, "found": True})
+        return jsonify({"ok": False, "found": True,
+                        "error": "这个环境打不开文件管理器（服务器模式下请到下载目录自行查看）"})
+    if downloader.open_dir(config.DOWNLOAD_DIR):
+        return jsonify({"ok": True, "found": False})
+    return jsonify({"ok": False, "found": False,
+                    "error": "这个环境打不开下载目录（服务器模式下请到挂载的下载卷自行查看）"})
 
 
 # 在线解析的发起原因(打点用):悬停预热 / 静默预热 / 用户点击 / 断流恢复。
@@ -2051,7 +2158,9 @@ def health():
       - ``corrupt_backup_failed``:文件损坏且备份失败(更严重,原文件可能还在);
       - ``capacity_exceeded``:状态文件超过安全上限,启动已失败(由 taskstore 补录);
       - ``schema_migrated``:旧 schema 已迁移写回(由 taskstore 补录);
-      - ``fsync_failed``:落盘后 fsync 失败,内容在但失去断电保护。
+      - ``fsync_failed``:落盘后 fsync 失败,内容在但失去断电保护;
+      - ``download_dir_fallback``:配置的下载目录不可用,本次已回退默认目录
+        (由 config 启动加载补录;detail 里的路径已折叠家目录)。
     """
     import runtime_paths
     import storage
@@ -2427,12 +2536,17 @@ def app_quit():
 
 
 if __name__ == "__main__":
-    print(f"\n  浏览器打开: http://localhost:{PORT}\n")
+    config.validate_server_mode()
+    if config.BIND_HOST == "127.0.0.1":
+        print(f"\n  浏览器打开: http://localhost:{PORT}\n")
+    else:
+        print(f"\n  远程访问模式：监听 {config.BIND_HOST}:{PORT}，"
+              f"白名单 {len(config.TRUSTED_HOSTS)} 项，访问口令已启用\n")
     pagecache.purge_stale()  # 清掉超 30 天没更新的缓存文件
     auto_refresh.start_loop()  # 订阅追更轮询(间隔见 config.AUTO_REFRESH_MINUTES)
     # 启动自检:状态文件被损坏备份过 / 超限 / 迁移过,都在控制台点名,
     # 免得用户的下载历史「凭空消失」而没有任何线索。
     for _notice in storage.get_startup_notices():
         print(f"  [启动自检] {_notice.get('detail', _notice)}")
-    app.run(host="127.0.0.1", port=PORT, debug=False, threaded=True,
+    app.run(host=config.BIND_HOST, port=PORT, debug=False, threaded=True,
             use_reloader=False)

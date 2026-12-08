@@ -28,6 +28,8 @@ update_when: 新增 ADR、决策被取代
 | [ADR-0010](ADR-0010-quality-single-source.md) | 订阅档位单一来源（前端 ↔ 后端） | accepted | UI/后端一致性 |
 | [ADR-0011](ADR-0011-packaging-privacy.md) | 打包白名单 + 暂存编译 + 产物扫描 | accepted | 分发、隐私 |
 | [ADR-0012](ADR-0012-auto-refresh-cursor.md) | 追更复合游标 + 续扫 + 原子预约 | accepted | 追更正确性 |
+| [ADR-0013](ADR-0013-update-check-github.md) | 检查更新只查 GitHub 匿名 API，不经 governor | accepted | 诊断、更新 |
+| [ADR-0014](ADR-0014-server-mode.md) | 服务器模式：显式环境变量开启的远程访问（Docker/NAS） | accepted | 部署、安全边界 |
 
 ## 状态说明
 

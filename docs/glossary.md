@@ -69,7 +69,8 @@ update_when: 出现新领域词、上下游接口改名、档位/状态命名变
 | **游标 / last_seen** | UP 维度的「已覆盖到」位置：`ts + same_ts_bvids` | `up_list` |
 | **续扫 / continuation** | 单轮 3 页预算用尽后的续扫点（scan 结构） | 不允许裁旧项推进游标 |
 | **接缝修复 / head repair** | 首页漂移后，用 `head_repair_until_pn` 连续闭合低页接缝，防止跨轮漏稿 | `auto_refresh` |
-| **同源守卫** | Host 必须 loopback；有 Origin/Referer/Sec-Fetch-Site 时必须同源 | `app.local_request_guard` |
+| **同源守卫** | Host 必须 loopback（服务器模式例外：ADR-0014 三条件 + 口令门）；有 Origin/Referer/Sec-Fetch-Site 时必须同源 | `app.local_request_guard` |
+| **服务器模式** | `BD_HOST` + `BD_ACCESS_TOKEN` + `BD_TRUSTED_HOSTS` 显式开启的远程访问形态（Docker/NAS）；缺一拒绝启动 | `config.validate_server_mode` |
 | **输入闸门 / 回源闸门** | 两套独立主机白名单：前者限制用户能提交的 URL，后者限制上游能下发的直链 | `online.input_url_allowed` / `stream_url_allowed` |
 
 ## 4. 可观测与运维

@@ -103,7 +103,7 @@ ARCH=x64    scripts/build_local.sh     # Windows（Git Bash）
 
 | workflow | 触发 | 回答的问题 |
 |---|---|---|
-| `.github/workflows/ci.yml` | push 到 main、任意 PR、手动 | 「这份代码在支持范围内都还成立吗」——矩阵 3 平台 × Python 3.11/3.13，跑 ruff 与全量 pytest |
+| `.github/workflows/ci.yml` | push 到 main、任意 PR、手动 | 「这份代码在支持范围内都还成立吗」——矩阵 3 平台 × Python 3.11/3.13，跑 ruff 与全量 pytest；打包/Docker 构建输入变动时加跑打包演练与 `docker-smoke`（见 §6.3、§10） |
 | `.github/workflows/release.yml` | tag `v*`、手动 | 「即将发出去的这一版测试是绿的吗」——出包前再跑一次全量 pytest |
 
 ### 6.1 日常矩阵
@@ -125,7 +125,7 @@ pytest 用 Node 驱动 `tests/js_runner/*.mjs`（零 npm 依赖，Node 18+ 原�
 
 ### 6.3 打包演练
 
-`packaging/**`、`scripts/build_local.sh`、`requirements*.txt`、`desktop.py`、`runtime_paths.py` 变动时，在 `ci.yml` 里跑**单平台（mac-arm64）**构建 + 三层隐私扫描 + `--selftest`，**不上传不发布**。
+`packaging/**`、`scripts/build_local.sh`、`requirements*.txt`、`desktop.py`、`runtime_paths.py`，以及 Docker 构建输入（`Dockerfile`、`.dockerignore`、`docker-compose.yml`、`docker-entrypoint.sh`、`tests/test_docker_assets.py`）变动时，在 `ci.yml` 里跑**单平台（mac-arm64）**构建 + 三层隐私扫描 + `--selftest`（同一判定还触发 `docker-smoke`，见 §10），**不上传不发布**。
 
 判定放在独立的 ubuntu job（`detect-package-changes`）：macOS runner 排队很久，不能每次 push 都占一个 mac 槽位；也不用 workflow 级 `paths:` 过滤——那会对整个 workflow 生效，会把测试矩阵一起挡掉。拿不到 base 提交时**跳过**演练（比跑一次可能失真的演练诚实）。
 
@@ -137,7 +137,7 @@ pytest 用 Node 驱动 `tests/js_runner/*.mjs`（零 npm 依赖，Node 18+ 原�
 
 ## 7. 发版流程
 
-### 6.1 一键脚本
+### 7.1 一键脚本
 
 `scripts/release.sh` 的顺序（每一步都是闸门）：
 
@@ -161,19 +161,7 @@ scripts/release.sh            # 次版本号 +1
 scripts/release.sh 2.9.1      # 指定版本
 ```
 
-脚本做：
-
-1. 校验 `VERSION`、版本格式、tag 不存在；
-2. 把 `CHANGELOG` 的「## [未发布]」转成「## [vX.Y.Z] - 日期」（找不到就退出）；
-3. 写 `VERSION`；
-4. 补 `CHANGELOG` 底部链接引用；
-5. 同步 `README` 横幅版本号；
-6. 同步 `packaging/bilibili.iss` 的 `AppVersion`；
-7. `git add -A && git commit -m "release: vX.Y.Z"`；
-8. `git tag -a vX.Y.Z -m vX.Y.Z`；
-9. `git push origin main` + `git push origin vX.Y.Z`。
-
-### 6.2 CI
+### 7.2 CI
 
 `.github/workflows/release.yml`，tag 触发：
 
@@ -182,15 +170,13 @@ scripts/release.sh 2.9.1      # 指定版本
 - `windows-latest`（x64）→ exe
 - `release` job 收集 artifacts，用 `softprops/action-gh-release` 建 Release。
 
-### 6.3 发版后必做（人工）
+### 7.3 Release 物料（自动）
 
-Release 页由 CI 建，但标题只是 tag 名、正文只有 Full Changelog 链接。发版后补成人读的标题与正文：
+Release 标题与正文由 CI 的 release job 调用 `scripts/release_notes.py` 从 CHANGELOG 对应版本段自动生成（人读的 CHANGELOG 段在前、GitHub 自动生成的变更清单在后），**没有「发版后人工补文案」这一步**；想换标题才手动：
 
 ```bash
-gh release edit vX.Y.Z --title "vX.Y.Z · 一句话亮点" --notes-file /tmp/notes.md
+gh release edit vX.Y.Z --title "vX.Y.Z · 新标题"
 ```
-
-正文直接从 `CHANGELOG` 对应版本段取。这一步不在脚本里，**别忘了**。
 
 ## 8. 发版检查清单
 
@@ -198,7 +184,7 @@ gh release edit vX.Y.Z --title "vX.Y.Z · 一句话亮点" --notes-file /tmp/not
 2. 全量 `pytest` 通过（至少 `tests/test_docs.py` 必绿）。
 3. `VERSION` / `CHANGELOG` / `README` / `iss` 四处一致（脚本会做，但要复核 diff）。
 4. 本机构建一次 `ARCH=arm64 scripts/build_local.sh`，确认扫描通过（可选，但推荐）。
-5. 发版后补 Release 标题与正文。
+5. Release 标题与正文由 CI 自动生成（无需人工补）；要换标题才 `gh release edit`。
 6. 确认 Actions 三个 build job + release job 全绿、五个产物都在。
 
 ## 9. 常见问题
@@ -211,4 +197,20 @@ gh release edit vX.Y.Z --title "vX.Y.Z · 一句话亮点" --notes-file /tmp/not
 | 安装包版本比代码旧 | 改了代码没 bump `VERSION` | 走 `release.sh`，不要手改多处 |
 | mac 首次打不开 | 未签名/未公证 | 右键→打开；或购买证书签名 |
 | Windows 首次被拦 | SmartScreen | 更多信息→仍要运行 |
-| Release 正文只有链接 | CI 只生成骨架 | `gh release edit` 补 |
+| Release 标题想换措辞 | CI 按 CHANGELOG 段自动生成标题 | `gh release edit vX.Y.Z --title ...` |
+
+## 10. Docker 镜像（2026-12-07 新增）
+
+Docker/NAS 形态与桌面安装包相互独立，产品决策见 [ADR-0014](../decisions/ADR-0014-server-mode.md)。
+
+| 资产 | 职责 |
+|---|---|
+| `Dockerfile` | 白名单 COPY（`*.py`、`templates/`、`static/`、`VERSION`、`docker-entrypoint.sh`）；`data/`、`docs/`、`tests/` 不进镜像；`PYTHONDONTWRITEBYTECODE=1` |
+| `docker-entrypoint.sh` | root 起动 → 只 chown 两个挂载根目录（不递归）→ `setpriv` 降权到 uid/gid 1000（`HOME=/home/bd`、裁尽继承能力）；非 root 环境直接 `exec` |
+| `.dockerignore` | 构建上下文兜底（`data/`、`dist/`、`design-demos/`、`.idea/`、`.vscode/`、`.scan_keywords.local` 等） |
+| `docker-compose.yml` | 示例编排：数据卷 /data、下载卷 /downloads、三个必填环境变量与 `BD_TRUST_PROXY` 透传 |
+
+验证分两层，本机无 docker 也能日常完成第一层：
+
+1. **仓库侧静态契约**：`pytest tests/test_docker_assets.py`——14 条：白名单 COPY、`.dockerignore` 兜底、入口脚本「root 起动 → 只改挂载根属主 → setpriv 降权」的行为序列与 `sh -n` 语法、compose 变量透传。
+2. **CI `docker-smoke`**：真实构建镜像 → 核对 `/app` 只含白名单条目 → root 预建挂载目录起容器 → 断言未带口令 401、带口令 200、进程 uid 1000、挂载根属主 1000、下载目录以 uid 1000 可写。只在构建输入变动时触发（与打包演练共用同一个判定 job）。

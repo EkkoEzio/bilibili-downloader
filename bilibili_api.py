@@ -31,7 +31,8 @@ from bilibili_auth import (
     get_cookiejar,
     is_auth_context_current,
 )
-from request_governor import UpstreamRateLimitError, governed_get, governor
+from request_governor import (UpstreamError, UpstreamRateLimitError, governed_get,
+                               governor)
 
 NAV_API = "https://api.bilibili.com/x/web-interface/nav"
 log = logging.getLogger("bd.bilibili_api")
@@ -271,7 +272,7 @@ def _paged_get(url: str, base_params: dict, *, what: str, max_pages: int, ps: in
     if mid_param:
         mid = _my_mid(cookiejar)
         if not mid:
-            raise RuntimeError("无法获取用户 ID")
+            raise UpstreamError("无法获取用户 ID")
         base_params = {**base_params, mid_param: mid}
     out = []
     truncated = False
@@ -280,7 +281,7 @@ def _paged_get(url: str, base_params: dict, *, what: str, max_pages: int, ps: in
                     params={**base_params, "pn": pn, "ps": ps}, timeout=12)
         data = _safe_json(resp)
         if not data or data.get("code") != 0:
-            raise RuntimeError((data or {}).get(
+            raise UpstreamError((data or {}).get(
                 "message", f"获取{what}失败(可能被风控,稍后再试)"))
         items, has_more = parse(data.get("data") or {}, len(out))
         out.extend(items)
@@ -319,9 +320,9 @@ def fetch_history(page: int = 1, size: int = 50, *, context=None) -> list[dict]:
             last = exc
             time.sleep(1 + attempt)
     else:
-        raise RuntimeError(f"网络错误(已重试 3 次):{last}")
+        raise UpstreamError(f"网络错误(已重试 3 次):{last}")
     if not isinstance(data, dict) or data.get("code") != 0:
-        raise RuntimeError((data or {}).get("message", "获取失败")
+        raise UpstreamError((data or {}).get("message", "获取失败")
                            if isinstance(data, dict) else "获取失败")
     items = []
     for it in data.get("data", []) or []:
@@ -342,7 +343,7 @@ def fetch_watchlater(*, context=None) -> list[dict]:
                 cookies=cookiejar, headers=BROWSER_HEADERS, timeout=12)
     data = _safe_json(resp)
     if not data or data.get("code") != 0:
-        raise RuntimeError((data or {}).get("message", "获取稍后再看失败"))
+        raise UpstreamError((data or {}).get("message", "获取稍后再看失败"))
     # toview 条目自带 pubdate(发布时间):与首页卡片同一口径展示。
     # 原映射 tview_at 在该接口里不存在,发布时间一直显示为空(2026-11-18 用户反馈)。
     out = [_video_item(it, view_at_key="pubdate")
@@ -360,6 +361,10 @@ def fetch_video_view(bvid: str, *, context=None) -> Optional[dict]:
     """
     try:
         context, cookiejar = _auth_session(context)
+    except AuthContextChangedError:
+        # 账号正在切换不是「这次没拿到」:吞掉会让批量轻路径带着失效上下文
+        # 匿名回落 yt-dlp,不回 409(INV-AUTH-02,2026-12-07 审查)。
+        raise
     except Exception:
         return None
     if cookiejar is None:
@@ -392,6 +397,8 @@ def fetch_playurl(bvid: str, cid: int, *, context=None) -> Optional[dict]:
     """
     try:
         context, cookiejar = _auth_session(context)
+    except AuthContextChangedError:
+        raise  # 同 fetch_video_view:账号切换不是「这次没拿到」
     except Exception:
         return None
     if cookiejar is None:
@@ -408,6 +415,8 @@ def fetch_playurl(bvid: str, cid: int, *, context=None) -> Optional[dict]:
         payload = data.get("data") or None
         _ensure_context_current(context)
         return payload
+    except AuthContextChangedError:
+        raise  # 解析期间账号变了:不吞成匿名结果(INV-AUTH-02)
     except Exception:
         return None
 
@@ -419,13 +428,13 @@ def fetch_fav_folders(*, context=None) -> list[dict]:
         raise NotLoggedInError("未登录,无法获取收藏夹")
     mid = _my_mid(cookiejar)
     if not mid:
-        raise RuntimeError("无法获取用户 ID")
+        raise UpstreamError("无法获取用户 ID")
     resp = _get("https://api.bilibili.com/x/v3/fav/folder/created/list-all",
                 cookies=cookiejar, headers=BROWSER_HEADERS,
                 params={"up_mid": mid}, timeout=12)
     data = _safe_json(resp)
     if not data or data.get("code") != 0:
-        raise RuntimeError((data or {}).get("message", "获取收藏夹失败"))
+        raise UpstreamError((data or {}).get("message", "获取收藏夹失败"))
     out = []
     for folder in (data.get("data", {}) or {}).get("list", []) or []:
         out.append({
@@ -708,12 +717,12 @@ class _WbiSigner:
             if name:
                 parts.append(name)
         if len(parts) != 2:
-            raise RuntimeError("nav 未返回 WBI key,无法签名")
+            raise UpstreamError("nav 未返回 WBI key,无法签名")
         raw_key = "".join(parts)
         key = "".join(raw_key[i] for i in self._MIXIN_KEY_ENC_TAB
                       if i < len(raw_key))[:32]
         if not key:
-            raise RuntimeError("WBI mixin key 合成失败")
+            raise UpstreamError("WBI mixin key 合成失败")
         self._key = key
         self._key_ts = time.time()
         return key
@@ -874,7 +883,7 @@ def modify_relation(mid: int, action: str, *, context=None) -> None:
         )
         data = _safe_json(resp)
         if not isinstance(data, dict):
-            raise RuntimeError("关注接口返回非 JSON 数据")
+            raise UpstreamError("关注接口返回非 JSON 数据")
         governor.note_api_code(data.get("code"),
                                endpoint=_RELATION_MODIFY_ENDPOINT)
         code = data.get("code")
@@ -882,7 +891,7 @@ def modify_relation(mid: int, action: str, *, context=None) -> None:
         # 两个 code 都按成功处理——重复关注是幂等操作,不该报错(2026-11-17 实测)
         already = (code in (22013, 22014) and act == 1)
         if code != 0 and not already:
-            raise RuntimeError(data.get("message") or "操作失败")
+            raise UpstreamError(data.get("message") or "操作失败")
         _ensure_context_current(context)
         # 关注关系变了,「关注列表」缓存必须立刻作废:
         # 它带着 10 分钟 TTL,不作废的话刚取关的 UP 在卡片上还会显示
@@ -895,7 +904,7 @@ def modify_relation(mid: int, action: str, *, context=None) -> None:
     except RuntimeError:
         raise
     except Exception as exc:
-        raise RuntimeError(f"修改关注关系失败: {exc}") from exc
+        raise UpstreamError(f"修改关注关系失败: {exc}") from exc
 
 
 def _get_wbi_ie(context=None):
@@ -1007,7 +1016,7 @@ def _search_raw(search_type: str, keyword: str, page: int = 1, *, context=None):
                 timeout=15)
     data = _safe_json(resp)
     if not isinstance(data, dict):
-        raise RuntimeError("搜索接口返回非 JSON 数据")
+        raise UpstreamError("搜索接口返回非 JSON 数据")
     if _WbiSigner.is_key_mismatch(data):
         # 签名 key 轮换/失配:强刷一次重签,只重试一次,失败如实报错。
         resp = _get(_SEARCH_ENDPOINT, kind="sensitive",
@@ -1018,9 +1027,9 @@ def _search_raw(search_type: str, keyword: str, page: int = 1, *, context=None):
                     timeout=15)
         data = _safe_json(resp)
         if not isinstance(data, dict):
-            raise RuntimeError("搜索接口返回非 JSON 数据")
+            raise UpstreamError("搜索接口返回非 JSON 数据")
     if data.get("code") != 0:
-        raise RuntimeError(data.get("message") or "搜索失败")
+        raise UpstreamError(data.get("message") or "搜索失败")
     # 慢请求期间账号已切换:结果属于旧账号,不写缓存也不交给调用方,
     # 让上层按 auth_context_changed 报错重试。
     _ensure_context_current(snapshot)
@@ -1121,7 +1130,7 @@ def fetch_up_videos(mid: int, ps: int = 10, pn: int = 1,
                     timeout=12)
         data = _safe_json(resp)
         if not data:
-            raise RuntimeError("UP 投稿接口返回非 JSON 数据")
+            raise UpstreamError("UP 投稿接口返回非 JSON 数据")
         if _WbiSigner.is_key_mismatch(data):
             resp = _get(endpoint, kind="sensitive",
                         params=ie.refresh_and_sign(params),
@@ -1131,14 +1140,14 @@ def fetch_up_videos(mid: int, ps: int = 10, pn: int = 1,
                         timeout=12)
             data = _safe_json(resp)
             if not data:
-                raise RuntimeError("UP 投稿接口返回非 JSON 数据")
+                raise UpstreamError("UP 投稿接口返回非 JSON 数据")
         if data.get("code") != 0:
-            raise RuntimeError(data.get("message") or "获取 UP 投稿失败")
+            raise UpstreamError(data.get("message") or "获取 UP 投稿失败")
         _ensure_context_current(context)
     except (UpstreamRateLimitError, AuthContextChangedError):
         raise
     except Exception as exc:
-        raise RuntimeError(f"获取 UP {mid} 投稿失败: {exc}") from exc
+        raise UpstreamError(f"获取 UP {mid} 投稿失败: {exc}") from exc
 
     return [_video_item(video, owner_key=None, name_key="author",
                         view_at_key="created", uploader_mid=mid)
@@ -1198,7 +1207,7 @@ def fetch_follow_updates(max_ups: int = 30, ps: int = 10, force: bool = False,
                 time.sleep(1.5)
 
         if follows and succeeded == 0:
-            raise RuntimeError("关注动态全部拉取失败，已保留上次缓存")
+            raise UpstreamError("关注动态全部拉取失败，已保留上次缓存")
         results.sort(key=lambda item: item.get("view_at", 0), reverse=True)
 
         def update(key):
@@ -1246,21 +1255,21 @@ def fetch_home_feed(fresh_idx: int = 1, ps: int = 12, *, context=None) -> list[d
                     cookies=cookiejar, headers=BROWSER_HEADERS, timeout=12)
         data = _safe_json(resp)
         if not data:
-            raise RuntimeError("首页推荐接口返回非 JSON 数据")
+            raise UpstreamError("首页推荐接口返回非 JSON 数据")
         if _WbiSigner.is_key_mismatch(data):
             resp = _get(endpoint, kind="sensitive",
                         params=ie.refresh_and_sign(base_params),
                         cookies=cookiejar, headers=BROWSER_HEADERS, timeout=12)
             data = _safe_json(resp)
             if not data:
-                raise RuntimeError("首页推荐接口返回非 JSON 数据")
+                raise UpstreamError("首页推荐接口返回非 JSON 数据")
         if data.get("code") != 0:
-            raise RuntimeError(data.get("message") or "获取首页推荐失败")
+            raise UpstreamError(data.get("message") or "获取首页推荐失败")
         _ensure_context_current(context)
     except (UpstreamRateLimitError, AuthContextChangedError):
         raise
     except Exception as exc:
-        raise RuntimeError(f"获取首页推荐失败: {exc}") from exc
+        raise UpstreamError(f"获取首页推荐失败: {exc}") from exc
 
     out: list[dict] = []
     for it in (data.get("data", {}) or {}).get("item", []) or []:

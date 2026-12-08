@@ -123,7 +123,7 @@ data/cache/accounts/<account-fingerprint>/i-<incarnation>/g-<generation>/<key>.j
 - 本项目自己发出的 `requests` / B 站 API 调用经过共享 governor：单进程最多 2 个直接 HTTP 调用在途，并按类别控制间隔及 412/429 冷却。
 - yt-dlp 每次解析/下载尝试开始前会等待 governor 的媒体间隔与冷却，但 **yt-dlp 内部发出的所有 HTTP 请求并不占这两个槽，也不保证逐请求经过 governor**。下载并发另由全局下载 gate 控制。
 - 自动追更额外维持 UP 间至少 5 秒、轮询至少 10 分钟。
-- Web 服务只接受 `localhost`、`127.0.0.1` 或 `[::1]`；浏览器来源头存在时必须严格同源。
+- Web 服务默认只接受 `localhost`、`127.0.0.1` 或 `[::1]`；浏览器来源头存在时必须严格同源。Docker/NAS 远程访问走显式开启的[服务器模式](#docker-部署nas)（口令 + 可信主机白名单，缺一拒绝启动）。
 - API 错误使用稳定的 `{ok:false,error,code}` 结构；API 响应禁止缓存，未知异常不回显内部堆栈。
 - 下载页使用一个聚合任务 SSE，占用单进程 16 条连接容量，满载时明确返回 503。
 
@@ -217,6 +217,34 @@ macOS 第一次要先右键点「打开」再点「打开」，Windows 第一次
 `scripts/release.sh` 同步它与 CHANGELOG、Inno Setup 脚本 —— 不要在别处再写版本号。
 
 **未签名提醒**：未公证的 mac 包首次打开需右键 → 打开；Windows 首次运行需点「更多信息 → 仍要运行」。要免掉这步需要 Apple Developer 账号与代码签名证书。
+
+## Docker 部署（NAS）
+
+除了桌面安装包，也可以把应用作为 Web 服务跑在 Docker 里（飞牛 fnOS 等家用 NAS 同样适用）：浏览器访问、局域网内任意设备可用、长期挂机自动追更。
+
+**远程访问是显式开启的**（桌面默认行为不受影响）：三个环境变量缺一不可，缺任何一个容器直接拒绝启动——
+
+| 变量 | 作用 | 示例 |
+|---|---|---|
+| `BD_HOST` | 监听地址（容器内固定 `0.0.0.0`） | `0.0.0.0` |
+| `BD_ACCESS_TOKEN` | 远程访问口令 | 自定长随机串 |
+| `BD_TRUSTED_HOSTS` | 允许访问的主机名/IP 白名单（逗号分隔，不支持通配符） | `192.168.1.23,nas.local` |
+
+经反向代理（如 Nginx + TLS）转发访问时，再额外设置 `BD_TRUST_PROXY=1`：应用只信任代理传来的协议与主机头，不信任转发链里的来源 IP；该变量只允许与非回环监听同时出现，误在桌面形态设置会直接拒绝启动。
+
+**部署步骤**（compose 已内置上述变量，含数据卷与下载卷）：
+
+```bash
+git clone <本仓库> && cd <仓库目录>
+# 在 docker-compose.yml 同目录建 .env，写两行：
+#   BD_ACCESS_TOKEN=你的访问口令
+#   BD_TRUSTED_HOSTS=192.168.1.23,nas.local   ← 改成你访问本应用用的地址
+docker compose up -d --build
+```
+
+然后浏览器首次打开 `http://<可信主机>:5050/?token=你的访问口令`——口令会换成 HttpOnly cookie 存在本机，之后直接访问即可。`./data/` 存登录态与任务史，`./downloads/` 是默认下载目录，都在挂载卷里；首次启动会自动把两个挂载目录的属主修正为容器内的运行用户（uid 1000），之后进程以该用户运行（无 root 权限）。升级只需 `git pull && docker compose up -d --build`。
+
+**安全提示**：本模式面向家庭局域网；口令经明文 HTTP 传输，不要把端口直接暴露到公网，公网访问请套反向代理 + TLS。细节与取舍见 [ADR-0014](docs/decisions/ADR-0014-server-mode.md)。
 
 ## 项目结构
 

@@ -619,6 +619,68 @@ def test_notify_false_only_logs(monkeypatch, caplog):
     assert not shown, "notify=False 时不该弹窗"
 
 
+def test_selftest_entry_never_installs_a_popup_hook(monkeypatch, caplog):
+    """--selftest 入口:会弹窗的异常钩子不得先于自检装上。
+
+    回归:旧入口先 install_excepthooks()(会弹窗)再判 --selftest;自检内部装的
+    「只记日志」钩子因「只装一次」被跳过——CI 上没有图形会话,自检主线程一旦
+    抛出未捕获异常,osascript 弹窗就把构建挂住(2026-12-07 审查)。
+    """
+    import threading
+
+    import pytest
+
+    desktop.install_excepthooks.__dict__.pop("_installed", None)
+    saved = (sys.excepthook, threading.excepthook)
+    # 从 Python 默认钩子起算:本文件前面的用例装过 notify=True 的钩子链。
+    sys.excepthook, threading.excepthook = (sys.__excepthook__,
+                                            threading.__excepthook__)
+    shown = []
+    monkeypatch.setattr(desktop, "show_error",
+                        lambda title, message: shown.append((title, message)))
+
+    def fake_selftest():
+        # 自检内部的真实动作:装「只记日志」钩子,再模拟主线程未捕获异常。
+        desktop.install_excepthooks(notify=False)
+        try:
+            raise RuntimeError("自检主线程炸了")
+        except RuntimeError:
+            sys.excepthook(*sys.exc_info())
+        return 5
+
+    monkeypatch.setattr(desktop, "selftest", fake_selftest)
+    monkeypatch.setattr(desktop, "main",
+                        lambda: pytest.fail("--selftest 不该进桌面主程序"))
+    try:
+        with caplog.at_level(logging.CRITICAL, logger="bd.desktop"):
+            assert desktop.entry(["BiliDownloader", "--selftest"]) == 5
+    finally:
+        desktop.install_excepthooks.__dict__.pop("_installed", None)
+        sys.excepthook, threading.excepthook = saved
+
+    assert any("自检主线程炸了" in record.getMessage()
+               for record in caplog.records), "异常必须留日志"
+    assert not shown, "自检路径不得弹窗"
+
+
+def test_normal_entry_installs_hook_before_main(monkeypatch):
+    """非自检入口顺序不变:先装钩子,再进桌面主程序。"""
+    import threading
+
+    desktop.install_excepthooks.__dict__.pop("_installed", None)
+    saved = (sys.excepthook, threading.excepthook)
+    calls = []
+    monkeypatch.setattr(desktop, "install_excepthooks",
+                        lambda notify=True: calls.append(("hooks", notify)))
+    monkeypatch.setattr(desktop, "main",
+                        lambda: calls.append(("main", None)) or 0)
+    try:
+        assert desktop.entry(["BiliDownloader"]) == 0
+    finally:
+        sys.excepthook, threading.excepthook = saved
+    assert calls == [("hooks", True), ("main", None)]
+
+
 # ---------------------------------------------------------------------------
 # 9. ffmpeg 检测(桌面壳提供,app.py 只取结果)
 # ---------------------------------------------------------------------------

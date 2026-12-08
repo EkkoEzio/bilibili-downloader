@@ -28,7 +28,7 @@ scripts/release.sh                               # 发版（bump → commit → 
 | 你的任务 | 先读 | 再读 |
 |---|---|---|
 | 第一次接触项目 | 本文件 → [系统全景](architecture/00-overview.md) | [术语表](glossary.md) |
-| 执行 2026-11 优化方案 | [技术优化方案](architecture/09-optimization-plan.md)、[产品优化方案](product/05-optimization-plan.md) | 各工作包引用的架构 / 产品文档 |
+| 查 2026-11 优化方案的执行结果 | [技术优化方案](architecture/09-optimization-plan.md)、[产品优化方案](product/05-optimization-plan.md)（已完结降级） | [BACKLOG](BACKLOG.md) 的挂起项与触发条件 |
 | 接一个开发任务 | [Agent 作业手册](AGENT-PLAYBOOK.md) | 对应域的架构/产品文档 |
 | 改后端模块 | [后端模块手册](architecture/01-backend-modules.md) | [数据模型](architecture/03-data-and-state.md)、[运行时](architecture/06-runtime-limits.md) |
 | 改前端/UI | [前端架构](architecture/02-frontend.md) | [UX 规范](product/02-ux-spec.md)、[工程规范](standards/00-engineering.md) §3 |
@@ -66,7 +66,7 @@ scripts/release.sh                               # 发版（bump → commit → 
 | [06-runtime-limits.md](architecture/06-runtime-limits.md) | 并发全景、锁纪律、容量边界、限流冷却、超时、性能特征、可观测 |
 | [07-security-privacy.md](architecture/07-security-privacy.md) | 信任边界、同源、SSRF 双白名单、凭据、路径安全、打包隐私、残余风险 |
 | [08-packaging-release.md](architecture/08-packaging-release.md) | 产物矩阵、版本源、构建步骤、隐私扫描、发版流程、检查清单 |
-| [09-optimization-plan.md](architecture/09-optimization-plan.md) | 技术优化方案（2026-11）：基线、诊断、17 个工作包、执行波次、明确不做、拍板结果 |
+| [09-optimization-plan.md](architecture/09-optimization-plan.md) | 技术优化方案（2026-11）：基线、诊断、17 个工作包、执行波次、明确不做、拍板结果。**已完结降级（2026-12-07）**，保留为历史 |
 | [10-upstream-calls.md](architecture/10-upstream-calls.md) | 上游调用清单：每个上游端点 × 治理类别 × 触发时机 × 频率量级；新增上游调用前的算账清单 |
 
 ### 产品域（为谁做、做什么）
@@ -78,7 +78,7 @@ scripts/release.sh                               # 发版（bump → commit → 
 | [02-ux-spec.md](product/02-ux-spec.md) | IA、顶栏、8 页面规格、卡片解剖、状态标记、沙发、抽屉、播放器、交互规则、无障碍 |
 | [03-boundaries.md](product/03-boundaries.md) | 使用前提、Non-goals、合规边界、风险登记、重评触发条件 |
 | [04-roadmap.md](product/04-roadmap.md) | 版本主线、当前状态、未排期事项、路线主题、发布策略 |
-| [05-optimization-plan.md](product/05-optimization-plan.md) | 产品优化方案（2026-11）：使用画像、现状矩阵、17 个条目、版本编组、拍板结果 |
+| [05-optimization-plan.md](product/05-optimization-plan.md) | 产品优化方案（2026-11）：使用画像、现状矩阵、17 个条目、版本编组、拍板结果。**已完结降级（2026-12-07）**，保留为历史 |
 
 ### 规范域（怎么写、放哪）
 
@@ -106,6 +106,7 @@ scripts/release.sh                               # 发版（bump → commit → 
 | [ADR-0011](decisions/ADR-0011-packaging-privacy.md) | 打包隐私三道闸 |
 | [ADR-0012](decisions/ADR-0012-auto-refresh-cursor.md) | 追更复合游标 |
 | [ADR-0013](decisions/ADR-0013-update-check-github.md) | 检查更新走 GitHub，不经 B 站的 governor |
+| [ADR-0014](decisions/ADR-0014-server-mode.md) | 服务器模式：显式环境变量开启的远程访问（Docker/NAS） |
 
 ### 存量文档（保持原位，职责已登记）
 
@@ -139,4 +140,4 @@ scripts/release.sh                               # 发版（bump → commit → 
 
 ## 版本
 
-当前文档对应应用 **2.15.0**（commit `29f9c8f`）。代码优先：文档与代码冲突时，以代码为准，并提 issue/改动记录修正文档。
+当前文档对应应用 **2.15.0 + 未发布改动**（服务器模式等，见 CHANGELOG；2026-12-07 复盘批次已追平）。代码优先：文档与代码冲突时，以代码为准，并提 issue/改动记录修正文档。

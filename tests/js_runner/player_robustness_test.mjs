@@ -1,12 +1,15 @@
 /* TECH-10 播放器健壮性(2026-11-30):Node 最小 DOM 桩真实执行 player.js,
-   锁住六条行为:
+   锁住六条行为(2026-11-30)与 2026-12-07 复盘补的三条:
 
      1. 音轨 error 触发恢复(在线模式走 recoverOnlineStream);
      2. 恢复预算冷却:窗口内反复 error 不再无限恢复,超限给出提示;
      3. 关闭播放器后音轨被 load()(释放 /online/stream 连接);
      4. 拖动进度条期间 syncSeekBar 不回写滑块;
      5. 过期的预热条目会被重新预热;
-     6. 切页清空预热队列(不再为上一页的封面发解析)。
+     6. 切页清空预热队列(不再为上一页的封面发解析);
+     7. 音视频两条轨同时出错只恢复一次(同会话单飞);
+     8. 切换账号(auth:changed)后不复用旧账号的预热结果;
+     9. 本地文件已不存在(后端 404)时提示「文件不在了」,不归因到封装。
 
    由 pytest(tests/test_player.py::test_player_robustness_behavior)以
    node 子进程驱动:退出码 0 = 全部断言通过,stdout 逐行打印场景结果。
@@ -241,6 +244,10 @@ function makeFetchStub() {
     });
     call.resolveWithNull = () => resolveFetch({
       ok: true, status: 200, json: () => Promise.resolve(null),
+    });
+    /* 只关心状态码的探测(本地播放出错后的 HEAD):不带响应体。 */
+    call.resolveWithStatus = status => resolveFetch({
+      ok: status >= 200 && status < 300, status, json: () => Promise.resolve({}),
     });
     call.reject = reason => rejectFetch(reason);
     calls.push(call);
@@ -792,6 +799,152 @@ async function caseEmptySrcErrorIsNotAStreamFailure() {
   }
 }
 
+/* 场景 1b:音视频两条轨同时出错,只恢复一次。
+   DASH 的音视频是两条独立流,token 一起过期时两条轨几乎同时报 error。
+   以前两次 error 并发两次恢复:扣两次额度、发两次解析,第二次换源还把
+   第一次的续播打断(2026-12-07 审查)。 */
+async function caseDualTrackErrorRecoversOnce() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'dual_track_error_recovers_once';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1dualerr1X', { title: 'A' });
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    const before = qualityCalls(calls).length;
+    fireError(audioEl);
+    fireError(videoEl);
+    await flushMicrotasks();
+    const after = qualityCalls(calls).length;
+    if (after !== before + 1) {
+      return record(name, false, '两条轨同时出错应只发 1 次恢复请求,实际 ' + (after - before) + ' 次');
+    }
+    qualityCalls(calls)[after - 1].resolveWithJson({
+      ...PLAYABLE, qualities: [{ label: '720P', height: 720, token: 'tokD' }], audio: 'aTok3',
+    });
+    await flushMicrotasks();
+    if (videoEl.props.src !== '/online/stream/tokD') {
+      return record(name, false, '恢复后没有换上新视频源,实际 src=' + videoEl.props.src);
+    }
+    // 这一次恢复已落地:再断一次要允许新一轮恢复(在途标志已释放)
+    const settled = qualityCalls(calls).length;
+    fireError(audioEl);
+    await flushMicrotasks();
+    if (qualityCalls(calls).length !== settled + 1) {
+      return record(name, false, '上一次恢复完成后再次出错没有发起新的恢复,在途标志没有释放');
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '双轨同时出错只恢复一次、完成后可再次恢复 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 5b:切换账号后不复用旧账号的预热结果。
+   预热是按「当时的登录态」解析的(档位、token 都绑定账号);以前 prefetched
+   从不听 auth:changed,切号后点开仍复用旧结果(2026-12-07 审查)。 */
+async function caseAuthChangeClearsPrefetch() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'auth_change_clears_prefetch';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const url = 'https://www.bilibili.com/video/BV1authchg1X';
+    // 旧账号:悬停预热一次并落地
+    const cover = makeElement('cover');
+    cover.dataset.playOnline = url;
+    const pointerEnter = { target: { closest: () => cover } };
+    doc._listeners.filter(l => l.type === 'pointerenter')
+      .forEach(l => l.handler(pointerEnter));
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    // 对照:不切号时点开复用预热,不发请求
+    const warmCount = qualityCalls(calls).length;
+    mod.openOnlinePlayer(url, { title: 'A' });
+    await flushMicrotasks();
+    if (qualityCalls(calls).length !== warmCount) {
+      return record(name, false, '没切号时应当复用预热结果,却重新发了请求');
+    }
+    mod.closeLocalPlayer();
+    await flushMicrotasks();
+    // 切换账号:login.js 派发 auth:changed
+    const listeners = doc._listeners.filter(l => l.type === 'auth:changed');
+    if (!listeners.length) {
+      return record(name, false, 'player.js 没有监听 auth:changed,预热结果会跨账号复用');
+    }
+    listeners.forEach(l => l.handler({ type: 'auth:changed' }));
+    const beforeOpen = qualityCalls(calls).length;
+    mod.openOnlinePlayer(url, { title: 'A' });
+    await flushMicrotasks();
+    const playCalls = qualityCalls(calls).slice(beforeOpen);
+    if (playCalls.length !== 1 || !String(playCalls[0].url).includes('reason=play')) {
+      return record(name, false, '切号后打开播放应按新登录态重新解析(reason=play)一次,实际 '
+        + playCalls.length + ' 次: ' + playCalls.map(c => c.url).join(' | '));
+    }
+    playCalls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    mod.closeLocalPlayer();
+    record(name, true, 'auth:changed 后预热缓存清空、按新登录态重新解析 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 7b:本地文件已不存在时,提示说「文件不在了」而不是「封装播不了」。
+   后端对缺失文件回 404 media_not_found,但浏览器对 404 与 mkv 给的是同一个
+   error 事件;以前一律提示封装问题,让人去怪 mkv(2026-12-07 审查)。 */
+async function caseLocalMissingFileSaysSo() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'local_missing_file_says_so';
+  const probes = () => calls.filter(c => c.opts && c.opts.method === 'HEAD');
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const videoEl = doc.getElementById('player-video');
+    const tip = doc.getElementById('player-tip');
+    mod.openLocalPlayer('task-gone', { title: '本地' });
+    fireError(videoEl);
+    await flushMicrotasks();
+    const first = probes()[0];
+    if (!first || !String(first.url).includes('/api/stream/task-gone')) {
+      return record(name, false, '本地播放出错后没有探测该文件是否还在');
+    }
+    first.resolveWithStatus(404);
+    await flushMicrotasks();
+    const gone = String(tip.textContent || '');
+    if (!gone.includes('不在')) {
+      return record(name, false, '文件已不存在时应提示文件不在了,实际: ' + gone);
+    }
+    if (gone.includes('mkv')) {
+      return record(name, false, '文件不存在却归因到封装: ' + gone);
+    }
+    // 文件还在:才归因到封装
+    mod.openLocalPlayer('task-mkv', { title: '本地' });
+    fireError(videoEl);
+    await flushMicrotasks();
+    const second = probes().pop();
+    second.resolveWithStatus(200);
+    await flushMicrotasks();
+    const kept = String(tip.textContent || '');
+    if (!kept.includes('mkv')) {
+      return record(name, false, '文件还在时仍应提示封装问题,实际: ' + kept);
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '文件缺失(404)与封装不支持的提示分开 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
 const cases = [
   caseAudioErrorTriggersRecovery,
   caseRecoveryCooldown,
@@ -802,6 +955,9 @@ const cases = [
   caseStalePrefetchIsRefreshed,
   casePageSwitchCancelsWarmQueue,
   caseLocalErrorListenerDetached,
+  caseDualTrackErrorRecoversOnce,
+  caseAuthChangeClearsPrefetch,
+  caseLocalMissingFileSaysSo,
 ];
 for (const run of cases) {
   try { await run(); } catch (error) {

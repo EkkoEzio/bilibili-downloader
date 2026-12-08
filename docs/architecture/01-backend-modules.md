@@ -82,6 +82,8 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 | `set_config(patch)` | 部分更新；未知键**忽略**；任一字段非法则整体不写；写盘失败返回 `persist_error` |
 | `get_ratelimit_bytes()` | `ratelimit_mbps × 1024 × 1024`，0 → `None` |
 | `PORT` | `BD_PORT` 解析，非法/越界回退 5050 并 warning |
+| `BIND_HOST` / `TRUSTED_HOSTS` / `ACCESS_TOKEN` | `BD_HOST` / `BD_TRUSTED_HOSTS` / `BD_ACCESS_TOKEN` 解析（ADR-0014）；非法项丢弃并 warning |
+| `validate_server_mode()` | `BD_HOST` 非回环时强制校验口令 + 白名单，缺一 SystemExit 拒绝启动（app.py `__main__` 调用） |
 
 **字段表**（`_FIELDS`）：`download_dir`（目录，自动创建）、`max_concurrent`（1–4，默认 2）、`ratelimit_mbps`（0–1e9）、`theme`（light/dark/auto）、`save_danmaku`、`save_subtitle`、`save_cover`、`sort_by_up`、`notify`、`auto_refresh_minutes`（10–360，默认 30）。
 
@@ -231,7 +233,7 @@ update_when: 增删模块、改公开函数签名、改模块不变量、改锁�
 | `stream_url_allowed(url)` | 回源闸门：只接受 B 站 CDN 主机族（含 PCDN） |
 | `resolve(url)` | 解析并返回 `{ok, title, duration, qualities:[{label,height,token}], audio}`；缓存键为认证上下文 + URL，10 分钟，只缓存成功 |
 | `lookup(token)` | 取 token 映射，**滑动续期**（30 分钟，绝对上限 105 分钟） |
-| `open_upstream(token, range)` | 转发一跳；403 时冷却 3 秒内重签一次 |
+| `open_upstream(token, range)` | 转发一跳；主直链节点级失败按序回落备用直链并粘住新节点；403 时冷却 3 秒内重签一次 |
 
 **不变量**
 

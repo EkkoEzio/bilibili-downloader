@@ -299,6 +299,46 @@ def test_fetch_video_view_reraises_rate_limit(monkeypatch):
         bapi.fetch_video_view(BV_A)
 
 
+def _auth_switch(context=None):
+    import bilibili_auth
+    raise bilibili_auth.AuthContextChangedError("登录状态正在切换，请稍后重试")
+
+
+def test_fetch_video_view_reraises_auth_switch(monkeypatch):
+    """账号切换中不是「这次没拿到」:必须上抛 409,不能吞成 None 让调用方带着
+    失效上下文匿名回落 yt-dlp(INV-AUTH-02,2026-12-07 审查)。"""
+    import bilibili_api as bapi
+    import bilibili_auth
+
+    monkeypatch.setattr(bapi, "_auth_session", _auth_switch)
+    with pytest.raises(bilibili_auth.AuthContextChangedError):
+        bapi.fetch_video_view(BV_A)
+
+
+def test_fetch_playurl_reraises_auth_switch(monkeypatch):
+    """playurl 两个阶段都上抛:建会话期、取流成功后校验上下文期。"""
+    import bilibili_api as bapi
+    import bilibili_auth
+
+    monkeypatch.setattr(bapi, "_auth_session", _auth_switch)
+    with pytest.raises(bilibili_auth.AuthContextChangedError):
+        bapi.fetch_playurl(BV_A, 1)
+
+    class _Resp:
+        url = ""
+
+        @staticmethod
+        def json():
+            return {"code": 0, "data": {"dash": {}}}
+
+    monkeypatch.setattr(bapi, "_auth_session",
+                        lambda context=None: ({"stale": 1}, object()))
+    monkeypatch.setattr(bapi, "_get", lambda *a, **k: _Resp())
+    monkeypatch.setattr(bapi, "_ensure_context_current", _auth_switch)
+    with pytest.raises(bilibili_auth.AuthContextChangedError):
+        bapi.fetch_playurl(BV_A, 1)
+
+
 # ---------- 游标与状态兼容 ----------
 
 def test_probe_never_touches_committed_cursor(monkeypatch):

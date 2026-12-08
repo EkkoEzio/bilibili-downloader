@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Optional
 
+import requests
+
 import bilibili_api as bapi
 import config
 import downloader
@@ -750,6 +752,54 @@ def run_refresh_with_status(
         reservation.release()
 
 
+# 连续多少个条目因网络层失败,就判定「网络本身断了」并短路本轮剩余条目。
+# 取 2:一次读超时只是单条抖动(其余 UP 照常查);断网/DNS 失败会连着失败。
+NETWORK_ERROR_SHORT_CIRCUIT = 2
+
+
+def _count_partial_error() -> None:
+    """本轮失败计数 +1(thread-local,run_refresh_with_status 提交进状态)。"""
+    _cycle_metrics.partial_errors = int(
+        getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
+
+
+def _network_root(exc: BaseException):
+    """沿异常链找最内层的 requests 网络异常;没有则返回 None。
+
+    生产链路上 UP 抓取会被 bilibili_api 包成 ``UpstreamError(… from exc)``
+    再抛(合集路径则是裸 RequestException 直接冒上来),所以「是不是网络
+    异常」必须沿 __cause__/__context__ 链判定,只认 requests 的异常类型,
+    不认消息文本。2026-12-08 复盘 B2:旧的 ``except requests.
+    RequestException`` 打在调用方只接得到裸异常,生产上永远走不到——
+    测试桩恰好抛裸异常,全绿掩盖了死代码。深度封顶防循环引用。
+    """
+    root = None
+    current = exc
+    for _ in range(8):
+        if isinstance(current, requests.RequestException):
+            root = current
+        nxt = getattr(current, "__cause__", None) \
+            or getattr(current, "__context__", None)
+        if nxt is None:
+            break
+        current = nxt
+    return root
+
+
+def _network_reason(exc) -> str:
+    """网络异常的短说明:异常类型 + 根因片段。
+
+    传入 ``_network_root()`` 的结果(裸 RequestException 也可直接传):
+    requests 的原文很长(连接池、重试、完整请求行);日志只需要「哪一类、
+    为什么」——与工程规范 §5 的口径一致:可恢复异常记 warning,一句话说清。
+    """
+    text = str(exc)
+    start = text.find("(Caused by")
+    cause = text[start + len("(Caused by"):].strip() if start != -1 else text.strip()
+    cause = cause[:90]
+    return f"{type(exc).__name__}: {cause}" if cause else type(exc).__name__
+
+
 def _cooldown_deadline(exc) -> Optional[int]:
     """把一次风控异常换算成冷却截止的 epoch 秒,供状态与提示使用。
 
@@ -816,8 +866,15 @@ def refresh_once() -> int:
         # 剩余 UP 与合集全部短路,状态如实记 rate_limited。
         rate_limited = False
         cooldown_until = None
+        # 网络层失败同属预期内状态(2026-12-07 日志:12-01 断网时 3 个 UP + 2 个
+        # 合集逐项 ERROR + 60 行堆栈;12-03 读超时、12-04 SSL EOF 各一条)。
+        # 单项失败只记一条 WARNING、不打堆栈,继续查其余 UP(一次抖动不该拖累
+        # 别人);**连续** NETWORK_ERROR_SHORT_CIRCUIT 次不通说明网络本身断了,
+        # 剩余 UP 与合集短路——再打只是把同一个错误重复 N 遍。游标一概不动。
+        network_errors = 0
+        network_down = False
         for i, up in enumerate(ups):
-            if rate_limited:
+            if rate_limited or network_down:
                 break
             try:
                 mid = int(up["mid"])
@@ -921,20 +978,40 @@ def refresh_once() -> int:
                             "(冷却约剩 %d 秒,恢复后下一轮自动继续)",
                             len(ups) - i - 1 + len(collections), remaining)
                 break
-            except Exception:
-                _cycle_metrics.partial_errors = int(
-                    getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
-                log.exception("自动下载处理 UP %s 异常", up.get("mid"))
+            except Exception as exc:
+                # 断网 / DNS 解析失败 / 读超时 / SSL EOF:可恢复异常,不是未预期
+                # 异常——记一条 WARNING(异常类型 + 根因),不落堆栈。生产链路
+                # fetch_up_videos 会把 RequestException 包进 UpstreamError
+                # (2026-12-08 复盘 B2:旧的 except requests.RequestException
+                # 在生产上永远接不到,是死代码),所以按异常链找网络根因判定。
+                root = _network_root(exc)
+                if root is not None:
+                    network_errors += 1
+                    _count_partial_error()
+                    log.warning("自动下载处理 UP %s 失败:网络异常(%s)",
+                                up.get("mid"), _network_reason(root))
+                    if network_errors >= NETWORK_ERROR_SHORT_CIRCUIT:
+                        network_down = True
+                        log.warning(
+                            "自动下载:网络连续 %d 次不通,本轮剩余 %d 项短路"
+                            "(恢复后下一轮自动继续)",
+                            network_errors, len(ups) - i - 1 + len(collections))
+                else:
+                    _cycle_metrics.partial_errors = int(
+                        getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
+                    log.exception("自动下载处理 UP %s 异常", up.get("mid"))
+            else:
+                network_errors = 0
             # 无论本轮结果如何,UP 之间都保持间隔(防风控的关键)
-            if i < len(ups) - 1 and not rate_limited:
+            if i < len(ups) - 1 and not rate_limited and not network_down:
                 time.sleep(UP_INTERVAL)
 
         # 合集 / 收藏夹订阅:首次以全部现有条目为基线,之后只下新增的
         # UP 与第一个合集之间也要保持间隔(否则最后一个 UP 后立刻打下一个请求)
-        if ups and collections and not rate_limited:
+        if ups and collections and not rate_limited and not network_down:
             time.sleep(UP_INTERVAL)
         for i, coll in enumerate(collections):
-            if rate_limited:
+            if rate_limited or network_down:
                 break
             try:
                 enqueued += _refresh_collection(coll, tasks_snapshot=tasks_snapshot)
@@ -944,12 +1021,28 @@ def refresh_once() -> int:
                 remaining = _cooldown_remaining(cooldown_until)
                 log.warning("自动下载:B 站风控冷却,剩余合集检查短路"
                             "(冷却约剩 %d 秒,恢复后下一轮自动继续)", remaining)
-            except Exception:
-                _cycle_metrics.partial_errors = int(
-                    getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
-                log.exception("自动下载处理合集 %s:%s 异常",
-                              coll.get("kind"), coll.get("id"))
-            if i < len(collections) - 1 and not rate_limited:
+            except Exception as exc:
+                root = _network_root(exc)
+                if root is not None:
+                    network_errors += 1
+                    _count_partial_error()
+                    log.warning("自动下载处理合集 %s:%s 失败:网络异常(%s)",
+                                coll.get("kind"), coll.get("id"),
+                                _network_reason(root))
+                    if network_errors >= NETWORK_ERROR_SHORT_CIRCUIT:
+                        network_down = True
+                        log.warning(
+                            "自动下载:网络连续 %d 次不通,剩余 %d 个合集检查短路"
+                            "(恢复后下一轮自动继续)",
+                            network_errors, len(collections) - i - 1)
+                else:
+                    _cycle_metrics.partial_errors = int(
+                        getattr(_cycle_metrics, "partial_errors", 0) or 0) + 1
+                    log.exception("自动下载处理合集 %s:%s 异常",
+                                  coll.get("kind"), coll.get("id"))
+            else:
+                network_errors = 0
+            if i < len(collections) - 1 and not rate_limited and not network_down:
                 time.sleep(UP_INTERVAL)
         if rate_limited:
             # 状态供 get_status() / PROD-01 提示使用;游标一概没动,下一轮

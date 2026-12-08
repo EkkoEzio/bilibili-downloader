@@ -97,6 +97,7 @@ Object.assign(window, {
   clearInvalidRecords: downloads.clearInvalidRecords,
   cleanupResidualFiles: downloads.cleanupResidualFiles,
   dismissFfmpegWarn: downloads.dismissFfmpegWarn,
+  dismissHealthWarn: downloads.dismissHealthWarn,
   cancelTask: downloads.cancelTask,
   redownloadTask: downloads.redownloadTask,
   revealTask: downloads.revealTask,

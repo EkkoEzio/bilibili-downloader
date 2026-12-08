@@ -1228,6 +1228,15 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
                     if not t.get("duration"):
                         t["duration"] = summary.get("duration") or 0
         except Exception as e:
+            # 解析期间用户点了取消:终态必须是 cancelled。直接写 failed 的话,
+            # 自动来源的失败重试(auto_refresh._retry_items 只认 failed /
+            # interrupted)会把用户取消过的任务重新入队(2026-12-07 审查)。
+            with _tasks_lock:
+                t = _tasks.get(task_id)
+                cancelled_in_parse = bool(t and t.get("cancel"))
+            if cancelled_in_parse:
+                _finalize_cancelled(task_id)
+                return
             with _tasks_lock:
                 t = _tasks.get(task_id)
                 if t:

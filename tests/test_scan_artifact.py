@@ -403,6 +403,74 @@ def test_clean_artifact_exits_zero(tmp_path):
         f"干净产物必须通过: {result.stdout} {result.stderr}"
 
 
+def test_home_prefix_only_allowed_for_generic_ci_accounts(monkeypatch):
+    """本机家目录只在账户名是通用 CI 账户时才进豁免前缀。
+
+    回归(2026-12-07):旧实现无条件把 Path.home() 加进 DEFAULT_ALLOW_PREFIXES,
+    开发机上开发者自己的家目录路径因此被放行——本机构建时源码里硬编码
+    自己的家目录也能「扫描通过」。home 全部打桩,不依赖任何真实用户名。
+    """
+    import pathlib
+
+    def prefixes_for(home_text):
+        monkeypatch.setattr(pathlib.Path, "home", lambda: pathlib.Path(home_text))
+        return _load_scanner()._home_prefixes()
+
+    assert prefixes_for("/home/runner") == ["/home/runner/"]
+    assert prefixes_for("C:\\Users\\runneradmin") == ["C:\\Users\\runneradmin\\"]
+    # 开发者自己的账户名:不放行
+    assert prefixes_for("/Users/some-developer") == []
+    assert prefixes_for("/home/some-developer") == []
+    assert prefixes_for("C:\\Users\\some-developer") == []
+
+
+def test_scanner_is_not_blind_to_build_machine_own_home(tmp_path, monkeypatch):
+    """端到端:构建机家目录是非通用账户名时,含该家目录路径的文件必须被拦。
+
+    对照实验(2026-12-07):同一份文件,旧实现在真实 HOME 下 exit 0、换假
+    HOME 立刻 exit 1。这里把 Path.home 打成「非通用账户名」并重新加载
+    扫描器(让它按这个家目录算 DEFAULT_ALLOW_PREFIXES),再走真实的文本层。
+    """
+    import pathlib
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    def problems_for(home_text):
+        monkeypatch.setattr(pathlib.Path, "home", lambda: pathlib.Path(home_text))
+        (stage / "app.py").write_text(
+            f'DEFAULT = "{home_text}/Desktop/secret.png"\n', encoding="utf-8")
+        mod = _load_scanner()
+        return mod.scan_text(stage, [], mod.DEFAULT_ALLOW_PREFIXES)
+
+    assert problems_for("/Users/some-developer"), "构建机自己的家目录路径必须被拦"
+    assert problems_for("C:\\Users\\some-developer"), "Windows 形态同样要拦"
+    # CI 通用账户照旧放行:否则每个包都会被上游二进制里烙的构建路径打红
+    assert problems_for("/home/runner") == []
+
+
+def test_self_check_runs_green_on_this_machine():
+    """--self-check(构建脚本调用):用真实家目录验一次,退出码 0。"""
+    result = _run_scanner(["--self-check"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[通过]" in result.stdout
+
+
+def test_self_check_turns_red_when_scanner_is_blind(monkeypatch):
+    """扫描器对自己的家目录失明时,--self-check 必须返回 1(让构建失败)。"""
+    import pathlib
+
+    monkeypatch.setattr(pathlib.Path, "home",
+                        lambda: pathlib.Path("/Users/some-developer"))
+    mod = _load_scanner()
+    assert mod.self_check() == 0
+
+    # 复现旧实现的失明:把本机家目录硬塞回豁免前缀
+    mod.DEFAULT_ALLOW_PREFIXES = list(mod.DEFAULT_ALLOW_PREFIXES) + [
+        "/Users/some-developer/"]
+    assert mod.self_check() == 1
+
+
 def test_build_script_has_canary_self_check():
     """构建脚本里必须有 canary 自检(且 canary 是临时生成、用完即删)。"""
     src = BUILD_SCRIPT.read_text(encoding="utf-8")
@@ -415,6 +483,8 @@ def test_build_script_has_canary_self_check():
     assert "rm -rf" in src and "CANARY_DIR" in src, "canary 必须被删除"
     # canary 文件不能进仓库:脚本里不能出现把 canary 写进仓库根的动作
     assert 'CANARY_DIR="$ROOT' not in src, "canary 不能写进仓库目录"
+    # 假用户名的 canary 测不出「本机家目录被豁免」:构建脚本还要用真实家目录自检一次
+    assert "--self-check" in src, "构建脚本必须跑扫描器的 --self-check(真实家目录)"
 
 
 def test_build_script_scans_source_tree_before_compile():

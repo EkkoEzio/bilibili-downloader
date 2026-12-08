@@ -514,6 +514,33 @@ def test_task_reveal_falls_back_to_download_dir(client, monkeypatch):
     assert opened == [str(Path("/dl"))]
 
 
+def test_task_reveal_reports_failure_when_no_file_manager(client, monkeypatch):
+    """唤不起文件管理器(服务器模式的容器里没有桌面会话):如实回 ok:false。
+
+    此前 reveal_path 的返回值被忽略、照回 ok:true——用户点了按钮什么都没
+    发生,也没有任何提示(2026-12-07 审查)。
+    """
+    from pathlib import Path
+    monkeypatch.setattr("app.downloader.find_task_files",
+                        lambda tid: [Path("/dl/UP/视频.mp4")])
+    monkeypatch.setattr("app.downloader.reveal_path", lambda p: False)
+    r = client.post("/api/task/abc/reveal").get_json()
+    assert r["ok"] is False and r["found"] is True
+    assert "打不开文件管理器" in r["error"]
+
+
+def test_task_reveal_reports_failure_when_download_dir_closed(client,
+                                                               monkeypatch):
+    from pathlib import Path
+    import app as app_module
+    monkeypatch.setattr("app.downloader.find_task_files", lambda tid: [])
+    monkeypatch.setattr("app.downloader.open_dir", lambda p: False)
+    monkeypatch.setattr(app_module.config, "DOWNLOAD_DIR", Path("/dl"))
+    r = client.post("/api/task/abc/reveal").get_json()
+    assert r["ok"] is False and r["found"] is False
+    assert "打不开下载目录" in r["error"]
+
+
 # ---------- 我追的合集(2026-08-18) ----------
 
 def test_fav_seasons_route(client, monkeypatch):
@@ -1700,6 +1727,180 @@ def test_not_logged_in_maps_to_401(client, monkeypatch):
     assert "未登录" in body["error"]
 
 
+# ---------- 上游/解析失败的统一翻译(2026-12-07 复盘) ----------
+
+def _stub_parse(monkeypatch, boom):
+    import app as app_module
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(app_module.downloader, "parse_video", boom)
+
+
+def test_upstream_error_maps_to_502_with_original_text(client, monkeypatch,
+                                                        caplog):
+    """上游/解析侧的预期失败:502 + 原文,不是 500 + traceback。
+
+    此前 bilibili_api / parsing 抛裸 RuntimeError,落进兜底 except Exception:
+    前端只能显示「服务器处理失败,请查看应用日志」,B 站的原话(「对方把你
+    拉黑了」/「稿件已失效」)丢了,日志里还多一段堆栈。
+    """
+    import logging
+    import request_governor
+
+    def blocked(url, context=None):
+        raise request_governor.UpstreamError("对方把你拉黑了")
+
+    _stub_parse(monkeypatch, blocked)
+    with caplog.at_level(logging.INFO):
+        r = client.post("/api/parse", json={
+            "url": "https://www.bilibili.com/video/BV1blocked7x"})
+    assert r.status_code == 502
+    body = r.get_json()
+    assert body["code"] == "upstream_error"
+    assert "拉黑" in body["error"]
+    assert not any(rec.exc_info for rec in caplog.records), \
+        "预期失败只记 warning,不该带堆栈"
+
+
+def test_upstream_error_message_is_capped(client, monkeypatch):
+    """原文回显但截到 300 字:上游偶发回整页 HTML 时不把它整段塞进错误体。"""
+    import request_governor
+
+    def huge(url, context=None):
+        raise request_governor.UpstreamError("x" * 5000)
+
+    _stub_parse(monkeypatch, huge)
+    body = client.post("/api/parse", json={
+        "url": "https://www.bilibili.com/video/BV1hugeTst1x"}).get_json()
+    assert body["code"] == "upstream_error"
+    assert len(body["error"]) == 300
+
+
+def test_unexpected_runtime_error_stays_500(client, monkeypatch, caplog):
+    """只翻译 UpstreamError:别的 RuntimeError 仍是 500 + 异常日志——
+    把裸 RuntimeError 一律改映射会把真正的服务端故障伪装成上游问题。"""
+    import logging
+
+    def bug(url, context=None):
+        raise RuntimeError("Unexpected")
+
+    _stub_parse(monkeypatch, bug)
+    with caplog.at_level(logging.INFO):
+        r = client.post("/api/parse", json={
+            "url": "https://www.bilibili.com/video/BV1bugTst01x"})
+    assert r.status_code == 500
+    assert r.get_json()["code"] == "internal_error"
+    assert any(rec.exc_info for rec in caplog.records), "未知异常必须留堆栈"
+
+
+def test_search_rate_limit_keeps_retry_after_header(client, monkeypatch):
+    """搜索被风控:统一出口回 429 + Retry-After(前端分批退避靠它)。
+
+    此前路由本地 except UpstreamRateLimitError 回的 JSON 不带 Retry-After,
+    同一类失败在搜索和其它路由上表现不一致(2026-12-07 审查)。
+    """
+    import bilibili_api as bapi
+    import app as app_module
+
+    def limited(q, page=1, **kw):
+        raise bapi.UpstreamRateLimitError("搜索过于频繁", retry_after=7.0)
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(bapi, "search_videos", limited)
+    r = client.get("/api/search?type=video&q=x")
+    assert r.status_code == 429
+    assert r.get_json()["code"] == "upstream_rate_limited"
+    assert r.headers["Retry-After"] == "7"
+
+
+def test_search_plain_upstream_error_is_502_with_text(client, monkeypatch):
+    import bilibili_api as bapi
+    import app as app_module
+
+    def blocked(q, page=1, **kw):
+        raise bapi.UpstreamError("帖子聚合受限")
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(bapi, "search_users", blocked)
+    r = client.get("/api/search?type=user&q=x")
+    assert r.status_code == 502
+    assert r.get_json()["code"] == "upstream_error"
+    assert "帖子聚合受限" in r.get_json()["error"]
+
+
+def test_relation_status_auth_switch_is_409_not_502(client, monkeypatch):
+    """查询途中切换账号:409 auth_context_changed,不折叠成「暂时查不到」。"""
+    import bilibili_api as bapi
+    import bilibili_auth
+    import app as app_module
+
+    def switched(**kw):
+        raise bilibili_auth.AuthContextChangedError("登录状态已变化，请重试")
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(bapi, "fetch_followings_all", switched)
+    r = client.get("/api/relation/status?mids=111")
+    assert r.status_code == 409
+    assert r.get_json()["code"] == "auth_context_changed"
+
+
+def test_relation_status_other_failure_still_502(client, monkeypatch):
+    """普通失败仍是 relation_unavailable(原有语义不变)。"""
+    import bilibili_api as bapi
+    import app as app_module
+
+    def down(**kw):
+        raise ConnectionError("ECONNRESET")
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(bapi, "fetch_followings_all", down)
+    r = client.get("/api/relation/status?mids=111")
+    assert r.status_code == 502
+    assert r.get_json()["code"] == "relation_unavailable"
+
+
+def test_batch_parse_auth_switch_fails_whole_batch(client, monkeypatch):
+    """批量解析途中切换账号:整批 409。
+
+    不能把剩余链接按失效上下文匿名解析完,还不告诉用户;也不能降级成一条
+    「解析失败」条目继续跑(INV-AUTH-02)。
+    """
+    import bilibili_auth
+    import app as app_module
+    resolved = []
+
+    def switched(url, context=None):
+        resolved.append(url)
+        raise bilibili_auth.AuthContextChangedError("登录状态已变化，请重试")
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(app_module.downloader, "resolve_playlist", switched)
+    r = client.post("/api/batch/parse", json={"urls": [
+        "https://www.bilibili.com/video/BV1firstTst1x",
+        "https://www.bilibili.com/video/BV1secondTstx"]})
+    assert r.status_code == 409
+    assert r.get_json()["code"] == "auth_context_changed"
+    assert len(resolved) == 1, "账号已切换,剩余链接不得继续解析"
+
+
+def test_batch_parse_plain_failure_still_becomes_failed_item(client, monkeypatch):
+    """多链接路径:普通解析失败仍降级成一条「解析失败」条目(原有语义不变),
+    只有账号切换/排队超时才整批失败。"""
+    import app as app_module
+
+    def broken(url, context=None):
+        raise RuntimeError("稿件已失效")
+
+    monkeypatch.setattr(app_module, "_request_auth_context", lambda: None)
+    monkeypatch.setattr(app_module.downloader, "resolve_playlist", broken)
+    r = client.post("/api/batch/parse", json={"urls": [
+        "https://www.bilibili.com/video/BV1goneTst1x",
+        "https://www.bilibili.com/video/BV1secondTstx"]})
+    assert r.status_code == 200
+    items = r.get_json()["items"]
+    assert len(items) == 2
+    assert all("解析失败" in item["title"] for item in items)
+
+
 # ---------- 本地播放器:点标题就地播放 ----------
 
 def _add_play_task(tmp_path, monkeypatch, *, suffix=".mp4", page=1,
@@ -2175,6 +2376,195 @@ def test_online_upstream_403_reissues_video_and_audio_with_one_resolve(monkeypat
     assert online.lookup(v_tok)["url"] == new_v
     assert online.lookup(a_tok)["url"] == new_a
     assert calls == [old_v, new_v, old_a, new_a]
+
+
+# ---------- 备用直链回落(2026-12-07:坏 CDN 节点只能干等 10 分钟缓存过期) ----------
+
+_PCDN_PRIMARY = "https://xy211x154x245x82xy.mcdn.bilivideo.cn/v.m4s?e=p"
+_MIRROR_BACKUP = "https://upos-sz-mirrorcos.bilivideo.com/v.m4s?e=p"
+
+
+def _ssl_eof():
+    import online
+
+    return online.requests.exceptions.ConnectionError(
+        "Max retries exceeded with url: /v.m4s?e=p (Caused by SSLError("
+        "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred')))")
+
+
+def test_online_upstream_transport_failure_switches_to_backup_url(monkeypatch):
+    """主直链所在节点连不上(SSL EOF / 超时)时切到备用直链,并把切换粘住。
+
+    回归(2026-12-03 日志):同一个 PCDN 节点 107 秒内 SSL EOF 12 次——旧实现
+    只在 403 时重签,传输层失败原样回 502,10 分钟解析缓存继续下发坏节点。
+    playurl 每条轨都带 2 条备用直链(别的 CDN 主机上的同一份文件)。
+    """
+    import online
+
+    _isolate_online_stores(monkeypatch)
+    token = online._register(_PCDN_PRIMARY, {}, source="https://www.bilibili.com/video/BV1backup1xT",
+                             track={"kind": "video", "label": "1080P"},
+                             backups=[_MIRROR_BACKUP])
+    calls = []
+
+    def flaky_get(url, headers=None, stream=None, timeout=None):
+        calls.append(url)
+        if url == _PCDN_PRIMARY:
+            raise _ssl_eof()
+        return _FakeUpstream(206)
+
+    monkeypatch.setattr(online.requests, "get", flaky_get)
+
+    upstream, error = online.open_upstream(token, "bytes=0-1023")
+
+    assert error is None and upstream.status_code == 206
+    assert calls == [_PCDN_PRIMARY, _MIRROR_BACKUP], "主直链连不上就试备用直链"
+    assert online.lookup(token)["url"] == _MIRROR_BACKUP, "切换必须粘住:token 改指好用的直链"
+
+    calls.clear()
+    online.open_upstream(token, "bytes=1024-2048")
+    assert calls == [_MIRROR_BACKUP], "之后的 Range 请求不再先撞坏节点"
+
+
+def test_online_upstream_node_error_status_also_rotates(monkeypatch):
+    """节点回 5xx / 404 同样算节点级失败:换备用直链,而不是直接 502。"""
+    import online
+
+    _isolate_online_stores(monkeypatch)
+    token = online._register(_PCDN_PRIMARY, {}, backups=[_MIRROR_BACKUP])
+    calls = _stub_cdn(monkeypatch, lambda url: 503 if url == _PCDN_PRIMARY else 206)
+
+    upstream, error = online.open_upstream(token, None)
+
+    assert error is None and upstream.status_code == 206
+    assert calls == [_PCDN_PRIMARY, _MIRROR_BACKUP]
+
+
+def test_online_upstream_gives_up_when_every_backup_is_down(monkeypatch):
+    """主直链与备用直链全都连不上:如实回 502,不改乱 token 的直链表。"""
+    import online
+
+    _isolate_online_stores(monkeypatch)
+    token = online._register(_PCDN_PRIMARY, {}, backups=[_MIRROR_BACKUP])
+    calls = []
+
+    def all_down(url, headers=None, stream=None, timeout=None):
+        calls.append(url)
+        raise _ssl_eof()
+
+    monkeypatch.setattr(online.requests, "get", all_down)
+
+    upstream, error = online.open_upstream(token, None)
+
+    assert upstream is None
+    assert error == ("上游请求失败", "upstream_error")
+    assert calls == [_PCDN_PRIMARY, _MIRROR_BACKUP], "每条候选只试一次"
+    assert online.lookup(token)["url"] == _PCDN_PRIMARY, "全部失败时不粘:网络问题不该改乱直链表"
+
+
+def test_online_upstream_403_reissues_instead_of_rotating_backups(monkeypatch):
+    """403 是签名被拒:全部主机共用同一份签名,换主机没用,直接走重签。"""
+    import online
+
+    source = "https://www.bilibili.com/video/BV1backup2xT"
+    fresh_url = "https://upos-new.bilivideo.com/v.m4s"
+    _isolate_online_stores(monkeypatch)
+    token = online._register(_PCDN_PRIMARY, {}, source=source,
+                             track={"kind": "video", "label": "1080P"},
+                             backups=[_MIRROR_BACKUP])
+    fresh = online._register(fresh_url, {}, source=source,
+                             track={"kind": "video", "label": "1080P"},
+                             backups=["https://upos-new2.bilivideo.com/v.m4s"])
+    monkeypatch.setattr(online, "_resolve_uncached", lambda url: {
+        "ok": True, "qualities": [{"label": "1080P", "height": 1080, "token": fresh}],
+        "audio": ""})
+    calls = _stub_cdn(monkeypatch, lambda url: 403 if url != fresh_url else 206)
+
+    upstream, error = online.open_upstream(token, None)
+
+    assert error is None and upstream.status_code == 206
+    assert calls == [_PCDN_PRIMARY, fresh_url], "403 不逐条试备用主机,重签后只多一跳"
+    entry = online.lookup(token)
+    assert entry["url"] == fresh_url
+    assert entry["backups"] == ("https://upos-new2.bilivideo.com/v.m4s",), "重签后备用直链同步换新"
+
+
+def test_online_backups_outside_whitelist_are_dropped(monkeypatch):
+    """备用直链逐条过回源白名单:不能借「备用」把代理变成任意 URL 读回。"""
+    import online
+
+    _isolate_online_stores(monkeypatch)
+    primary = "https://upos-sz-upos.bilivideo.com/v.m4s"
+    token = online._register(primary, {}, backups=[
+        "https://evil.com/v.m4s",                         # 白名单外
+        "https://bilibili.com.evil.com/v.m4s",            # 后缀伪装
+        primary,                                          # 与主直链重复
+        _MIRROR_BACKUP, _MIRROR_BACKUP,                   # 重复
+        "", None, 42,
+    ])
+
+    assert online.lookup(token)["backups"] == (_MIRROR_BACKUP,)
+
+
+def test_online_resolve_registers_backup_urls_from_playurl(monkeypatch):
+    """直连解析把 playurl 每条轨的备用直链(两种键名)一并登记。"""
+    import online
+
+    video_backup = "https://upos-sz-mirroralib.bilivideo.com/v.m4s"
+    audio_primary = "https://upos-sz-estgcos.bilivideo.com/a.m4s"
+    audio_backup = "https://upos-sz-mirrorcos.bilivideo.com/a.m4s"
+    _isolate_online_stores(monkeypatch)
+    monkeypatch.setattr(online.bilibili_api, "fetch_video_view",
+                        lambda bvid, context=None: {"title": "t", "duration": 1, "cid": 7,
+                                                    "pages": [{"cid": 7, "duration": 1}]})
+    monkeypatch.setattr(online.bilibili_api, "fetch_playurl", lambda bvid, cid, *, context=None: {
+        "dash": {"video": [{"id": 80, "height": 1080, "bandwidth": 1,
+                            "baseUrl": "https://upos-sz-estgoss.bilivideo.com/v.m4s",
+                            "backupUrl": [video_backup], "backup_url": [video_backup]}],
+                 "audio": [{"bandwidth": 1, "base_url": audio_primary,
+                            "backup_url": [audio_backup]}]}})
+
+    payload = online._resolve_via_api_with_context(
+        "https://www.bilibili.com/video/BV1backup3xT", None)
+
+    assert payload["ok"] is True
+    assert online.lookup(payload["qualities"][0]["token"])["backups"] == (video_backup,)
+    assert online.lookup(payload["audio"])["backups"] == (audio_backup,)
+
+
+def test_online_purge_reads_auth_context_before_taking_lock(monkeypatch):
+    """清理时先在锁外读认证上下文:_lock 里不能等 bilibili_auth 的会话锁。
+
+    浏览器来源下 cookie jar 每 300 秒重建一次(解密浏览器 Cookie 约 2 秒,
+    期间会话锁被占);旧写法在 with _lock 里读上下文,取流热路径上每个
+    Range 请求的 lookup() 都跟着卡(2026-12-07 实测阻塞 1 秒)。
+    """
+    import online
+
+    events = []
+    real_lock = online._lock
+
+    class _TracingLock:
+        def __enter__(self):
+            events.append("lock")
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    monkeypatch.setattr(online, "_lock", _TracingLock())
+
+    def slow_auth_context():
+        events.append("auth")
+        assert "lock" not in events or events.index("auth") < events.index("lock"), (
+            "读认证上下文时不得持有 _lock")
+        return {}
+
+    monkeypatch.setattr(online.bilibili_auth, "get_auth_context", slow_auth_context)
+
+    online._purge_stale(time.time())
+
+    assert events[:2] == ["auth", "lock"]
 
 
 def test_online_resolve_uncached_skips_stale_cache_and_refreshes_it(monkeypatch):
@@ -3323,3 +3713,46 @@ def test_up_videos_does_not_resign_on_permission_error(monkeypatch):
     with pytest.raises(RuntimeError):
         bapi.fetch_up_videos(42)
     assert len(calls) == 1, "权限错误不得触发重签"
+
+
+# ---------- 聚合 SSE:事件流行为(2026-12-08 复盘 B5) ----------
+# 此前整条流(生成器体)在测试里零执行:只有一处前端字符串断言提到它的 URL。
+# 流式响应在 test_client 上必须「首块即停」:生成器永续,完整读体会挂死;
+# 关闭响应即释放槽(路由挂了 call_on_close + finally 双保险),泄漏表现为
+# 累计 16 条后全部 503 sse_capacity_exceeded。
+
+
+def test_sse_stream_first_frame_and_slot_release(client, monkeypatch):
+    """首包是 snapshot 且带 revision;客户端断开必须归还 SSE 槽。"""
+    import app as app_module
+
+    tasks = [{"task_id": "t1", "status": "done"}]
+    monkeypatch.setattr(app_module.downloader, "list_tasks", lambda: tasks)
+
+    resp = client.get("/api/tasks/events")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/event-stream"
+    first = next(iter(resp.response))
+    body = first.decode("utf-8")
+    assert body.startswith("event: snapshot\n"), "首事件必须是 snapshot"
+    payload = json.loads(body.split("data: ", 1)[1].split("\n", 1)[0])
+    assert payload["revision"] == 1
+    assert [t["task_id"] for t in payload["tasks"]] == ["t1"]
+    resp.response.close()
+
+    sem = app_module._sse_slots
+    # BoundedSemaphore 没有公开计数,借一次 acquire(0 超时)探测已归还;
+    # 探测完原样放回(这里是归还验证,不是占用)。
+    drained = 0
+    while sem._value > 0:
+        assert sem.acquire(blocking=False)
+        drained += 1
+    assert drained == app_module._MAX_SSE_CONNECTIONS, \
+        "断开后 16 个槽必须全部归还(泄漏会表现为后续全部 503)"
+    for _ in range(drained):
+        sem.release()
+
+    again = client.get("/api/tasks/events")
+    assert again.status_code == 200, "槽未释放时再次连接会 503"
+    next(iter(again.response))
+    again.response.close()

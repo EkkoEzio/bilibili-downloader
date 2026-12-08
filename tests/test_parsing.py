@@ -373,6 +373,29 @@ def test_light_path_exception_falls_back_to_ytdlp(monkeypatch):
     assert result["items"][0]["title"] == "条目"
 
 
+def test_light_path_auth_switch_does_not_fall_back(monkeypatch):
+    """账号切换中:轻路径原样上抛 409,不带着失效上下文回落 yt-dlp 匿名解析。
+
+    回落等于「旧账号的请求被匿名解析完且不报错」——结果属于谁都不对
+    (INV-AUTH-02,2026-12-07 审查)。
+    """
+    import bilibili_api as bapi
+    import bilibili_auth
+    import parsing
+
+    def switching(bvid, *, context=None):
+        raise bilibili_auth.AuthContextChangedError("登录状态已变化，请重试")
+
+    extracted = []
+    monkeypatch.setattr(bapi, "fetch_video_view", switching)
+    monkeypatch.setattr(parsing, "_extract_info",
+                        lambda *a, **k: extracted.append(a))
+    with pytest.raises(bilibili_auth.AuthContextChangedError):
+        parsing.resolve_playlist(
+            f"https://www.bilibili.com/video/{_bv('1authswTst')}")
+    assert extracted == [], "账号已切换,不得回落 yt-dlp"
+
+
 def test_non_video_url_skips_light_path(monkeypatch):
     """非纯视频链接（UP 主页/合集/番剧）不走轻路径，直接走 yt-dlp。"""
     import bilibili_api as bapi

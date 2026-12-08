@@ -309,6 +309,13 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 
 ## S5 运维
 
+### b站下载:服务器模式(Docker/NAS)部署要点(2026-12-01 ADR-0014)
+
+- 三个环境变量缺一不可:`BD_HOST`(非回环监听)、`BD_ACCESS_TOKEN`(口令)、`BD_TRUSTED_HOSTS`(显式主机白名单);`config.validate_server_mode()` 在 `app.py __main__` 里做硬校验,缺任一 SystemExit。桌面壳(desktop.py)不走该校验,也不受这些变量影响。
+- 守卫单点没变:Host 白名单 → Sec-Fetch-Site → Origin/Referer 同源 → 口令门,全在 `local_request_guard`;改守卫逻辑必须同时跑 `tests/test_server_mode.py` 与 test_app 的守卫区。
+- 测试口令流:`BD_ACCESS_TOKEN` 非空时 curl/test_client 也要带 `Authorization: Bearer`(「三类来源头缺失放行」不豁免口令);`GET /?token=` 是唯一收查询串口令的路径,换成 cookie 后 302 回首页。
+- Docker 冒烟命令(本机无 docker 时仍要给出):`docker compose up -d --build` → `curl -H "Authorization: Bearer <口令>" http://<可信主机>:5050/api/stats`;健康检查已内置(带口令自探 GET /)。
+
 ### b站下载:状态文件坏掉/超限时用户「历史凭空消失」且没有任何提示(2026-11-30 TECH-08)
 
 - 规则:三件事曾经互相叠加——(a) `tasks.json` 语法或语义损坏时,`_load_persisted` 备份成 `.corrupt-*` 后**以空表启动**,界面零提示,用户的下载历史看起来凭空消失;(b) 超出容量上限时抛 `TaskStoreLoadError`,但 `app.py` 与 `desktop.py` 都不捕获,打包版直接崩在启动;(c) 旧 schema 迁移会写回文件,但「记录被改写过」只存在于日志。
@@ -372,3 +379,55 @@ Apply when: 写/改任何拼段式 HTML 模板串后,逐段核对引号闭合;�
 - **规则**：修正「订阅档位与交互定稿(2026-11-17)」②——订阅档位现为 不自动下载/最高/4K/2K/1080/仅音频；720 档已退役（AUTO_LEGACY_QUALITY 把旧 720/720P/720P60/1080P60 选择归一到 1080），最低可选 1080，视频最高不足 1080 时按所选以下最高可用档下载。音频实际保留为「仅音频」档，并未去掉。
 - **证据**：static/js/quality.js:15-24，与后端 up_list.QUALITY_CHOICES 绑定测试通过。
 - **适用**：任何涉及该订阅档位列表的 UI/后端改动。
+
+## S8 2026-12-07 复盘批次教训（解析/播放/运维/测试工具）
+
+### b站下载:上游失败统一出口 UpstreamError(2026-12-07 执行 E)
+
+- 规则:解析/上游调用失败一律抛 `request_governor.UpstreamError`(`RuntimeError` 子类),`app.api_errors` 翻 502 `upstream_error` 并附截断 300 字的上游原文;裸 `RuntimeError` 仍走 500 `internal_error`。
+- **403 不走此出口**:403 属「直链被拒」,由取流侧重签处理;翻成 502 会掩盖可自愈的故障。搜索 429 走统一出口并带 `Retry-After`。
+- 写测试时注意:桩抛 `RuntimeError` 与抛 `UpstreamError` 走的是两条响应路径,断言别混。
+
+### b站下载:werkzeug ProxyFix 默认信任一跳 X-Forwarded-For(2026-12-07 执行 E)
+
+- 规则:`ProxyFix` 不带参数时 `x_for=1`,等于把客户端可伪造的 `X-Forwarded-For` 当真实来源。本项目 `app.trusted_proxy_wsgi` 显式 `x_for=0, x_proto=1, x_host=1`,只在 `BD_TRUST_PROXY=1` 且监听非回环时套上;`BD_TRUST_PROXY` 与回环监听同时出现直接拒绝启动。
+- 适用:任何给本机服务加反代信任的改动,先查 werkzeug 默认值再写。
+
+### b站下载:备用直链回落只认节点级失败(2026-12-07 执行 B)
+
+- 规则:playurl 每轨带 2 条备用直链;主直链**节点级失败**(连接失败/超时/5xx)才按序回落并粘住新节点;403 走重签不回落——两条路径混用会把「签名失效」误判成「节点坏」。
+- 顺带修的锁序:`_purge_stale` 曾在锁内读认证上下文,压测表现为取流偶发卡死;改锁外读后消除。取流路径加任何共享状态读取前先确认锁序。
+
+### b站下载:Docker 首启权限与验证路径(2026-12-07 执行 D)
+
+- 规则:镜像白名单 COPY(`*.py`/templates/static/VERSION/入口脚本);入口 root 只 chown 挂载根目录(不递归——用户数据多了 `chown -R` 会拖慢首启)后 `setpriv --reuid=1000` 降权,`HOME=/home/bd`;非 root 环境直接 exec。
+- 本机无 docker 的验证分两层:仓库侧 `tests/test_docker_assets.py` 静态契约(含 `sh -n`),CI `docker-smoke` 真实构建。改 Docker 输入别在本机猜,直接看 CI。
+
+### b站下载:前端行为断言的反向变异验证(2026-12-07 执行 G)
+
+- 规则:给 js_runner 场景补断言时逐条「反向变异」——把对应修复还原,确认该场景恰好变红,再还原回来;不做这一步,断言可能恒绿(锁了实现而不是行为)。
+- 插测试锚点的坑:`tests/test_update_check.py` 的锚点若落进 `_Recorder` 类内部会把类切断;新用例统一加文件末尾。
+
+### b站下载:except 打在包装层外会变成死代码——测试桩必须走生产包装链(2026-12-08 复盘 B2)
+
+- 规则:上游调用被统一包装(`bilibili_api` 把 `requests.RequestException` 包成 `UpstreamError(... from exc)` 再抛)时,调用方的 `except requests.RequestException` 在**生产上永远接不到**——异常类型已被替换。
+- 本次的坑:追更「网络异常 WARNING + 连续 2 次短路」的分支打在 `refresh_once`,测试桩直接抛裸 `ConnectionError`,全绿;生产里 `fetch_new → fetch_up_videos` 抛的是包装后的 `UpstreamError`,分支成死代码。**判定网不网络必须沿 `__cause__` 链找 requests 根因**(`_network_root`,深度封顶 8),消息文本不可靠。
+- 通用口径:给「会包装异常的边界」下游写异常分支时,测试桩必须复刻生产包装形态(`raise UpstreamError(...) from exc`),或者直接对包装函数集成;只测裸异常等于没测。
+- 适用:任何「统一错误出口 + 调用方分类处理」的两层结构。
+
+### b站下载:多 profile 同账号的会话抖动——profile 选择要粘滞优先(2026-12-08)
+
+- 现象:`browser_cookies` 按 Cookies 库 mtime 选 profile,同一 B 站账号在 Default 与 Profile 2 都登录时,cookiejar 每 300 秒缓存一过期就在两套 SESSDATA/buvid 之间抖动(data/app.log 实测 2026-12-07 一天切换 16 次),设备身份不稳;auth-context.json 未变说明账号没换,抖动全在缓存层之下。
+- 修法:`extract_cookies` 改粘滞优先——先单独探测上次解析到登录态的 profile(`_profile_cache["sticky"]`),仍带 SESSDATA 直接复用(日志带「粘滞」后缀便于区分);失效(失去登录态/提取异常)才按 mtime 序重选并更新记录。无登录态的兜底结果**不进粘滞**,否则「没人登录」的稳态每轮多做一次探测。
+- 测试要点:conftest 的 autouse fixture 对整个 `_profile_cache` dict 做 monkeypatch,粘滞记录放进同一个 dict 就**自动获得跨用例隔离**,不用改 conftest;行为测试用 `tried` 探针锁「只探测粘滞 profile」与「先粘滞后回退」的探测序列,而非只断返回值。
+- 适用:任何「多来源凭据/身份按最近使用时间挑选」的选择逻辑——mtime/最近活跃只适合做**初次**选择与失效回退,稳态必须显式粘滞。
+
+### b站下载:全量落盘的 set_config 会把启动钳制漂成永久配置(2026-12-08 复盘 F1)
+
+- 规则:配置文件是**用户设置**的真相;运行时值可能被启动钳制临时修正(下载目录建不出来回退默认值)。`set_config` 落盘必须只写本次 patch 通过校验的字段,不得把全部运行时值序列化写回——否则启动回退后,用户改任何设置都会把回退路径永久写进配置(自检文案写着「本次已回退」,实际成了永久改写)。
+- 修法:`accepted` 只收 patch 里通过 `_parse_value` 的字段,`cur.update(accepted)` 后写盘;运行时值只更新 accepted 对应的全局。
+- 适用:任何「启动期对配置做安全修正 + 运行期可写回」的结构,写回范围永远 ≤ 用户本次提交的范围。
+
+### 工具坑:run_code 模板串里的反引号与 ${ 求值(2026-12-07)
+
+- `tools.edit`/`tools.write` 的内容写在 JS 模板字符串里时,裸反引号会提前终止字符串、`${` 会被求值,表现为诡异的 `not a function` 且**其后的编辑静默不执行**;必须转义。长内容优先用单引号字符串数组 `join("\n")`,反引号无需转义,最稳。

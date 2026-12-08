@@ -56,17 +56,22 @@ update_when: 改同源策略、白名单、凭据存储、日志脱敏、打包�
 
 ## 2. 本机访问边界
 
-Flask 只监听 `127.0.0.1`；`before_request` 的 `local_request_guard` 再做三件事：
+Flask 默认只监听 `127.0.0.1`；`before_request` 的 `local_request_guard` 再做三件事：
 
-1. **Host 必须是 loopback**：`localhost` / `127.0.0.1` / `[::1]`（可带合法端口）。这挡 DNS rebinding——攻击者把域名解析到 127.0.0.1，但 Host 仍是攻击者域名。
+1. **Host 必须是 loopback 或 `BD_TRUSTED_HOSTS` 白名单成员**：回环三名 `localhost` / `127.0.0.1` / `[::1]`（可带合法端口），白名单来自环境变量、解析期归一化、不支持通配符。桌面默认白名单为空，判定与纯回环一致。这挡 DNS rebinding——攻击者把域名解析到 127.0.0.1，但 Host 仍是攻击者域名。
 2. **`Sec-Fetch-Site` 只能是 `same-origin` 或 `none`**；`cross-site` 一律 403。
 3. **`Origin` / `Referer` 必须与 Host 同源**（Referer 允许带路径）。
 
 三者都缺失时放行，以兼容 `curl`、Flask `test_client`、本机脚本。这意味着**本机任意进程都能调用 API**——这是「本机单用户」模型的自觉取舍，不是漏洞。
 
+设置 `BD_ACCESS_TOKEN` 后，守卫在上述检查之后再执行口令门：所有请求须持 `Authorization: Bearer` 头或 `bd_access` cookie（HttpOnly、SameSite=Lax）；`GET /` 可用 `?token=` 一次性换取 cookie，其余路径不收查询串口令。口令门不豁免同源检查——它是身份层，跨站防线不变。
+
+**服务器模式（Docker/NAS）**：`BD_HOST` 非回环时为远程访问形态，启动校验强制要求同时设置 `BD_ACCESS_TOKEN` 与 `BD_TRUSTED_HOSTS`，缺一拒绝启动；口令仅允许可打印 ASCII。反向代理信任是显式开关：`BD_TRUST_PROXY=1` 才启用 ProxyFix，且只可与非回环监听同时出现，只信任 `X-Forwarded-Proto`/`-Host`、显式 `x_for=0`（不信任转发链伪造的来源 IP）；经 HTTPS 代理换取的口令 cookie 带 `Secure`。Docker 镜像白名单 COPY + 入口脚本首启权限（root 只 chown 挂载根后 setpriv 降权 uid 1000）。详见 [ADR-0014](../decisions/ADR-0014-server-mode.md)。
+
 **不变量**
 
-- **INV-SEC-01**：不得把监听地址改成 `0.0.0.0` 或增加远程访问开关；需要远程访问应走 SSH 隧道，而不是开放监听。
+- **INV-SEC-01**：桌面默认监听 `127.0.0.1` 不得改动；远程访问只走 ADR-0014 服务器模式（显式环境变量 + 启动硬校验），不得提供其他远程访问开关。
+- **INV-SEC-05**：`BD_HOST` 非回环时，`BD_ACCESS_TOKEN` 与 `BD_TRUSTED_HOSTS` 缺一即拒绝启动；白名单只收显式主机名/IP，不得支持通配符。
 - **INV-SEC-02**：任何新路由都继承 `before_request`；不得用 `@app.route` 之外的机制绕过守卫。
 - **INV-SEC-03**：`/api/*` 必须 `no-store`；错误不得回显堆栈、上游 URL、凭据。
 

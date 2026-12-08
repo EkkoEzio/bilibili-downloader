@@ -1,0 +1,43 @@
+# BiliDownloader 服务器模式(NAS / Docker)示例。
+#
+# 用法:
+#   1. 在本文件同目录建 .env,写两行:
+#        BD_ACCESS_TOKEN=你的访问口令
+#        BD_TRUSTED_HOSTS=192.168.1.23,nas.local
+#      (BD_TRUSTED_HOSTS 填你浏览器访问本应用时用的 IP/主机名,逗号分隔;
+#       这是启动硬校验,缺任何一个容器都会拒绝启动。)
+#   2. docker compose up -d --build
+#   3. 浏览器首次打开 http://<可信主机>:5050/?token=你的访问口令
+#      (口令会换成 HttpOnly cookie 存在本机,之后直接访问即可)
+#
+# 端口:改宿主机端口只改冒号左边,如 "8080:5050",可信主机不用变。
+# 数据:./data 存登录态/任务史/配置,./downloads 是默认下载目录
+# (下载目录也能在应用设置里改,改到挂载卷内才能持久化)。
+#
+# 首次 up 时 ./data、./downloads 不存在,Docker 会以 root 建出来;镜像的入口
+# 脚本会先把这两个挂载根目录的属主改成容器内的运行用户(uid/gid 1000)再降权
+# 启动。只改这两个目录本身,不递归改你已有文件的属主。
+#
+# 经反向代理访问(TLS 在代理层终止,如 NAS 自带的反代或 Nginx):在 .env 里
+# 加一行 BD_TRUST_PROXY=1,BD_TRUSTED_HOSTS 填浏览器地址栏里的主机名
+# (对外的名字,不是代理的内网名)。应用只信任 X-Forwarded-Proto / -Host。
+# 升级:git pull 后重新 docker compose up -d --build,数据在卷里不受影响。
+services:
+  bili-downloader:
+    build: .
+    image: bili-downloader:local
+    container_name: bili-downloader
+    restart: unless-stopped
+    ports:
+      - "5050:5050"
+    environment:
+      BD_HOST: "0.0.0.0"
+      BD_ACCESS_TOKEN: "${BD_ACCESS_TOKEN:?缺少 BD_ACCESS_TOKEN(远程访问口令),请在 .env 里设置}"
+      BD_TRUSTED_HOSTS: "${BD_TRUSTED_HOSTS:?缺少 BD_TRUSTED_HOSTS(可信主机白名单),请在 .env 里设置}"
+      BD_TRUST_PROXY: "${BD_TRUST_PROXY:-}"
+      BD_DATA_DIR: /data
+      BD_DOWNLOAD_DIR: /downloads
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads

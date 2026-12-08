@@ -1,0 +1,43 @@
+.git
+.gitignore
+.github
+.venv
+venv
+__pycache__/
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# 本地运行数据:真实登录态/任务史/日志,绝不进镜像
+data/
+downloads/
+
+# 文档与测试/打包资产,运行时用不到
+docs/
+tests/
+scripts/
+packaging/
+artifacts/
+dist/
+build/
+backup/
+
+# 仓库级文档与开发文件(*.md 不含 VERSION——诊断功能运行时回读它)
+LICENSE
+启动.command
+交接提示词.md
+.env
+.env.*
+
+# 本机杂物。下面这些是 .dockerignore 的第二道兜底:进镜像的文件由 Dockerfile
+# 的 COPY 白名单决定(tests/test_docker_assets.py),这里漏排不会再把东西带进
+# 镜像,但会让构建上下文变大、也让「COPY .」一旦回潮时少一层保护。
+.DS_Store
+app-logo-*.jpg
+# 本机构建留下的隐私关键词表(含家目录名)、选型原型稿与 GUI 测试截图、IDE 目录
+.scan_keywords.local
+design-demos/
+gui-test-screenshots/
+.idea/
+.vscode/

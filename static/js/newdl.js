@@ -560,4 +560,9 @@ document.addEventListener('drawer:closed', () => {
   if (_parseController) _parseController.abort();
   _parseController = null;
   cancelPartRequest();
+  // 解析在途时关抽屉:代际已变,parseVideo / batchParse 的 finally 只认当前
+  // 代际,不会再来复位按钮。不在这里复位的话,「解析」带着「解析中…」永久
+  // 禁用,下次打开抽屉点不动(2026-12-07 审查)。
+  const parseBtn = document.getElementById('parse-btn');
+  if (parseBtn) setBusy(parseBtn, false);
 });

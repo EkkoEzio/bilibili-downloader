@@ -76,6 +76,15 @@ FORBIDDEN_ROOT_ONLY = {
     "CHANGELOG.md", "README.md", "启动.command", "build", "dist",
 }
 
+# 家目录/目录名里的通用词:出现在 CI 机器路径中,不能当泄露关键词。
+# _home_prefixes() 也用它判定「这台构建机的家目录能不能放行」,所以必须
+# 定义在它前面。
+GENERIC_HOME_NAMES = {
+    "runner", "admin", "user", "root", "build", "host", "ci", "docker",
+    "nobody", "github", "actions", "home", "tmp", "temp", "usr", "default",
+    "_temp", "work", "project", "src", "app", "runneradmin",
+}
+
 # 允许出现的路径前缀(人工评审过)。CI 的工作区在 /home/runner/work 下,
 # 那是流水线机器的路径,不含个人信息。
 #
@@ -84,18 +93,30 @@ FORBIDDEN_ROOT_ONLY = {
 # 会把每个 Windows 包都打成红的。但**不只硬编码它**:脚本运行时按本机
 # 的家目录动态推导一份前缀(自建 runner、容器、不同版本的镜像都可能
 # 换名字),硬编码那份只当兜底。
+#
+# **只放行通用账户名**(runner / runneradmin / root …,见 GENERIC_HOME_NAMES)。
+# 开发机上的家目录是开发者自己的账户名——恰恰是红线要拦的东西。旧实现
+# 无条件放行本机家目录,于是本机构建时源码里硬编码自己的家目录路径也能
+# 「扫描通过」;canary 用的是假用户名,所以测不出来(2026-12-07 对照实验:
+# 同一份含真实家目录路径的文件,真实 HOME 下 exit 0,换假 HOME 立刻 exit 1)。
+# 自建 runner 用了非通用账户名时,用 --allow-prefix 显式放行。
 def _home_prefixes() -> list:
-    """本机家目录的路径前缀(带尾部分隔符),扫不到就返回空表。"""
+    """构建机家目录的路径前缀(带尾部分隔符);账户名不通用时返回空表。"""
     try:
-        home = str(Path.home())
+        text = str(Path.home()).strip()
     except (OSError, RuntimeError):
         return []
-    if not home or home in ("/", chr(92)):
+    if not text or text in ("/", chr(92)):
         return []
-    sep = chr(92) if chr(92) in home else "/"
-    if not home.endswith(sep):
-        home += sep
-    return [home]
+    # 账户名按两种分隔符取:不依赖运行平台的 Path 口径,Windows 形态的
+    # 家目录在 POSIX 上判定结果一致(测试也依赖这一点)。
+    name = text.replace(chr(92), "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    if name not in GENERIC_HOME_NAMES:
+        return []
+    sep = chr(92) if chr(92) in text else "/"
+    if not text.endswith(sep):
+        text += sep
+    return [text]
 
 
 DEFAULT_ALLOW_PREFIXES = [
@@ -115,12 +136,6 @@ TEXT_SUFFIXES = {".py", ".pyc", ".js", ".css", ".html", ".json", ".txt",
                  ".md", ".plist", ".cfg", ".ini", ".yaml", ".yml", ".xml",
                  ".spec", ".sh"}
 
-# 家目录/目录名里的通用词:出现在 CI 机器路径中,不能当泄露关键词
-GENERIC_HOME_NAMES = {
-    "runner", "admin", "user", "root", "build", "host", "ci", "docker",
-    "nobody", "github", "actions", "home", "tmp", "temp", "usr", "default",
-    "_temp", "work", "project", "src", "app", "runneradmin",
-}
 # 上游发行版里烙死的构建者家目录。它们来自上游二进制本身:不可消除、
 # 不含开发者信息。红线本意是拦「开发者自己的家目录路径」,所以放过已知
 # 上游构建者,其他 /Users/xxx、/home/xxx 照拦。
@@ -603,9 +618,45 @@ def scan_container_resources(root: Path, keywords: list[str],
     return problems
 
 
+def self_check() -> int:
+    """扫描器自检:证明它对「构建机自己的家目录路径」不是失明的。
+
+    build_local.sh 的 canary 用的是假用户名,测不出「本机家目录被放进了
+    豁免前缀」这种失明(2026-12-07 对照实验)。这里用**真实的** Path.home()
+    再验一次:
+      * 账户名不通用(开发机):含本机家目录路径的文件必须被判失败;
+      * 账户名通用(CI):必须放行,否则每个包都会被上游二进制里烙的
+        构建路径打红。
+    任何一边不符合预期都返回 1(让构建失败)。输出里不打印账户名。
+    """
+    import tempfile
+
+    home = Path.home()
+    generic = (home.name or "").lower() in GENERIC_HOME_NAMES
+    with tempfile.TemporaryDirectory(prefix="bd-scan-selfcheck-") as tmp:
+        root = Path(tmp)
+        (root / "probe.txt").write_text(
+            f'LEAK = "{home}/probe/secret"\n', encoding="utf-8")
+        problems = scan_text(root, [], DEFAULT_ALLOW_PREFIXES)
+    if generic and problems:
+        print("[失败] 扫描器自检:CI 通用账户的家目录应被放行,却报了命中",
+              file=sys.stderr)
+        return 1
+    if not generic and not problems:
+        print("[失败] 扫描器自检:扫描器对构建机自己的家目录路径失明"
+              "(本机家目录被放进了豁免前缀)", file=sys.stderr)
+        return 1
+    print("[通过] 扫描器自检:" + ("CI 通用账户的家目录按预期放行" if generic
+                                else "构建机自己的家目录路径会被拦下"))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="安装包个人信息扫描")
-    parser.add_argument("artifact", help="产物目录(.app / onedir 目录),或 --source-tree 的暂存目录")
+    parser.add_argument("artifact", nargs="?", default="",
+                        help="产物目录(.app / onedir 目录),或 --source-tree 的暂存目录")
+    parser.add_argument("--self-check", action="store_true",
+                        help="扫描器自检:用真实的本机家目录验一次它不是失明的")
     parser.add_argument("--keyword", action="append", default=[],
                         help="额外关键词(可重复)")
     parser.add_argument("--keywords-file", default="",
@@ -621,6 +672,11 @@ def main() -> int:
                         help="扫描暂存源码树(编译前),而不是产物目录")
     args = parser.parse_args()
 
+    if args.self_check:
+        return self_check()
+
+    if not args.artifact:
+        parser.error("缺少要扫描的目录(或使用 --self-check)")
     artifact = Path(args.artifact).resolve()
     if not artifact.exists():
         print(f"[失败] 产物不存在: {artifact}", file=sys.stderr)

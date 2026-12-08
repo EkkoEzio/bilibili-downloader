@@ -1296,6 +1296,108 @@ def test_rate_limit_short_circuits_remaining_ups_and_collections(monkeypatch, ca
         auto_refresh._status.update(saved)
 
 
+def _patch_offline_env(monkeypatch, ups, colls, fetch_new):
+    """打桩:清单 / 认证游标 / 任务史 / 合集刷新 / sleep,fetch_new 由用例给。"""
+    calls, coll_calls, sleeps = [], [], []
+
+    def recording_fetch(mid, last=None):
+        calls.append(mid)
+        return fetch_new(mid)
+
+    monkeypatch.setattr(auto_refresh.up_list, "list_ups", lambda: ups)
+    monkeypatch.setattr(auto_refresh.up_list, "list_collections", lambda: colls)
+    monkeypatch.setattr(auto_refresh.up_list, "get_last_seen_all", lambda: {})
+    monkeypatch.setattr(auto_refresh, "fetch_new", recording_fetch)
+    monkeypatch.setattr(auto_refresh.downloader, "list_tasks", lambda: [])
+    monkeypatch.setattr(
+        auto_refresh, "_refresh_collection",
+        lambda coll, tasks_snapshot=None: coll_calls.append(coll["id"]) or 0)
+    monkeypatch.setattr(auto_refresh.time, "sleep", lambda s: sleeps.append(s))
+    return calls, coll_calls, sleeps
+
+
+def test_network_failures_are_warnings_and_short_circuit_the_round(monkeypatch, caplog):
+    """断网/DNS 失败:逐项只记一条 WARNING(不打堆栈),连续两次不通就短路本轮。
+
+    回归(2026-12-01 日志):断网时 3 个 UP + 2 个合集逐项 ERROR + 60 行堆栈,
+    一轮 300 行噪音——与 TECH-05 修过的风控是同一类「可预期的状态被当成异常」。
+    """
+    import requests
+
+    ups = [{"mid": 1, "uname": "A", "quality": ""},
+           {"mid": 2, "uname": "B", "quality": ""},
+           {"mid": 3, "uname": "C", "quality": ""}]
+    colls = [{"kind": "season", "id": 9, "quality": ""}]
+
+    def offline(_mid):
+        raise requests.exceptions.ConnectionError(
+            "HTTPSConnectionPool(host='api.bilibili.com', port=443): Max retries "
+            "exceeded with url: /x/space/wbi/arc/search (Caused by "
+            "NameResolutionError(...): [Errno 8] nodename nor servname provided)")
+
+    calls, coll_calls, sleeps = _patch_offline_env(monkeypatch, ups, colls, offline)
+    caplog.set_level("WARNING", logger="bd.auto_refresh")
+
+    saved = dict(auto_refresh._status)
+    try:
+        assert auto_refresh.refresh_once() == 0
+        assert calls == [1, 2], "连续两次网络失败后不得再打第 3 个 UP"
+        assert coll_calls == [], "网络不通时合集检查一并短路"
+        assert sleeps == [auto_refresh.UP_INTERVAL], (
+            "只在第 1 次失败后照常等一次间隔;判定网络断了之后不再等")
+        assert auto_refresh._cycle_metrics.partial_errors == 2, "失败条目仍如实计数(状态条用)"
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert sum("网络异常" in r.getMessage() for r in warnings) == 2, "每个失败条目一条 WARNING"
+        assert sum("网络连续" in r.getMessage() for r in warnings) == 1, "短路只说一次"
+        assert [r for r in caplog.records if r.levelname == "ERROR"] == [], (
+            "可恢复的网络失败不得按 ERROR 记")
+        assert all(r.exc_info is None for r in warnings), "网络失败不落堆栈"
+    finally:
+        auto_refresh._status.clear()
+        auto_refresh._status.update(saved)
+
+
+def test_single_network_error_does_not_block_other_ups(monkeypatch, caplog):
+    """一次读超时只是单条抖动:其余 UP 与合集照常检查,不计为断网。"""
+    import requests
+
+    ups = [{"mid": 1, "uname": "A", "quality": ""}, {"mid": 2, "uname": "B", "quality": ""}]
+    colls = [{"kind": "season", "id": 9, "quality": ""}]
+
+    def flaky(mid):
+        if mid == 1:
+            raise requests.exceptions.ReadTimeout(
+                "HTTPSConnectionPool(host='api.bilibili.com', port=443): Read "
+                "timed out. (read timeout=12)")
+        return [], None
+
+    calls, coll_calls, _sleeps = _patch_offline_env(monkeypatch, ups, colls, flaky)
+    caplog.set_level("WARNING", logger="bd.auto_refresh")
+
+    assert auto_refresh.refresh_once() == 0
+    assert calls == [1, 2] and coll_calls == [9], "一次抖动不该拖累其余 UP 与合集"
+    assert auto_refresh._cycle_metrics.partial_errors == 1
+    network_warnings = [r for r in caplog.records
+                        if r.levelname == "WARNING" and "网络异常" in r.getMessage()]
+    assert len(network_warnings) == 1
+    assert not any("网络连续" in r.getMessage() for r in caplog.records), "一次失败不判断网"
+    assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+def test_network_reason_is_type_plus_root_cause():
+    """日志里的网络异常说明:异常类型 + 根因片段,不带完整请求行。"""
+    import requests
+
+    exc = requests.exceptions.ConnectionError(
+        "Max retries exceeded with url: /x/space/y?mid=1 (Caused by SSLError("
+        "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred')))")
+    reason = auto_refresh._network_reason(exc)
+    assert reason.startswith("ConnectionError: SSLError(")
+    assert "UNEXPECTED_EOF" in reason
+    assert "/x/space/y" not in reason, "不带参数化的请求行"
+    assert len(reason) <= 120
+
+
 def test_get_status_expires_stale_rate_limited_flag(monkeypatch):
     """冷却截止时间过去后,状态如实翻回 False/None,UI 不会一直挂「被限流」。"""
     import time as _time
@@ -1325,3 +1427,88 @@ def test_notify_config_changed_wakes_scheduler_immediately(monkeypatch):
     assert auto_refresh._wakeup_event.wait(0.01) is True, \
         "notify_config_changed 必须置位唤醒事件"
     auto_refresh._wakeup_event.clear()
+
+
+def test_network_error_wrapped_in_upstream_error_still_short_circuits(
+        monkeypatch, caplog):
+    """生产包装链上的网络异常也要走 WARNING + 短路(2026-12-08 复盘 B2)。
+
+    生产里 fetch_up_videos 把 requests.RequestException 包成
+    ``UpstreamError(… from exc)`` 再抛,refresh_once 旧的
+    ``except requests.RequestException`` 在生产上永远接不到(死代码)——
+    测试桩恰好抛裸异常,全绿掩盖了缝。现在按 __cause__ 链找 requests 根因,
+    本用例钉住「包装形态也能被识别」这一真实缝。
+    """
+    import requests
+
+    from request_governor import UpstreamError
+
+    ups = [{"mid": 1, "uname": "A", "quality": ""},
+           {"mid": 2, "uname": "B", "quality": ""},
+           {"mid": 3, "uname": "C", "quality": ""}]
+    colls = [{"kind": "season", "id": 9, "quality": ""}]
+
+    def offline_via_api(_mid):
+        # 复刻 bilibili_api.fetch_up_videos 的真实包装形态:
+        # except Exception as exc: raise UpstreamError(f"...: {exc}") from exc
+        try:
+            raise requests.exceptions.ConnectionError(
+                "HTTPSConnectionPool(host='api.bilibili.com', port=443): Max retries "
+                "exceeded (Caused by NameResolutionError(...): [Errno 8] nodename "
+                "nor servname provided)")
+        except requests.exceptions.ConnectionError as exc:
+            raise UpstreamError(f"获取 UP 投稿失败: {exc}") from exc
+
+    calls, coll_calls, sleeps = _patch_offline_env(
+        monkeypatch, ups, colls, offline_via_api)
+    caplog.set_level("WARNING", logger="bd.auto_refresh")
+
+    saved = dict(auto_refresh._status)
+    try:
+        assert auto_refresh.refresh_once() == 0
+        assert calls == [1, 2], "包装过的网络异常同样要计入短路计数"
+        assert coll_calls == [], "短路后合集一并跳过"
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert sum("网络异常" in r.getMessage() for r in warnings) == 2
+        assert sum("网络连续" in r.getMessage() for r in warnings) == 1
+        assert auto_refresh._cycle_metrics.partial_errors == 2
+        assert [r for r in caplog.records if r.levelname == "ERROR"] == [], \
+            "包装过的网络失败不得按 ERROR 记"
+    finally:
+        auto_refresh._status.clear()
+        auto_refresh._status.update(saved)
+
+
+def test_wrapped_non_network_error_is_not_misjudged_as_offline(
+        monkeypatch, caplog):
+    """非网络的上游失败(如 B 站业务错误)不得被误判成断网。
+
+    __cause__ 链里没有 requests 异常时必须走原有的 ERROR 语义,否则真正的
+    业务故障会被「网络连续 2 次」短路掉,漏掉它该有的堆栈。
+    """
+    from request_governor import UpstreamError
+
+    ups = [{"mid": 1, "uname": "A", "quality": ""},
+           {"mid": 2, "uname": "B", "quality": ""}]
+    colls = [{"kind": "season", "id": 9, "quality": ""}]
+
+    def business_error(_mid):
+        raise UpstreamError("获取 UP 投稿失败: 请求被风控")
+
+    calls, coll_calls, _sleeps = _patch_offline_env(
+        monkeypatch, ups, colls, business_error)
+    caplog.set_level("WARNING", logger="bd.auto_refresh")
+
+    saved = dict(auto_refresh._status)
+    try:
+        assert auto_refresh.refresh_once() == 0
+        assert calls == [1, 2], "非网络失败不短路,其余 UP 照常"
+        assert coll_calls == [9]
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 2, "非网络失败保持 ERROR + 堆栈语义"
+        assert all(r.exc_info is not None for r in errors)
+        assert not any("网络连续" in r.getMessage()
+                       for r in caplog.records)
+    finally:
+        auto_refresh._status.clear()
+        auto_refresh._status.update(saved)

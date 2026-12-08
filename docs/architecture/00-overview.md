@@ -136,7 +136,7 @@ app.py 顶部（早于任何读取/迁移 data 的模块）
 ```
 浏览器点击
   → GET /api/online/qualities?url=...
-      before_request：Host 必须 loopback；有 Origin/Referer/Sec-Fetch-Site 时必须同源
+      before_request：Host 必须 loopback（服务器模式例外见 ADR-0014）；有 Origin/Referer/Sec-Fetch-Site 时必须同源
       路由：input_url_allowed(url)  ← 输入闸门（只接受 B 站视频页）
       online.resolve(url)
           → 解析缓存命中？返回
