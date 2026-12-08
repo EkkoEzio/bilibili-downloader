@@ -6,6 +6,7 @@
 
 <!-- 下一版的改动写在这一段;发版脚本会把它转成「## [vX.Y.Z] - 日期」。 -->
 
+## [v2.16.0] - 2026-12-08
 ### ✨ 变更
 
 - **能跑在 Docker / NAS 上了（服务器模式）**：新增长期挂机部署形态——用 `Dockerfile` 构建镜像、`docker-compose.yml` 一键起服务，局域网设备经浏览器访问（飞牛等 NAS 通用）。远程访问是显式开启的：必须同时设置监听地址、访问口令、可信主机白名单三个环境变量，缺任何一个直接拒绝启动；口令支持 Bearer 请求头、登录 cookie，以及首次用「网址 + ?token=」换 cookie。桌面安装包形态完全不变：仍然只监听本机回环、无口令、无远程访问。镜像只复制运行必需文件，首次启动以 root 修正挂载目录属主后自动降权到普通用户运行；反向代理场景需显式 `BD_TRUST_PROXY=1` 开启信任（只认协议与主机头，不认转发链里的来源 IP）。另提供 `BD_DOWNLOAD_DIR` / `BD_DATA_DIR` 环境变量把配置与下载目录指到挂载卷。详见 README「Docker 部署」与 ADR-0014。
@@ -1122,6 +1123,7 @@
 详见 `docs/BACKLOG.md` 与 git 历史。本版本之前的项目使用「订阅追更 + 待确认」
 的旧交互范式。
 
+[v2.16.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.16.0
 [v2.15.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.15.0
 [v2.14.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.14.0
 [v2.13.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.13.0
