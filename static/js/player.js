@@ -661,12 +661,102 @@ function trapPlayerFocus(event) {
   }
 }
 
+/* ---------- 画面停住时音轨跟着停(仅在线,2026-12-08) ----------
+
+   DASH 的音视频是两条独立流,缓冲余量差得远:音轨码率低,<audio> 往往已经
+   缓冲了一两百秒;视频轨(尤其 4K/2K)只有几秒到几十秒。视频轨缓冲耗尽时
+   <video> 自己会停,<audio> 却没有任何理由停——没人管它,声音就继续往前跑。
+   画面恢复后偏差超过阈值,syncAudioToVideo 把音轨硬拉回画面位置,那一段声音
+   就重播一次。
+
+   日志实测(2026-12-03 / 12-08):视频轨 waiting 时 ahead=0–3s,同一时刻音轨
+   ahead=100–250s 且位置一路超前(视频停在 365.2s,音轨走到 370.7s 才被拉回;
+   另一会话音轨位置成段回退 152.1s → 146.1s)。这就是用户说的「音视频不同步」
+   与「音视频重复播放」。
+
+   规则:**画面因缓冲停住 → 音轨跟着停;画面恢复 → 音轨对齐画面位置后续播。**
+   这套联动只操作音轨,从不调用画面的 play()/pause()——画面什么时候走由
+   浏览器决定。(2026-12-08 真实浏览器回归实测:曾加过「音轨停住就暂停画面」的
+   反向联动,结果画面恢复 → 音轨被对齐时短暂 waiting → 画面被暂停 → 音轨恢复
+   → 画面被拉起 → 再对齐……22 秒内循环约 4.6 万次。音轨缓冲一直比画面多出
+   一两百秒,真正缺数据的只有画面轨,反向联动没有证据支持,已删除。)
+   起播 / 跳转后的等待不联动(那时两条轨都在起跑,浏览器自己会让它们一起等)。
+   用户主动暂停 / 关闭 / 换源会清掉停顿状态;换源时的空 src error 由
+   isManagedStream 挡在外面。 */
+
+let trackHold = null;   // true:画面正因缓冲停住,音轨已被我们暂停、等画面恢复
+
+/* 在线模式下,这条轨是不是「本应用代理的、挂了源」的媒体流。 */
+function isLiveTrack(el) {
+  if (!el || currentMode !== 'online' || !isOpen()) return false;
+  return isManagedStream(el) && !!el.src;
+}
+
+/* 「播放中途的画面停顿」:画面确实停了(不可播),而音轨此刻可播。
+   音轨自己也没准备好(起播、换源、跳转之后)就不算——那时不需要我们替它
+   踩刹车,浏览器会让两条轨一起等(2026-12-08 真实浏览器回归实测:起播瞬间
+   video waiting → audio waiting 接连出现,把它们当成中途停顿会让两轨互相
+   暂停、谁也起不来)。 */
+function isMidPlaybackVideoStall() {
+  const v = video();
+  const a = audio();
+  if (!isLiveTrack(v) || !isLiveTrack(a)) return false;
+  if (v.readyState >= 3) return false;        // 画面仍可播:不是真的停住
+  if (!(a.readyState >= 3)) return false;     // 音轨自己也没准备好:起跑阶段
+  return true;
+}
+
+/* 画面轨停住(缓冲耗尽 / 网络停滞):音轨跟着停,位置留在停住的那一刻。 */
+function holdForVideoStall() {
+  if (!isMidPlaybackVideoStall()) return;
+  trackHold = true;
+  // 显式比较而不是 !a.paused:paused 读不到确定的布尔值时也照样暂停
+  const a = audio();
+  if (a.paused !== true) a.pause();
+}
+
+/* 画面恢复:音轨对齐画面位置后续播。
+   这里不看音轨的 readyState:音轨刚被暂停过,readyState 会掉到 1,而暂停中的
+   <audio> 不会再发 canplay——等它就等于永远等不到(2026-12-08 真实浏览器回归
+   实测:画面恢复后走到 127s,音轨停在原位且仍是暂停,「画面在动、没声音」)。
+   直接 play(),数据不够时浏览器会让它自己等,来了再出声。 */
+function resumeAfterVideoStall() {
+  const v = video();
+  const a = audio();
+  if (!trackHold || !isLiveTrack(v) || !isLiveTrack(a)) return;
+  // 画面并没有真的恢复(playing 事件之后仍不可播):保持停顿,等下一次通知
+  if (!(v.readyState >= 3)) return;
+  // 画面停着(用户在停顿期间按了暂停,或播放器正在换源):保持现状,
+  // 下次起播由 onplay 按常规对齐音轨。
+  if (v.paused === true) {
+    trackHold = null;
+    return;
+  }
+  alignAudioToVideo();
+  trackHold = null;
+  const started = a.play();
+  if (started && started.catch) started.catch(() => {});
+}
+
+/* 把音轨对齐到画面当前位置(起播 / 恢复共用;拖动与快捷键走 seekTo)。 */
+function alignAudioToVideo() {
+  const v = video();
+  const a = audio();
+  if (!v || !a || a.hidden || !a.src) return;
+  a.playbackRate = readNumber(SPEED_KEY, 1);
+  try { a.currentTime = v.currentTime; } catch (error) { /* 忽略 */ }
+}
+
 /* ---------- 音画同步(仅在线) ---------- */
+
 
 function syncAudioToVideo() {
   const v = video();
   const a = audio();
   if (!v || !a || a.hidden || !a.src) return;
+  // 任一轨因缓冲停住期间不做纠偏:这时两条轨本来就该一起停着,
+  // 把音轨倍速调来调去只会在恢复瞬间制造一次跳变。
+  if (trackHold) return;
   const drift = a.currentTime - v.currentTime;
   const absDrift = Math.abs(drift);
   // 微调基准是用户倍速档位: nudged = base × (1±offset),不覆盖用户档位
@@ -778,14 +868,19 @@ function wireVideoEvents() {
     onlineRecoverLeft = RECOVER_BUDGET;
     setPlayIcon(true);
     const a = audio();
-    if (a && !a.hidden && a.src) {
-      a.currentTime = v.currentTime;
+    // 画面恢复后的音轨续播由 trackHold 那套联动负责对齐;这里只管
+    // 用户主动起播(点击播放键 / 空格 / 打开播放器)。
+    if (a && !a.hidden && a.src && !trackHold) {
+      alignAudioToVideo();
       const started = a.play();
       if (started && started.catch) started.catch(() => {});
     }
   };
   v.onpause = () => {
     setPlayIcon(false);
+    // 用户暂停(或浏览器因缓冲见底自动停下画面):音轨一起停,停顿状态作废——
+    // 下次起播由 onplay 按常规对齐音轨。
+    trackHold = null;
     const a = audio();
     if (a && !a.hidden) a.pause();
     // 暂停即存:用户可能就此关掉页面,不能等下一个 5 秒节流点
@@ -830,6 +925,11 @@ function wireVideoEvents() {
   v.addEventListener('waiting', () => {
     lastWaitAt = Date.now();
     reportPlaybackEvent('waiting', v);
+    // 播放中途画面缓冲耗尽:音轨跟着停(否则声音一路超前,恢复后被硬拉回
+    // ——那就是一次可听见的重播,见文件上方「双轨停顿联动」)。起播 / 跳转
+    // 后的等待不算(那时两条轨都在起跑,见 isMidPlaybackStall)。
+    holdForVideoStall();
+    noteVideoStall();
   });
   v.addEventListener('stalled', () => reportPlaybackEvent('stalled', v));
   v.addEventListener('playing', () => {
@@ -838,6 +938,7 @@ function wireVideoEvents() {
       lastWaitAt = 0;
       reportPlaybackEvent('resume', v, { stallMs, force: true });
     }
+    resumeAfterVideoStall();
   });
   /* 画中画状态(PROD-07):只认实际事件,不做乐观猜测。
      标准通道有 enter/leave;WebKit 回退没有这两个事件,用
@@ -856,10 +957,59 @@ function wireVideoEvents() {
       lastWaitAt = lastWaitAt || Date.now();
       reportPlaybackEvent('waiting', a0, { force: true });
     });
+    // 画面已恢复(playing 已发)而音轨没续上的兜底:画面随后每次可播时再试一次。
+    // 音轨自己的 canplay 不能用来兜底——暂停中的 <audio> 不会再发它。
+    a0.addEventListener('canplay', () => {
+      if (currentMode !== 'online' || !isOpen() || !trackHold) return;
+      resumeAfterVideoStall();
+    });
     a0.addEventListener('stalled', () => reportPlaybackEvent('stalled', a0, { force: true }));
     // 音轨断流:声音没了画面还在,以前完全不响应(2026-11-30 TECH-10)
     a0.onerror = () => handleStreamError(a0, 'audio');
   }
+}
+
+/* ---------- 缓冲连击自动降一档(2026-12-08) ----------
+
+   卡顿的来源是 CDN 节点当时的吞吐跟不上码率:日志里卡顿会话的视频轨缓冲余量
+   长期只有 0–3s(同一时刻实测带宽充裕、换个时段同一片源能缓冲 60–110s),
+   画面只能播几秒等几秒。默认仍起最高档(2026-11-18 用户要求,不人为压档);
+   但短时间内在低缓冲下反复停住,就自动降一档并把这件事说出来——降一档码率
+   大约减半,通常足以重新拉开缓冲。
+
+   边界(每一条都对应一次误降档的风险):
+   · 只认「缓冲余量 ≤ STALL_LOW_AHEAD_SECONDS」的 waiting;起播初期与拖动进度条
+     后的等待不算(拖动用 lastSeekAt 排除);
+   · STALL_WINDOW_MS 内至少 2 次才降,单次抖动不动;
+   · 每次播放最多降 STALL_STEPS_PER_SESSION 档;已是最低档就不降;
+   · 用户在本次播放里亲手选过清晰度 → 不再自动降(尊重明确选择)。 */
+const STALL_WINDOW_MS = 45 * 1000;          // 判定「反复停」的时间窗
+const STALL_LOW_AHEAD_SECONDS = 1.5;        // 低于这个缓冲余量才算「网络跟不上」
+const STALL_STEPS_PER_SESSION = 2;          // 每次播放最多自动降几档
+const SEEK_GRACE_MS = 3000;                 // 跳转后多久之内的等待不算卡顿
+let stallMarks = [];          // 低缓冲停顿的时刻(只保留时间窗内的)
+let autoStepCount = 0;        // 本次播放已自动降档次数
+let autoStepDisabled = false; // 用户亲手选过清晰度:本次播放不再自动降
+let lastSeekAt = 0;           // 最近一次跳转进度条的时刻
+
+function noteVideoStall() {
+  const v = video();
+  if (!v || currentMode !== 'online' || autoStepDisabled) return;
+  if (Date.now() - lastSeekAt < SEEK_GRACE_MS) return;
+  if (bufferedAheadSeconds(v) > STALL_LOW_AHEAD_SECONDS) return;
+  const now = Date.now();
+  stallMarks = stallMarks.filter(at => now - at < STALL_WINDOW_MS);
+  stallMarks.push(now);
+  if (stallMarks.length < 2 || autoStepCount >= STALL_STEPS_PER_SESSION) return;
+  const qualities = onlineState.qualities;
+  const next = onlineState.index + 1;
+  if (next >= qualities.length) return;
+  const from = (qualities[onlineState.index] || {}).label || '';
+  const to = (qualities[next] || {}).label || '';
+  stallMarks = [];
+  autoStepCount += 1;
+  setTip('网络跟不上 ' + from + '，已自动切到 ' + to + '（可在清晰度里手动切回）');
+  playOnlineAt(next, { keepTime: true, autoplay: true });
 }
 
 /* ---------- 本地播放 ---------- */
@@ -912,6 +1062,7 @@ export function openLocalPlayer(taskId, meta = {}, options = {}) {
   exitPip();
   currentId = id;
   currentMode = 'local';
+  trackHold = null;
   beginPlayQueue({ taskId: id, online: '' }, options);
   buildSpeedSegs();
   setMode('local');
@@ -1064,12 +1215,16 @@ function playOnlineAt(index, { keepTime = true, autoplay = true } = {}) {
   if (!v || !item) return;
   const resumeAt = keepTime ? (Number(v.currentTime) || 0) : 0;
   const speed = readNumber(SPEED_KEY, 1);
+  trackHold = null;   // 换源等于两条轨重新起跑,残留的缓冲停顿状态一并作废
 
   v.src = `/online/stream/${encodeURIComponent(item.token)}`;
   if (a) {
     a.hidden = false;
-    a.src = onlineState.audioToken
+    // 音轨 token 没变就不重设 src:重设同一个地址也会让 <audio> 整个重新加载,
+    // 换档 / 自动降档时声音会断一下(2026-12-08)。
+    const audioSrc = onlineState.audioToken
       ? `/online/stream/${encodeURIComponent(onlineState.audioToken)}` : '';
+    if (a.getAttribute('src') !== audioSrc) a.src = audioSrc;
     a.playbackRate = speed;
     a.volume = readNumber(VOLUME_KEY, 1);
   }
@@ -1195,9 +1350,15 @@ export function openOnlinePlayer(url, meta = {}, options = {}) {
   onlineMeta = meta;
   onlineRecoverLeft = RECOVER_BUDGET;
   recoverTimestamps = [];   // 新会话重新起算恢复冷却窗口
+  stallMarks = [];
+  autoStepCount = 0;
+  autoStepDisabled = false;
+  lastSeekAt = 0;
   onlineResumeAt = 0;
   onlineResumeApplied = false;
   onlineUserSeeked = false;
+  // 新会话:上一条残留的缓冲停顿状态与「用户暂停」标记一并清掉
+  trackHold = null;
   buildSpeedSegs();
   setMode('online');
   setHeader(meta);
@@ -1330,6 +1491,7 @@ export function closeLocalPlayer() {
   onlineResumeAt = 0;
   onlineResumeApplied = false;
   onlineUserSeeked = false;
+  trackHold = null;
   // 关掉播放器即结束这一轮连播:下次打开按当时的列表重新抓快照
   playQueue = null;
   playQueueIndex = -1;
@@ -1796,6 +1958,18 @@ document.addEventListener('keydown', (event) => {
 function togglePlayback() {
   const v = video();
   if (!v) return;
+  // 画面正因缓冲停住(图标仍是「播放中」):这时点一下 = 用户要暂停。画面此刻
+  // paused 仍是「未暂停」,只改图标的话缓冲一恢复浏览器就自己把画面续播了——
+  // 两条轨都要明确停住。这一支只由用户点击触发,联动逻辑不走这里。
+  if (trackHold) {
+    setPlayIcon(false);
+    trackHold = null;
+    if (v.paused !== true) v.pause();
+    const a = audio();
+    if (a && !a.hidden && a.paused !== true) a.pause();
+    if (currentMode === 'online') saveOnlineProgress();
+    return;
+  }
   if (v.paused) {
     const started = v.play();
     if (started && started.catch) started.catch(() => {});
@@ -1861,6 +2035,7 @@ function seekTo(seconds) {
   const v = video();
   if (!v || !Number.isFinite(v.duration) || !Number.isFinite(v.currentTime)) return;
   if (scrubbing) finishScrub();
+  lastSeekAt = Date.now();   // 跳转后的缓冲等待是正常的,不算「网络跟不上」
   const next = Math.max(0, Math.min(v.duration - 0.2, Number(seconds)));
   if (!Number.isFinite(next)) return;
   v.currentTime = next;
@@ -1990,6 +2165,7 @@ document.addEventListener('input', (event) => {
     // 拖动中:置标志,让 timeupdate 的回写绕开滑块
     markScrubbing();
     onlineUserSeeked = true;   // 用户已经自己定位,续播不再强行跳
+    lastSeekAt = Date.now();
     const ratio = Number(target.value) / 1000;
     v.currentTime = ratio * v.duration;
     const a = audio();
@@ -2053,6 +2229,9 @@ document.addEventListener('click', (event) => {
   const quality = event.target.closest('#pl-quality-segs .pl-seg');
   if (quality && currentMode === 'online') {
     const index = Number(quality.dataset.index) || 0;
+    // 用户亲自选了档位:本次播放尊重这个选择,缓冲反复不足也不再自动降档
+    autoStepDisabled = true;
+    stallMarks = [];
     markQualitySegs(index);
     playOnlineAt(index);
   }

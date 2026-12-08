@@ -1,6 +1,9 @@
 /* TECH-10 播放器健壮性(2026-11-30):Node 最小 DOM 桩真实执行 player.js,
    锁住六条行为(2026-11-30)与 2026-12-07 复盘补的三条:
 
+     0. 画面因缓冲停住时音轨跟着停、画面恢复后对齐续播(联动只操作音轨,
+        从不暂停画面——反向联动会和起播逻辑形成死循环);
+        短时间反复低缓冲停顿自动降一档(用户亲手选过档位则不降);
      1. 音轨 error 触发恢复(在线模式走 recoverOnlineStream);
      2. 恢复预算冷却:窗口内反复 error 不再无限恢复,超限给出提示;
      3. 关闭播放器后音轨被 load()(释放 /online/stream 连接);
@@ -109,8 +112,17 @@ function makeElement(id) {
     querySelector() { return null; },
     querySelectorAll() { return []; },
     load() { this.props._loadCalled = (this.props._loadCalled || 0) + 1; },
-    play() { return Promise.resolve(); },
-    pause() {},
+    // play()/pause() 照实记 paused 与调用次数(与 player_resume_test 的桩同款):
+    // 「音轨有没有跟着停」「画面有没有续播」要靠它们断言。
+    play() {
+      target.props.paused = false;
+      target.props.playCalls = (target.props.playCalls || 0) + 1;
+      return Promise.resolve();
+    },
+    pause() {
+      target.props.paused = true;
+      target.props.pauseCalls = (target.props.pauseCalls || 0) + 1;
+    },
     scrollIntoView() {},
     click() {},
   };
@@ -945,8 +957,437 @@ async function caseLocalMissingFileSaysSo() {
   }
 }
 
+/* 场景 1c:视频轨缓冲停住时,音轨必须一起停;画面恢复时对齐画面位置续播。
+   DASH 的音视频是两条独立流:视频轨缓冲耗尽触发 waiting 时 <video> 自己会停
+   (但 paused 仍是 false,也不发 pause 事件),<audio> 的缓冲往往还有一两百秒
+   ——没人管它就会继续往前播。画面恢复后偏差超过 0.6s,syncAudioToVideo 把音轨
+   硬拉回画面位置,那一段声音就重播一次(2026-12-08 日志实测:视频停在 365.2s,
+   音轨一路走到 370s 再被拉回;另一会话音轨位置成段回退 152.1 → 146.1s)。
+   这正是「音画不同步」与「声音重复播放」的来源。
+   桩里 pause()/play() 要照实记 paused 状态(与 player_resume_test 的桩同款),
+   否则「暂停了没有」无从断言。 */
+function makeStallMedia(el, { duration, time }) {
+  el.props.paused = false;
+  el.props.duration = duration;
+  el.props.currentTime = time;
+  el.props.readyState = 4;
+  // 缓冲余量:视频轨给 0(缓冲耗尽),音轨给 120(缓冲充足)
+  el.props.bufferedAhead = el.id === 'player-audio' ? 120 : 0;
+  el.buffered = { length: 1, start: () => Math.max(0, time - 1), end: () => time + el.props.bufferedAhead };
+}
+
+/* 模拟一次真实的缓冲停顿:停住的那条轨就绪状态掉到 2(有数据但不够播),
+   浏览器随即发出 waiting;另一条轨保持可播。 */
+function stall(el) {
+  el.props.readyState = 2;
+  fireMedia(el, 'waiting');
+}
+
+function fireMedia(el, type) {
+  const list = (el.listeners && el.listeners[type]) ? el.listeners[type].slice() : [];
+  for (const handler of list) {
+    if (typeof handler === 'function') handler({ type, target: el });
+  }
+}
+
+/* 点一下播放键(播放器把点击委托在 document 上)。 */
+function clickToggle(doc, toggle) {
+  doc._listeners.filter(l => l.type === 'click')
+    .forEach(l => l.handler({ target: { closest: sel => (sel === '#pl-toggle' ? toggle : null) } }));
+}
+
+async function caseVideoStallPausesAudio() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'video_stall_pauses_audio';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1vstall01X', { title: 'A' });
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 300 });
+    makeStallMedia(audioEl, { duration: 600, time: 300.05 });
+    // 起播成功(真实浏览器会发 play 事件):之后才算正常播放中
+    videoEl.onplay();
+
+    // 画面缓冲耗尽:视频轨 waiting,音轨缓冲充足(不报 waiting)
+    stall(videoEl);
+    if (audioEl.props.paused !== true) {
+      return record(name, false, '视频轨 waiting 后音轨没有暂停,声音会继续往前跑');
+    }
+    // 停顿期间播放图标仍是「播放中」:这不是用户暂停
+    if (doc.getElementById('pl-toggle').dataset.state !== 'playing') {
+      return record(name, false, '缓冲停顿期间播放图标被改成了暂停态');
+    }
+
+    // 停顿期间 timeupdate 不许把音轨拉起来,也不许改它的倍速或位置。
+    // 给两条轨制造一个落在软区间(0.25–0.6s)的偏差:没有停顿保护的话,
+    // syncAudioToVideo 会在这时把音轨倍速调成 1±0.15。
+    const rateBefore = audioEl.props.playbackRate;
+    const audioTimeBefore = 300.4;    // 偏差 0.4s,落在软区间(0.25–0.6s)
+    audioEl.props.currentTime = audioTimeBefore;
+    videoEl.props.currentTime = 300;
+    videoEl.ontimeupdate();
+    if (audioEl.props.paused !== true || audioEl.props.playbackRate !== rateBefore
+        || Number(audioEl.props.currentTime) !== audioTimeBefore) {
+      return record(name, false, '停顿期间 timeupdate 动了音轨(重播 / 改倍速的来源): paused='
+        + audioEl.props.paused + ' rate=' + audioEl.props.playbackRate + '/' + rateBefore
+        + ' time=' + audioEl.props.currentTime);
+    }
+
+    // 画面恢复:音轨对齐画面位置后续播
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    if (audioEl.props.paused !== false) {
+      return record(name, false, '画面恢复后音轨没有续播,会出现「画面在动没有声音」');
+    }
+    if (Math.abs(Number(audioEl.props.currentTime) - 300) > 0.25) {
+      return record(name, false, '画面恢复后音轨没有对齐画面位置,音轨位置=' + audioEl.props.currentTime);
+    }
+    // 单次停顿(不足 45 秒窗口内的第 2 次)不触发自动降档:档位与提示都不变
+    if (videoEl.props.src !== '/online/stream/tokB') {
+      return record(name, false, '单次缓冲停顿就换了档位: ' + videoEl.props.src);
+    }
+    if (String(doc.getElementById('player-tip').textContent).includes('自动切到')) {
+      return record(name, false, '单次缓冲停顿就提示了自动降档');
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '视频轨缓冲停顿时音轨同步暂停、恢复后对齐续播 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 1g:起播阶段两条轨接连 waiting,不得互相把对方暂停。
+   真实浏览器回归实测(2026-12-08):起播瞬间 video waiting → audio waiting,
+   旧判定把这两次都当成「播放中途的缓冲停顿」,两轨互相暂停后再没人把画面
+   拉起来——两条轨都停在原地,图标却显示「播放中」。 */
+async function caseStartupWaitingDoesNotDeadlock() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'startup_waiting_does_not_deadlock';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1startup01X', { title: 'A' });
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    // 起播阶段:两条轨都还没缓冲够(readyState 0–2),浏览器接连发出 waiting
+    makeStallMedia(videoEl, { duration: 600, time: 0 });
+    makeStallMedia(audioEl, { duration: 600, time: 0 });
+    videoEl.props.readyState = 2;
+    audioEl.props.readyState = 2;
+    const pauseCallsBefore = (videoEl.props.pauseCalls || 0) + (audioEl.props.pauseCalls || 0);
+    videoEl.onplay();
+    fireMedia(videoEl, 'waiting');
+    fireMedia(audioEl, 'waiting');
+    if (videoEl.props.paused === true || audioEl.props.paused === true) {
+      return record(name, false, '起播阶段的 waiting 把轨暂停了: video=' + videoEl.props.paused
+        + ' audio=' + audioEl.props.paused);
+    }
+    if ((videoEl.props.pauseCalls || 0) + (audioEl.props.pauseCalls || 0) > pauseCallsBefore) {
+      return record(name, false, '起播阶段的 waiting 触发了 pause() 调用');
+    }
+    // 更贴近实测的时序:画面先进入可播并开始走(但还没离开起播点),
+    // 音轨这时才报 waiting(它比画面晚就绪几十毫秒)。画面「可播」不代表
+    // 「在往前走」——这时踩刹车,音轨恢复后画面已被暂停,没人再把它拉起来。
+    videoEl.props.readyState = 4;
+    videoEl.props.currentTime = 0.1;
+    audioEl.props.readyState = 1;
+    fireMedia(audioEl, 'waiting');
+    if (videoEl.props.paused === true) {
+      return record(name, false, '画面还在起播点时,音轨的起跑等待把画面暂停了');
+    }
+    // 随后两条轨陆续就绪、开始播放:位置正常向前,不残留停顿状态
+    videoEl.props.readyState = 4;
+    audioEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    fireMedia(audioEl, 'playing');
+    videoEl.props.currentTime = 5;
+    audioEl.props.currentTime = 5.3;      // 起播初期的正常小偏差
+    videoEl.ontimeupdate();
+    if (audioEl.props.paused !== false || videoEl.props.paused !== false) {
+      return record(name, false, '两轨就绪后没有保持播放: video=' + videoEl.props.paused + ' audio=' + audioEl.props.paused);
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '起播阶段两轨接连 waiting 不互相暂停、就绪后正常播放 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 1d:停顿期间用户按暂停必须保持暂停;画面恢复后音轨要直接续播。
+   a) 画面停顿 → 用户按暂停 → 画面恢复:两条轨都保持暂停,不被自动续播。
+      画面因缓冲停住时 paused 仍是「未暂停」,用户这一下要让两条轨都真的停住,
+      否则缓冲一恢复浏览器就自己把画面续播了。
+   b) 画面恢复时音轨的 readyState 通常是 1(刚被暂停过),而暂停中的 <audio>
+      不会再发 canplay——「等音轨就绪再续」等于永远等不到(2026-12-08 真实
+      浏览器回归实测:画面走到 127s,音轨停在原位仍是暂停,「画面在动、没声音」)。
+      正确行为是恢复时直接对齐并续播,由浏览器决定何时出声。 */
+async function caseStallEdgesKeepUserIntent() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'stall_edges_keep_user_intent';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    const toggle = doc.getElementById('pl-toggle');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1stalledgeX', { title: 'A' });
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 100 });
+    makeStallMedia(audioEl, { duration: 600, time: 100 });
+    videoEl.onplay();
+
+    // a) 画面停顿 → 用户按暂停(走播放键那条路径)→ 画面恢复:必须还是暂停
+    stall(videoEl);
+    if (audioEl.props.paused !== true) return record(name, false, 'a) 音轨没有随画面停顿暂停');
+    clickToggle(doc, toggle);
+    if (toggle.dataset.state !== 'paused') {
+      return record(name, false, 'a) 停顿期间按暂停,图标没有变成暂停态: ' + toggle.dataset.state);
+    }
+    if (videoEl.props.paused !== true || audioEl.props.paused !== true) {
+      return record(name, false, 'a) 停顿期间按暂停,两条轨没有都真的停住: video='
+        + videoEl.props.paused + ' audio=' + audioEl.props.paused);
+    }
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    if (videoEl.props.paused !== true || audioEl.props.paused !== true) {
+      return record(name, false, 'a) 用户已暂停,画面恢复事件却把轨续播了');
+    }
+    // 用户暂停后再点播放键:正常起播,音轨对齐续播
+    makeStallMedia(videoEl, { duration: 600, time: 100 });
+    makeStallMedia(audioEl, { duration: 600, time: 100 });
+    videoEl.props.paused = true;
+    audioEl.props.paused = true;
+    toggle.dataset.state = 'paused';
+    clickToggle(doc, toggle);
+    if (videoEl.props.paused !== false) return record(name, false, 'a) 暂停后再点播放键,画面没有续播');
+    videoEl.onplay();
+    if (audioEl.props.paused !== false) return record(name, false, 'a) 暂停后再点播放键,音轨没有续播');
+
+    // b) 再次停顿;画面恢复时音轨的 readyState 是 1(刚被暂停过,真实浏览器里就是如此)
+    stall(videoEl);
+    if (audioEl.props.paused !== true) return record(name, false, 'b) 再次停顿时音轨没有暂停');
+    audioEl.props.readyState = 1;
+    audioEl.props.currentTime = 100.4;     // 停顿期间音轨位置有偏移(真实浏览器里会有)
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    if (audioEl.props.paused !== false) {
+      return record(name, false, 'b) 画面恢复后音轨没有续播(画面在动、没声音)');
+    }
+    if (Math.abs(Number(audioEl.props.currentTime) - 100) > 0.25) {
+      return record(name, false, 'b) 画面恢复时音轨没有对齐画面位置: ' + audioEl.props.currentTime);
+    }
+    // 恢复之后再来的音轨事件不能重复触发续播(停顿状态已经清掉)
+    const playsAfterResume = audioEl.props.playCalls || 0;
+    fireMedia(audioEl, 'canplay');
+    fireMedia(audioEl, 'playing');
+    if ((audioEl.props.playCalls || 0) !== playsAfterResume) {
+      return record(name, false, 'b) 音轨事件重复触发了续播');
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '停顿期间用户暂停保持暂停、音轨未就绪时等就绪再续 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 1e:联动只操作音轨,永远不许暂停画面。
+   音轨的缓冲一直比画面多出一两百秒,真正缺数据的只有画面轨。曾加过
+   「音轨停住就暂停画面」的反向联动,真实浏览器回归实测(2026-12-08)它会
+   和起播逻辑形成死循环:画面恢复 → 音轨被对齐时短暂 waiting → 画面被暂停
+   → 音轨恢复 → 画面被拉起 → 再对齐……22 秒内循环约 4.6 万次。
+   这条场景锁住两件事:音轨的 waiting / playing / canplay 都不碰画面的
+   播放与暂停;画面恢复时的音轨续播也不会反过来触发画面暂停。 */
+async function caseAudioTrackEventsNeverTouchVideo() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'audio_track_events_never_touch_video';
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1nohold01X', { title: 'A' });
+    calls[0].resolveWithJson(PLAYABLE);
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 200 });
+    makeStallMedia(audioEl, { duration: 600, time: 200 });
+    videoEl.onplay();
+    const videoPauseBefore = videoEl.props.pauseCalls || 0;
+    const videoPlayBefore = videoEl.props.playCalls || 0;
+    // 起播阶段的时序:画面刚起播(还在起播点附近),音轨报一次 waiting
+    videoEl.props.currentTime = 0.1;
+    audioEl.props.readyState = 1;
+    fireMedia(audioEl, 'waiting');
+    // 播放中途:音轨 waiting / canplay / playing 各种组合
+    audioEl.props.currentTime = 200;
+    audioEl.props.readyState = 2;
+    videoEl.props.currentTime = 200;
+    fireMedia(audioEl, 'waiting');
+    audioEl.props.readyState = 4;
+    fireMedia(audioEl, 'canplay');
+    fireMedia(audioEl, 'playing');
+    if ((videoEl.props.pauseCalls || 0) !== videoPauseBefore) {
+      return record(name, false, '音轨事件触发了画面的 pause(): 反向联动回来了');
+    }
+    if (videoEl.props.paused === true) {
+      return record(name, false, '音轨事件把画面停住了');
+    }
+    // 画面停顿 → 恢复的完整一轮:只动音轨,画面不被调用 pause() / play()
+    videoEl.props.readyState = 2;
+    stall(videoEl);
+    if (audioEl.props.paused !== true) return record(name, false, '画面停顿时音轨没有暂停');
+    videoEl.props.readyState = 4;
+    videoEl.props.currentTime = 205;
+    fireMedia(videoEl, 'playing');
+    if (audioEl.props.paused !== false) {
+      return record(name, false, '画面恢复后音轨没有续播: ' + audioEl.props.paused);
+    }
+    if ((videoEl.props.pauseCalls || 0) !== videoPauseBefore
+        || (videoEl.props.playCalls || 0) !== videoPlayBefore) {
+      return record(name, false, '画面停顿联动调用了画面的 pause() / play(): '
+        + 'pause ' + videoPauseBefore + '→' + (videoEl.props.pauseCalls || 0)
+        + ' play ' + videoPlayBefore + '→' + (videoEl.props.playCalls || 0));
+    }
+    if (videoEl.props.paused !== false) return record(name, false, '联动改变了画面的暂停状态');
+    mod.closeLocalPlayer();
+    record(name, true, '音轨事件与画面停顿联动都不碰画面的播放/暂停 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
+/* 场景 1f:短时间内反复低缓冲停顿 → 自动降一档;用户亲手选过档位则不降。
+   卡顿的来源是 CDN 节点当时的吞吐跟不上码率(视频轨缓冲余量长期 0–3s)。
+   默认仍起最高档;45 秒内低缓冲停 2 次才降,每次播放最多降 2 档,最低档不再降。 */
+async function caseRepeatedStallsStepDownQuality() {
+  const doc = makeDocumentStub();
+  const { fetchStub, calls } = makeFetchStub();
+  const name = 'repeated_stalls_step_down_quality';
+  const ladder = {
+    ...PLAYABLE,
+    qualities: [{ label: '2160P', height: 2160, token: 'tok4k' },
+      { label: '1080P', height: 1080, token: 'tokB' },
+      { label: '360P', height: 360, token: 'tokS' }],
+  };
+  try {
+    const { mod } = await loadPlayer(doc, fetchStub);
+    const audioEl = doc.getElementById('player-audio');
+    const videoEl = doc.getElementById('player-video');
+    const tipEl = doc.getElementById('player-tip');
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1autostep1X', { title: 'A' });
+    calls[0].resolveWithJson(ladder);
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 50 });
+    makeStallMedia(audioEl, { duration: 600, time: 50 });
+    videoEl.onplay();
+    const audioPauseBefore = audioEl.props.pauseCalls || 0;
+    const audioLoadBefore = audioEl.props._loadCalled || 0;
+
+    // 第 1 次低缓冲停顿:只记录,不降档
+    stall(videoEl);
+    if (videoEl.props.src !== '/online/stream/tok4k') {
+      return record(name, false, '第 1 次停顿就降档了');
+    }
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    // 第 2 次:45 秒窗口内,降一档到 1080P
+    videoEl.props.currentTime = 77;
+    stall(videoEl);
+    if (videoEl.props.src !== '/online/stream/tokB') {
+      return record(name, false, '第 2 次停顿没有自动降档,src=' + videoEl.props.src);
+    }
+    if (!String(tipEl.textContent).includes('1080P')) {
+      return record(name, false, '自动降档没有说明切到了哪一档: ' + tipEl.textContent);
+    }
+    // 换源后 metadata 就绪 → 续播位置是降档前的画面位置
+    videoEl.listeners.loadedmetadata.slice().forEach(h => h({ type: 'loadedmetadata', target: videoEl }));
+    await flushMicrotasks();
+    if (Math.abs(Number(videoEl.props.currentTime) - 77) > 0.5) {
+      return record(name, false, '自动降档后没有回到原来的播放位置: ' + videoEl.props.currentTime);
+    }
+
+    // 再连停两次:降到最低档
+    makeStallMedia(videoEl, { duration: 600, time: 300 });
+    makeStallMedia(audioEl, { duration: 600, time: 300 });
+    videoEl.onplay();
+    stall(videoEl);
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    stall(videoEl);
+    if (videoEl.props.src !== '/online/stream/tokS') {
+      return record(name, false, '第 3、4 次停顿后没有降到第 2 档,src=' + videoEl.props.src);
+    }
+    videoEl.listeners.loadedmetadata.slice().forEach(h => h({ type: 'loadedmetadata', target: videoEl }));
+    await flushMicrotasks();
+    // 已到降档上限(也是最低档):再停也不动
+    makeStallMedia(videoEl, { duration: 600, time: 400 });
+    makeStallMedia(audioEl, { duration: 600, time: 400 });
+    videoEl.onplay();
+    stall(videoEl);
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    stall(videoEl);
+    if (videoEl.props.src !== '/online/stream/tokS') {
+      return record(name, false, '已达降档上限,却又降了: ' + videoEl.props.src);
+    }
+    mod.closeLocalPlayer();
+
+    // 新的一次播放 + 用户亲手选了档位:缓冲再反复也不自动降
+    mod.openOnlinePlayer('https://www.bilibili.com/video/BV1autostep2X', { title: 'B' });
+    qualityCalls(calls).slice(-1)[0].resolveWithJson(ladder);
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 20 });
+    makeStallMedia(audioEl, { duration: 600, time: 20 });
+    videoEl.onplay();
+    const segs = [...doc.getElementById('pl-quality-segs').children];
+    const picked = segs[1];
+    doc._listeners.filter(l => l.type === 'click')
+      .forEach(l => l.handler({ target: { closest: sel => (sel === '#pl-quality-segs .pl-seg' && picked) ? picked : null } }));
+    if (videoEl.props.src !== '/online/stream/tokB') {
+      return record(name, false, '用户选 1080P 后没有切到 1080P: ' + videoEl.props.src);
+    }
+    videoEl.listeners.loadedmetadata.slice().forEach(h => h({ type: 'loadedmetadata', target: videoEl }));
+    await flushMicrotasks();
+    makeStallMedia(videoEl, { duration: 600, time: 30 });
+    makeStallMedia(audioEl, { duration: 600, time: 30 });
+    videoEl.onplay();
+    stall(videoEl);
+    videoEl.props.readyState = 4;
+    fireMedia(videoEl, 'playing');
+    stall(videoEl);
+    if (videoEl.props.src !== '/online/stream/tokB') {
+      return record(name, false, '用户亲手选的档位被自动降档改掉了');
+    }
+    mod.closeLocalPlayer();
+    record(name, true, '45 秒内 2 次低缓冲停顿降一档、上限 2 档、最低档不降、用户选档后不降 成立');
+  } catch (error) {
+    record(name, false, '异常: ' + (error && error.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : String(error)));
+  } finally {
+    cleanupGlobals();
+  }
+}
+
 const cases = [
   caseAudioErrorTriggersRecovery,
+  caseVideoStallPausesAudio,
+  caseStartupWaitingDoesNotDeadlock,
+  caseStallEdgesKeepUserIntent,
+  caseAudioTrackEventsNeverTouchVideo,
+  caseRepeatedStallsStepDownQuality,
   caseRecoveryCooldown,
   caseCloseReleasesAudioTrack,
   caseScrubbingDoesNotWriteSeekBar,

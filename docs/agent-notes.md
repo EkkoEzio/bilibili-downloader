@@ -62,6 +62,19 @@
 - 新增埋点闭环:player.js 把 video/audio 的 waiting/stalled(2s 节流)与 resume(绕节流,带 stallMs)POST /api/client-log(app.py 新路由,bd.client logger,≤8 条/次越界 400),落 app.log 后可与取流访问日志按时刻对上——下次报障直接看「播放诊断 kind=waiting ... ahead=...s」。
 - 契约测试:test_player_audio_drift_soft_correction / test_player_buffering_diagnostics_reported / test_client_log_endpoint_validation(test_app.py 末尾区);全量 521 passed。遗留项:后端读缓存(每 token 常驻预读连接+环形缓存,浏览器 Range 全部命中缓存)是治本方向,若软纠偏后观感仍卡再评估;埋点数据显示 ahead 低企+waiting 密集即坐实缓冲击穿,可反向指导要不要降档。
 
+### b站下载:画面缓冲停住时声音必须跟着停——联动只能单向、只碰音轨(2026-12-08)
+
+- **现象**:在线播放「有时卡、音视频不同步、音视频重复播放」。
+- **取证**(`data/app.log` 的「播放诊断」):视频轨 waiting 时 ahead=0–3s,同一时刻音轨 ahead=100–250s,且音轨位置成段超前再被拉回(视频停在 365.2s、音轨走到 370.7s;另一会话音轨 152.1s → 146.1s)。机制:视频轨缓冲耗尽时 `<video>` 自己停(readyState<3,但 paused 仍为 false、不发 pause),`<audio>` 没有任何理由停 → 声音继续往前 → 画面恢复后偏差超阈值 → `syncAudioToVideo` 硬 seek 音轨 → 那一段声音重播一次。
+- **修法**(player.js):播放中途画面 waiting(画面不可播、音轨可播)→ `holdForVideoStall()` 暂停音轨并置 `trackHold`;画面 playing 且可播 → `resumeAfterVideoStall()` 对齐音轨位置后直接 `play()`;`trackHold` 期间 `syncAudioToVideo` 不做纠偏;停顿期间按播放键 = 暂停两条轨(画面此刻 paused 仍是 false,只改图标的话缓冲一恢复就自己续播)。
+- **三条实测教训**(都是真实浏览器回归抓到的,桩测不出来):
+  - **反向联动会死循环**:「音轨 waiting 就暂停画面」看着对称,实际会和起播逻辑互相触发——画面恢复 → 音轨被对齐时短暂 waiting → 画面被暂停 → 音轨恢复 → 画面被拉起 → 再对齐……22 秒内循环约 4.6 万次。音轨缓冲一直比画面多出一两百秒,缺数据的只有画面轨;联动只能单向、只调用音轨的 play()/pause()。
+  - **起播 / 跳转后的等待不联动**:起播瞬间两条轨会接连 waiting(那时都还没真正走起来),当成中途停顿会让两轨互相暂停、谁也起不来。判据:进入 waiting 的轨不可播、另一条轨可播才算中途停顿。
+  - **恢复时不要等音轨的 readyState / canplay**:音轨刚被暂停过 readyState 是 1,暂停中的 `<audio>` 不再发 canplay,「等就绪再续」等于永远没声音(实测画面走到 127s、音轨停在原位)。直接 `play()`,数据不够时浏览器让它自己等。
+- **卡顿本身**:日志里的卡顿会话集中在特定时段,是 CDN 节点当时吞吐跟不上码率(同一片源换个时段经本机取流代理实测约 9 MB/s、4K 缓冲余量 60–110s、不卡)。所以默认仍起最高档,另加**缓冲连击自动降档**(`noteVideoStall`):缓冲余量 ≤1.5s 的停顿 45 秒内 ≥2 次降一档,每次播放最多 2 档,跳转后 3 秒内的等待不计,用户亲手选过档位则不降;降档不重设音轨 src(同一个地址重设也会让 `<audio>` 重新加载)。
+- **测试**:`tests/js_runner/player_robustness_test.mjs` 新增 6 个场景(画面停顿联动、起播不互锁、停顿边界、音轨事件不碰画面、自动降档等),8 条反向变异逐条验证能抓到回退。桩的 `play()`/`pause()` 必须照实记 `paused`(见 `makeElement`),否则「暂停了没有」无从断言。
+- **自动化浏览器回归的坑**:由自动化触发的点击,浏览器会把随后带声音的自动播放暂停掉(不是播放器逻辑);页面长时间运行还会失效。真实浏览器回归要区分「自动化环境的自动播放限制」与「播放器缺陷」——判据是看 `pause` 事件时画面的缓冲余量与 readyState,以及暂停调用来自哪一行。
+
 ### b站下载:在线播放解析已切直连 API 快速路径(2026-11-20)
 
 - 未签名 x/player/playurl 带应用登录 Cookie 完整生效(qn=127&fnval=4048&fourk=1,实测 1080P 档位齐全,与 yt-dlp 路径一致);view(0.26s)+playurl(0.28s)≈0.55s,稳态含开销 0.76s;yt-dlp 路径 2.4-2.6s。多 P 用 view.pages[p-1].cid 取 cid 与时长;失败(番剧/-404/风控/未登录)一律回落 yt-dlp;resolve 按 URL 缓存 10min、只缓存成功结果。

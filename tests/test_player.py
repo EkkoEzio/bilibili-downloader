@@ -94,6 +94,11 @@ def test_player_robustness_behavior(driver_run):
 
 @pytest.mark.parametrize("case_name", [
     "audio_error_triggers_recovery",
+    "video_stall_pauses_audio",
+    "startup_waiting_does_not_deadlock",
+    "stall_edges_keep_user_intent",
+    "audio_track_events_never_touch_video",
+    "repeated_stalls_step_down_quality",
     "recovery_cooldown",
     "close_releases_audio_track",
     "scrubbing_does_not_write_seek_bar",

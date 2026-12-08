@@ -191,7 +191,9 @@ startTaskUpdates()
 
 | 关注点 | 实现 |
 |---|---|
-| 双轨同步 | `<video>` 画面 + `<audio>` 声音；`syncAudioToVideo` 按偏差分档：<0.25s 不动、0.25–0.6s 用 1±0.15 倍速微调、>0.6s 硬 seek |
+| 双轨同步 | `<video>` 画面 + `<audio>` 声音；`syncAudioToVideo` 按偏差分档：<0.25s 不动、0.25–0.6s 用 1±0.15 倍速微调、>0.6s 硬 seek；停顿联动期间（`trackHold`）不做纠偏 |
+| 画面停顿联动 | `holdForVideoStall()`：播放中途画面 `waiting` 且不可播、音轨可播 → 音轨暂停；`resumeAfterVideoStall()`：画面 `playing` 且可播 → `alignAudioToVideo()` 后直接 `play()`（不等音轨 readyState——刚被暂停的 `<audio>` 不再发 canplay）。**只操作音轨，从不调用画面的 play()/pause()**；起播 / 跳转后的等待不联动（`isMidPlaybackVideoStall()`）。停顿期间播放键 = 暂停两条轨 |
+| 自动降档 | `noteVideoStall()`：`STALL_LOW_AHEAD_SECONDS=1.5` 以下的停顿记时刻，`STALL_WINDOW_MS=45s` 内 ≥2 次降一档，`STALL_STEPS_PER_SESSION=2`，`SEEK_GRACE_MS=3s`；用户亲手选档（`autoStepDisabled`）后本次播放不再自动降；降档复用 `playOnlineAt`，音轨 token 不变时不重设 `<audio>` 的 src |
 | 在线档位 | `fillQualities(payload)` 生成清晰度沙发；切档保留时间 |
 | 断流恢复 | `recoverOnlineStream()`：重新解析 → 续播；连续断流额度 `RECOVER_BUDGET=2`（`onplay` 回满），**冷却窗口** `RECOVER_WINDOW_MS=60s` 内最多 `RECOVER_MAX_IN_WINDOW=3` 次（独立于额度，回满绕不过）；超限提示「播放反复中断，请重新打开这个视频」 |
 | 轨道错误 | `handleStreamError(el, track)` 统一处理 video 与 audio；在线 → `recoverOnlineStream()`，本地 → 人话提示。`isManagedStream()` 过滤换源/关闭时的空 src error（否则换一次档白耗一次额度） |
