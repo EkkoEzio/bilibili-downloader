@@ -1715,19 +1715,22 @@ def test_run_download_resets_progress_hooks_per_attempt():
 # ---------- TECH-09:下载失败可观测 + 收尾不重试(2026-11-30) ----------
 
 class _FakeTime:
-    """只保留 time.time(),把退避 sleep 变成空操作。
+    """只保留 time.time(),把退避 sleep 变成空操作并记录时长。
 
-    重试退避是 2s / 4s 递增 sleep;测试里等真实时间会把用例拖成十几秒。
     这里替换 downloader.time 命名空间,只提供 time() 与 sleep()。
+    ``slept`` 记录每次 sleep 的秒数,供断言退避节奏使用。
     """
+
+    def __init__(self):
+        self.slept: list[int] = []
 
     @staticmethod
     def time():
         import time as _time
         return int(_time.time())
 
-    @staticmethod
-    def sleep(seconds):
+    def sleep(self, seconds):
+        self.slept.append(seconds)
         return None
 
 
@@ -1949,6 +1952,72 @@ def test_run_download_cancel_still_skips_retry(monkeypatch, tmp_path):
 
     assert len(calls) == 1, f"取消后不得重试,实际 {len(calls)} 次"
     assert t["status"] == "cancelled", f"应为 cancelled,实际 {t['status']}"
+
+
+def test_run_download_network_error_waits_longer_before_retry(monkeypatch, tmp_path):
+    """网络类失败(DNS/超时/断连)的重试间隔要长于普通失败。
+
+    回归(2026-12-10 自动下载失败):CDN 读超时后,程序在 4 秒、6 秒内连着重试，
+    恰好撞上 DNS 解析失败窗口,10 秒内 3 连败就把任务判死;十几秒后网络
+    恢复,只能等下一轮追更(约 30 分钟)才重新入队。网络抖动通常持续十几秒，
+    退避必须长过它,否则「重试」等于立刻再撞一次。
+    """
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    slept = _FakeTime()
+    monkeypatch.setattr(downloader, "time", slept)
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+    net_exc = RuntimeError(
+        "ERROR: [BiliBili] 1DryrzhE6X: Unable to download webpage: "
+        "HTTPSConnection(host='www.bilibili.com', port=443): "
+        "Failed to resolve 'www.bilibili.com' ([Errno 8] "
+        "nodename nor servname provided, or not known)")
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _failing_ydl(calls, net_exc))
+
+    t = _mk_task("nw1", title="网络抖动视频")
+    try:
+        downloader._run_download(
+            "nw1", t["url"], "",
+            [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+             "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("nw1", None)
+
+    assert len(calls) == 3, f"应有 3 次尝试,实际 {len(calls)}"
+    assert len(slept.slept) == 2 and all(s >= 15 for s in slept.slept), \
+        f"网络类失败的退避应 ≥15 秒,实际 {slept.slept}"
+    assert t["status"] == "failed"
+
+
+def test_run_download_non_network_error_keeps_short_backoff(monkeypatch, tmp_path):
+    """非网络类失败保持原有短退避,不被网络分支拉长。"""
+    monkeypatch.setattr(taskstore, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(downloader.config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(downloader, "_ydl_opts", lambda extra=None: dict(extra or {}))
+    slept = _FakeTime()
+    monkeypatch.setattr(downloader, "time", slept)
+    _reset_dl_config(monkeypatch)
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        yt_dlp, "YoutubeDL",
+        _failing_ydl(calls, RuntimeError("模拟下载失败")))
+
+    t = _mk_task("nw2", title="普通失败视频")
+    try:
+        downloader._run_download(
+            "nw2", t["url"], "",
+            [{"format_id": "1", "label": "720P", "kind": "av", "tbr": 1,
+             "height": 720}], 1)
+    finally:
+        downloader._tasks.pop("nw2", None)
+
+    assert len(calls) == 3, f"应有 3 次尝试,实际 {len(calls)}"
+    assert slept.slept == [4, 6], \
+        f"非网络类失败应保持 4 秒/6 秒退避,实际 {slept.slept}"
 
 
 def _parse_failure_harness(monkeypatch, tmp_path, on_parse):

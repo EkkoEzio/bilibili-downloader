@@ -976,6 +976,31 @@ def _ffmpeg_detector():
         return None
 
 
+# 网络类失败的重试退避(秒)。yt-dlp 把 DNS 解析失败、连接/读超时、SSL EOF
+# 等网络错误统一包在 DownloadError 里,只靠异常类型分不出来,只能按原文判定。
+# 2026-12-10 事故:CDN 读超时后 4 秒、6 秒内连着重试,恰好撞上 DNS 解析失败
+# 窗口,10 秒内 3 连败判死;十几秒后网络恢复,只能等下一轮追更才重新入队。
+NETWORK_RETRY_DELAYS = (30, 60)
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """下载失败是否属于网络层瞬时故障(DNS/超时/断连/SSL 握手中断)。
+
+    yt-dlp 把这些错误包成 DownloadError,异常类型上分不出来,按原文关键词
+    判定。命中则走 NETWORK_RETRY_DELAYS 的长退避,否则保持普通退避。
+    """
+    text = str(exc)
+    return any(mark in text for mark in (
+        "Failed to resolve", "nodename nor servname",
+        "Temporary failure in name resolution",
+        "Read timed out", "Connect timed out", "Connection refused",
+        "Connection reset", "Connection aborted",
+        "UNEXPECTED_EOF_WHILE_READING",
+        "Network is unreachable", "No route to host",
+        "10060", "10054",
+    ))
+
+
 def _log_attempt_failure(task_id: str, attempt: int, exc: BaseException) -> None:
     """每次失败尝试写一条 WARNING(第几次、异常类型、脱敏短原因)。"""
     log.warning("下载失败(第 %d 次尝试) task_id=%s 错误类型=%s 原因=%s",
@@ -1280,14 +1305,18 @@ def _run_download(task_id: str, url: str, label: str, formats: list[dict], page:
             return
         # 第二次起把进度回退一点,便于 UI 显示「正在重试」
         if attempt > 0:
+            # 普通失败保持 4 秒/6 秒递增退避;网络类失败走长退避(见 NETWORK_RETRY_DELAYS)。
+            delay = 2 + attempt * 2
+            if last_err is not None and _is_network_error(last_err):
+                delay = NETWORK_RETRY_DELAYS[min(attempt - 1, len(NETWORK_RETRY_DELAYS) - 1)]
             with _tasks_lock:
                 t = _tasks.get(task_id)
                 if t:
                     t["status"] = "retrying"
-                    t["error"] = f"第 {attempt} 次重试..."
+                    t["error"] = f"第 {attempt} 次重试(等待 {delay} 秒)..."
                     t["progress"] = 0
             _persist_task_state([task_id], "重试状态")
-            time.sleep(2 + attempt * 2)  # 递增退避
+            time.sleep(delay)  # 普通失败 4s/6s;网络类失败 30s/60s)
             # 退避后再次检查取消(用户在 sleep 期间点了取消)
             with _tasks_lock:
                 t = _tasks.get(task_id)

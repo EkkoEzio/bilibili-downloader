@@ -402,7 +402,7 @@ queued ──► downloading ──► merging ──► done
 
 **并发**：单个 `queue.Queue`；`_ensure_workers` 固定 4 条线程；每条取任务后 `_acquire_download_slot` 按 `config.MAX_CONCURRENT`（1–4）限流，每 0.5s 重读配置（改并发无需重启）。
 
-**重试**：`max_retries = 2`（共 3 次），第 2 次前等 4s、第 3 次前等 6s（公式 `2 + attempt*2`）；取消或账号冷却不继续重试。
+**重试**：`max_retries = 2`（共 3 次）。普通失败第 2 次前等 4s、第 3 次前等 6s（公式 `2 + attempt*2`）；**网络类失败**（DNS 解析失败、连接/读超时、断连、SSL 握手中断，按 yt-dlp 错误原文判定，见 `_is_network_error`）等 30s / 60s（`NETWORK_RETRY_DELAYS`）——2026-12-10 事故：读超时后 4s/6s 内连着重试撞上 DNS 失败窗口，10 秒判死。取消或账号冷却不继续重试。
 
 **不变量**
 
