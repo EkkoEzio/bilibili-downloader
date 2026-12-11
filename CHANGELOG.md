@@ -6,6 +6,7 @@
 
 <!-- 下一版的改动写在这一段;发版脚本会把它转成「## [vX.Y.Z] - 日期」。 -->
 
+## [v2.17.1] - 2026-12-12
 ### 🐛 修复
 
 - **网络抖动时自动下载不再轻易判死**：下载中途网络断一下（解析不到域名、连接超时），以前 10 秒内连试 3 次失败就标记为失败，要等下一轮追更（约 30 分钟）才会再试。现在网络类失败会等 30 秒、60 秒再重试，通常网络恢复后本次就能下载成功。
@@ -1133,6 +1134,7 @@
 详见 `docs/BACKLOG.md` 与 git 历史。本版本之前的项目使用「订阅追更 + 待确认」
 的旧交互范式。
 
+[v2.17.1]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.17.1
 [v2.17.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.17.0
 [v2.16.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.16.0
 [v2.15.0]: https://github.com/EkkoEzio/bilibili-downloader/releases/tag/v2.15.0
